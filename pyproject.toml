@@ -4,21 +4,40 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "behapy"
-version = "0.0.3"
+version = "0.9.0"
 authors = [{name="Chris Nolan", email="cnolan@gmail.com"}]
 description = "Behavioural neuroscience data wrangling and analysis tools"
 readme = "README.md"
-dependencies = ["pandas"]
-requires-python = ">=3.8"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "statsmodels",
+    "intervaltree",
+    "pyarrow",
+    "tqdm",
+    "tdt",
+]
+requires-python = ">=3.14"
 license = {text = "GNU General Public License v3 (GPLv3)"}
 classifiers = [
     "Programming Language :: Python :: 3"
 ]
+
+[project.optional-dependencies]
+# behapy dashboard and behapy view
+dashboard = [
+    "panel",
+    "holoviews",
+    "bokeh",
+    "param",
+]
+test = [
+    "pytest",
+]
+
 [project.scripts]
-tdt2bids = "behapy.console:tdt2bids_command"
-medpc2csv = "behapy.console:medpc2csv_command"
-ppd = "behapy.console:preprocess_dash_command"
-preprocess = "behapy.console:preprocess_command"
+behapy = "behapy.console:main"
 
 [project.urls]
 "Homepage" = "https://github.com/crnolan/behapy"

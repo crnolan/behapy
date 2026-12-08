@@ -1,12 +1,362 @@
-import json
-from .pathutils import preprocess_config_path
+"""The preprocess config of a project.
+
+``PreprocessConfig`` holds what ``Dataset.preprocess`` needs to know:
+the downsampling factor, the normalisation method for each type of
+reference channel, and the settings of the methods that have any
+(``DetrendSettings``, ``JointSettings``).
+
+**The dict form** is what ``etc/preprocess.json`` of a project holds,
+what ``to_dict`` returns and what ``from_dict`` reads::
+
+    {
+        "default_derivative": null,
+        "downsample_factor": 64,
+        "normalisation": {"raw": "detrend", "isosbestic": "joint",
+                          "control": "joint", "ratiometric": "joint"},
+        "detrend": {"hp_numtaps": 1001, "hp_cutoff": 0.05,
+                    "lp_numtaps": 1001, "lp_cutoff": 1.0, "scale": true},
+        "joint": {"inverted_sensor": false,
+                  "control_ranges": [0.02, 0.23, 0.64, 1.8],
+                  "control_min_samples": 50,
+                  "control_max_coefficient": 3.0,
+                  "reference_window": null, "fixed_steps": [],
+                  "gap_step_s": 10.0, "min_step": 0.015,
+                  "n_starts": 32, "seed": 0}
+    }
+
+A dict may hold any part of it: a key that is absent has its default.
+A key that the dict form does not have, a method name that is not a
+method, and a value of the wrong kind raise ValueError; nothing is
+dropped or replaced with a warning. A config file written for an
+earlier version of behapy is rewritten by ``behapy convert <project
+root> --apply``.
+
+The settings of one recording are a partial config in the same form
+(``Dataset.load_overrides``), applied with ``with_overrides``.
+"""
+from __future__ import annotations
+
+import math
+import numbers
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+from .fp.methods import METHODS
+from .fp.settings import DetrendSettings, JointSettings
+
+__all__ = [
+    "REFERENCE_TYPES",
+    "DetrendSettings",
+    "JointSettings",
+    "PreprocessConfig",
+    "check_config_dict",
+    "preprocess_config_path",
+]
+
+# The keys of the section ``normalisation``: the type of the reference
+# channel of a signal, ``raw`` for a signal without one.
+REFERENCE_TYPES = ("raw", "isosbestic", "control", "ratiometric")
+
+# What a value of each key has to be (see _value).
+_KINDS = {
+    "detrend": {
+        "hp_numtaps": "whole",
+        "hp_cutoff": "number",
+        "lp_numtaps": "whole",
+        "lp_cutoff": "number",
+        "scale": "bool",
+    },
+    "joint": {
+        "inverted_sensor": "bool",
+        "control_ranges": "numbers or null",
+        "control_min_samples": "number",
+        "control_max_coefficient": "number or null",
+        "reference_window": "window",
+        "fixed_steps": "times",
+        "gap_step_s": "number or null",
+        "min_step": "number or null",
+        "n_starts": "whole",
+        "seed": "whole",
+    },
+}
+_SETTINGS = {"detrend": DetrendSettings, "joint": JointSettings}
+assert all(
+    tuple(_KINDS[name]) == tuple(f.name for f in fields(cls))
+    for name, cls in _SETTINGS.items()
+)
 
 
-def load_preprocess_config(bidsroot):
-    with open(preprocess_config_path(bidsroot), 'r') as f:
-        config = json.load(f)
-    if 'method' not in config:
-        config['method'] = 'detrend'
-    if 'detrend_cutoff' not in config:
-        config['detrend_cutoff'] = 0.05
-    return config
+def preprocess_config_path(root):
+    """Path of the preprocess config of the project folder ``root``."""
+    return Path(root) / "etc/preprocess.json"
+
+
+def _is_whole(value) -> bool:
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
+def _is_number(value) -> bool:
+    return (
+        isinstance(value, numbers.Real)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _plain(value):
+    """A numpy number as the Python number it equals; anything else as it is."""
+    return value.item() if hasattr(value, "item") else value
+
+
+def _value(name: str, kind: str, value):
+    """``value`` as the config keeps it; ValueError if it is not of ``kind``.
+
+    Args:
+        name: The key as ``section.key``, for the message.
+        kind: ``"bool"``, ``"whole"`` (a whole number), ``"number"`` (a
+            finite number), ``"number or null"``, ``"numbers or null"``
+            (a list of numbers), ``"window"`` (null, or two times with
+            the first before the second) or ``"times"`` (a list of
+            times). A boolean is not a number.
+        value: The value given.
+
+    Returns:
+        The value: a number as it is given, a list of numbers as a list,
+        the times of a window or of a list of times as floats.
+    """
+    if kind == "bool":
+        if isinstance(value, bool):
+            return value
+        expected = "true or false"
+    elif kind == "whole":
+        if _is_whole(value):
+            return _plain(value)
+        expected = "a whole number"
+    elif kind == "number":
+        if _is_number(value):
+            return _plain(value)
+        expected = "a number"
+    elif kind == "number or null":
+        if value is None or _is_number(value):
+            return _plain(value)
+        expected = "a number or null"
+    elif kind == "numbers or null":
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)) and all(_is_number(v) for v in value):
+            return [_plain(v) for v in value]
+        expected = "a list of numbers or null"
+    elif kind == "window":
+        if value is None:
+            return None
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and all(_is_number(v) for v in value)
+            and value[0] < value[1]
+        ):
+            return [float(value[0]), float(value[1])]
+        expected = "null or [start, end] in seconds with start < end"
+    elif kind == "times":
+        if isinstance(value, (list, tuple)) and all(_is_number(v) for v in value):
+            return [float(v) for v in value]
+        expected = "a list of times in seconds"
+    else:  # pragma: no cover
+        raise AssertionError(kind)
+    raise ValueError(f"'{name}' must be {expected}, not {value!r}.")
+
+
+def _unknown(name: str, where: str, known) -> ValueError:
+    return ValueError(
+        f"Unknown key '{name}' ({where} has the keys: {', '.join(known)})."
+    )
+
+
+def _section(name: str, values, known) -> dict:
+    """The dict of one section; ValueError for anything else or an unknown key."""
+    if not isinstance(values, dict):
+        raise ValueError(
+            f"'{name}' must be a section (a JSON object with the keys: "
+            f"{', '.join(known)}), not {values!r}."
+        )
+    for key in values:
+        if key not in known:
+            raise _unknown(f"{name}.{key}", f"the section '{name}'", known)
+    return values
+
+
+def _method(reference_type: str, method) -> str:
+    """A method name of the section ``normalisation``, checked."""
+    name = f"normalisation.{reference_type}"
+    if not isinstance(method, str) or method not in METHODS:
+        raise ValueError(
+            f"'{name}' is {method!r}, which is not a normalisation method "
+            f"(valid: {', '.join(METHODS)})."
+        )
+    if reference_type == "raw" and METHODS[method].needs_control:
+        free = [m for m in METHODS if not METHODS[m].needs_control]
+        raise ValueError(
+            f"'{name}' is {method!r}, which needs a control channel. A signal "
+            f"without a reference channel takes one of: {', '.join(free)}."
+        )
+    return method
+
+
+def check_config_dict(d) -> dict:
+    """Checked copy of a whole or partial config in the dict form.
+
+    Args:
+        d: A dict with any of the keys of the dict form (see the module
+            docstring).
+
+    Returns:
+        A dict with the keys that ``d`` holds and their values as the
+        config keeps them.
+
+    Raises:
+        ValueError: If ``d`` is not a dict, holds a section or key that
+            the dict form does not have (named as ``section.key``, with
+            the keys that the section does have), a method name that is
+            not a method, a method that needs a control under ``raw``,
+            or a value of the wrong kind.
+    """
+    top = [f.name for f in fields(PreprocessConfig)]
+    if not isinstance(d, dict):
+        raise ValueError(
+            f"A preprocess config must be a JSON object (a dict), not {d!r}."
+        )
+    out = {}
+    for key, value in d.items():
+        if key == "default_derivative":
+            if value is not None and not isinstance(value, str):
+                raise ValueError(
+                    f"'default_derivative' must be the name of a derivative or "
+                    f"null, not {value!r}."
+                )
+            out[key] = value
+        elif key == "downsample_factor":
+            out[key] = _value(key, "whole", value)
+        elif key == "normalisation":
+            out[key] = {
+                k: _method(k, v)
+                for k, v in _section(key, value, REFERENCE_TYPES).items()
+            }
+        elif key in _KINDS:
+            kinds = _KINDS[key]
+            out[key] = {
+                k: _value(f"{key}.{k}", kinds[k], v)
+                for k, v in _section(key, value, tuple(kinds)).items()
+            }
+        else:
+            raise _unknown(str(key), "a preprocess config", top)
+    return out
+
+
+def _default_normalisation() -> dict:
+    return {
+        "raw": "detrend",
+        "isosbestic": "joint",
+        "control": "joint",
+        "ratiometric": "joint",
+    }
+
+
+@dataclass
+class PreprocessConfig:
+    """The preprocess config: downsampling, methods and their settings.
+
+    Attributes:
+        default_derivative: Name of the derivative that ``Dataset`` uses
+            where a call names none; None: a call has to name it.
+        downsample_factor: The raw recording is downsampled by this
+            whole factor before anything else (1: not at all).
+        normalisation: The method (a key of ``behapy.fp.METHODS``) for a
+            signal channel, by the type of its reference channel:
+            ``raw`` (a signal without a reference; its method must not
+            need a control), ``isosbestic``, ``control``,
+            ``ratiometric``.
+        detrend: The settings of the method ``detrend``.
+        joint: The settings of the method ``joint``. ``debleach`` and
+            ``sequential`` have no settings.
+
+    An instance made directly is not checked; ``from_dict`` checks, and
+    so does ``Dataset.save_config`` before it writes.
+    """
+
+    default_derivative: str | None = None
+    downsample_factor: int = 64
+    normalisation: dict[str, str] = field(default_factory=_default_normalisation)
+    detrend: DetrendSettings = field(default_factory=DetrendSettings)
+    joint: JointSettings = field(default_factory=JointSettings)
+
+    @classmethod
+    def from_dict(cls, d: dict | None = None) -> PreprocessConfig:
+        """The config that a whole or partial dict in the dict form gives.
+
+        Args:
+            d: A dict with any of the keys of the dict form; a key that
+                is absent has its default. None: the defaults.
+
+        Returns:
+            The config. A number is kept as it is given (the integer 50
+            stays an integer), so ``from_dict(d).to_dict()`` returns the
+            values of a whole ``d``; the times of ``reference_window``
+            and ``fixed_steps`` are kept as floats.
+
+        Raises:
+            ValueError: As check_config_dict.
+        """
+        checked = check_config_dict({} if d is None else d)
+        config = cls()
+        if "default_derivative" in checked:
+            config.default_derivative = checked["default_derivative"]
+        if "downsample_factor" in checked:
+            config.downsample_factor = checked["downsample_factor"]
+        config.normalisation.update(checked.get("normalisation", {}))
+        for name, settings_class in _SETTINGS.items():
+            values = {
+                k: tuple(v) if isinstance(v, list) else v
+                for k, v in checked.get(name, {}).items()
+            }
+            setattr(config, name, settings_class(**values))
+        return config
+
+    def to_dict(self) -> dict:
+        """The dict form of the config: what a config file holds.
+
+        Returns:
+            A new dict with the five keys of the dict form, in their
+            order, with a list where a setting holds a tuple. It is
+            written by ``json`` and read back without a change.
+        """
+        return {
+            "default_derivative": self.default_derivative,
+            "downsample_factor": self.downsample_factor,
+            "normalisation": dict(self.normalisation),
+            "detrend": self.detrend.to_dict(),
+            "joint": self.joint.to_dict(),
+        }
+
+    def with_overrides(self, overrides: dict) -> PreprocessConfig:
+        """A new config in which the keys of ``overrides`` replace those of this one.
+
+        Args:
+            overrides: A partial config in the dict form, for example
+                ``{"joint": {"n_starts": 4}}``. It is checked as
+                ``from_dict`` checks.
+
+        Returns:
+            A new config. A key that ``overrides`` holds has its value;
+            the other keys, those of the same section among them, have
+            the values of this config, which is not changed.
+
+        Raises:
+            ValueError: As check_config_dict.
+        """
+        merged = self.to_dict()
+        for key, value in check_config_dict(overrides).items():
+            if isinstance(value, dict):
+                merged[key] = {**merged[key], **value}
+            else:
+                merged[key] = value
+        return type(self).from_dict(merged)

@@ -8,13 +8,14 @@ import scipy.signal as sig
 from tdt import read_block
 import json
 from collections import defaultdict
-from .pathutils import get_raw_fibre_path, get_events_path
+from .dataset import Dataset, RecordingId
 
 logger = logging.getLogger(__name__)
 
 
-def load_session_tank_map(filename: str,
-                          sourcedata_root: str = None) -> pd.DataFrame:
+def load_session_tank_map(
+    filename: str, sourcedata_root: Union[str, Path, None] = None
+) -> pd.DataFrame:
     """Loads a file mapping sessions to the tank files.
 
     Args:
@@ -24,17 +25,19 @@ def load_session_tank_map(filename: str,
                                the sessions file is used
     """
     dtypes = {
-        'block': str,
-        'subject': str,
-        'session': str,
-        'task': str,
-        'run': str,
-        'type': str,
-        'tdt_id': str,
-        'channel': str,
-        'label': str
+        "block": str,
+        "subject": str,
+        "session": str,
+        "task": str,
+        "run": str,
+        "type": str,
+        "tdt_id": str,
+        "channel": str,
+        "reference": str,
+        "label": str,
     }
     info = pd.read_csv(filename, dtype=dtypes)
+    # info.replace({np.nan: None}, inplace=True)
     filename_parent = Path(filename).resolve().parent
     if sourcedata_root is None:
         sourcedata_root = filename_parent
@@ -50,20 +53,24 @@ def load_session_tank_map(filename: str,
 def load_experiment_params(filename: str) -> Union[List[str], None]:
     with open(filename) as file:
         params = json.load(file)
-    if 'event_names' not in params:
-        params['event_names'] = None
-        logger.warning('No event names found in experiment file, using '
-                        'default names')
-    if 'invert_events' not in params:
-        params['invert_events'] = False
-        logger.warning('Event polarity not defined, assuming 0 is off')
+    if "event_names" not in params:
+        params["event_names"] = None
+        logger.warning(
+            "No event names found in experiment file, using " "default names"
+        )
+    if "invert_events" not in params:
+        params["invert_events"] = False
+        logger.warning("Event polarity not defined, assuming 0 is off")
     return params
 
 
 def get_epoch_df(epoch, event_names=None, invert_events=False):
     if event_names is None:
-        event_names = [str(i) for i in range(8)]
-    bits = [list('{:08b}'.format(x.astype(int))) for x in epoch.data]
+        event_names = [str(i) for i in range(16)]
+    else:
+        # Pad event names to ensure we have 16 entries
+        event_names = event_names + [str(i) for i in range(len(event_names), 16)]
+    bits = [list("{:016b}".format(x.astype(int))) for x in epoch.data]
     if invert_events:
         bits = ~np.array(bits).astype(bool)
         bits = bits.astype(int)
@@ -74,77 +81,143 @@ def get_epoch_df(epoch, event_names=None, invert_events=False):
     oo = np.concatenate([bits[:1, :], np.diff(bits, axis=0)])
     event_onsets = [onsets[x == 1] for x in oo.T]
     event_offsets = [onsets[x == -1] for x in oo.T]
-    event_id = [[event_names[i]] * len(x)
-                for i, x in zip(np.flip(np.arange(8)), event_onsets)]
+    event_id = [
+        [event_names[i]] * len(x) for i, x in zip(np.flip(np.arange(16)), event_onsets)
+    ]
     # Now make a DataFrame, adding the event ID as a column
-    df = pd.DataFrame({
-        'onset': np.concatenate(event_onsets),
-        'offset': np.concatenate(event_offsets),
-        'event_id': np.concatenate(event_id)
-    })
-    df['duration'] = df.offset - df.onset
-    df = df.loc[:, ['onset', 'duration', 'event_id']].sort_values(by='onset')
-    return df.set_index('onset')
+    df = pd.DataFrame(
+        {
+            "onset": np.concatenate(event_onsets),
+            "offset": np.concatenate(event_offsets),
+            "event_id": np.concatenate(event_id),
+        }
+    )
+    df["duration"] = df.offset - df.onset
+    df = df.loc[:, ["onset", "duration", "event_id"]].sort_values(by="onset")
+    return df.set_index("onset")
+
+
+def get_bounded_epoch_df(epoch, event_names=None):
+    df = pd.DataFrame(
+        {
+            "onset": epoch.onset,
+            "duration": epoch.offset - epoch.onset,
+            "event_id": epoch.data
+        }
+    )
+    if event_names is not None:
+        df["event_id"] = df["event_id"].astype(int).astype(str)
+        df["event_id"] = df["event_id"].replace(event_names)
+    df = df.loc[:, ["onset", "duration", "event_id"]].sort_values(by="onset")
+    return df.set_index("onset")
 
 
 def convert_stream(df, block, root, event_names=None, invert_events=False):
-    info_msg = ('Creating raw data for subject {}, session {}, task {}, '
-                'run {}, channel {}, label {} from block {}, stream {}')
-    info_msg = info_msg.format(df.subject, df.session, df.task, df.run,
-                               df.channel, df.label, df.block, df.tdt_id)
+    info_msg = (
+        "Creating raw data for subject {}, session {}, task {}, "
+        "run {}, channel {}, reference {}, label {} "
+        "from block {}, stream {}"
+    )
+    # If event names is a single list, convert to a dict (for backward
+    # compatibility)
+    if event_names is not None and not isinstance(event_names, dict):
+        event_names = {"events": event_names}
+
+    info_msg = info_msg.format(
+        df.subject,
+        df.session,
+        df.task,
+        df.run,
+        df.channel,
+        df.reference,
+        df.label,
+        df.block,
+        df.tdt_id,
+    )
     logger.info(info_msg)
-    root = Path(root)
-    if df.type == 'stream':
-        data_fn = get_raw_fibre_path(root, df.subject, df.session, df.task,
-                                     df.run, df.label, df.channel, 'npy')
-        meta_fn = get_raw_fibre_path(root, df.subject, df.session, df.task,
-                                     df.run, df.label, df.channel, 'json')
+    dataset = Dataset(root)
+    # The names as they are formatted into file names, whatever their type
+    # in the session table.
+    rec = RecordingId(
+        str(df.subject), str(df.session), str(df.task), str(df.run), str(df.label)
+    )
+    if df.type in ["stream", "signal", "ratiometric", "isosbestic", "control"]:
+        data_fn = dataset.raw_path(rec, df.channel, "npy")
+        meta_fn = dataset.raw_path(rec, df.channel, "json")
         data_fn.parent.mkdir(parents=True, exist_ok=True)
         meta = {
-            'fs': block.streams[df.tdt_id].fs,
-            'start_time': block.streams[df.tdt_id].start_time,
+            "fs": block.streams[df.tdt_id].fs,
+            "start_time": block.streams[df.tdt_id].start_time,
+            "type": "signal" if df.type == "stream" else df.type,
         }
+        if not df.isna().reference:
+            meta["reference"] = df.reference
         np.save(data_fn, block.streams[df.tdt_id].data, allow_pickle=False)
-        with open(meta_fn, 'w') as file:
+        with open(meta_fn, "w", newline="\n") as file:
             json.dump(meta, file, indent=4)
-    elif df.type == 'epoc':
-        fn = get_events_path(root, df.subject, df.session, df.task, df.run)
+    elif df.type == "epoc":
+        _event_names = event_names[df.label] if event_names else None
+        fn = dataset.events_path(rec, name=rec.label)
         fn.parent.mkdir(parents=True, exist_ok=True)
-        events_df = get_epoch_df(block.epocs[df.tdt_id],
-                                 event_names=event_names,
-                                 invert_events=invert_events)
-        events_df.to_csv(fn, sep=',', na_rep='n/a')
+        events_df = get_epoch_df(
+            block.epocs[df.tdt_id], event_names=_event_names, invert_events=invert_events
+        )
+        events_df.to_csv(fn, sep=",", na_rep="n/a", lineterminator="\n")
+    elif df.type == "bounded_epoc":
+        _event_names = event_names[df.label] if event_names else None
+        fn = dataset.events_path(rec, name=rec.label)
+        fn.parent.mkdir(parents=True, exist_ok=True)
+        events_df = get_bounded_epoch_df(
+            block.epocs[df.tdt_id], event_names=_event_names
+        )
+        events_df.to_csv(fn, sep=",", na_rep="n/a", lineterminator="\n")
+    else:
+        logger.warning(
+            "Unknown type {} for stream {}, skipping".format(df.type, df.tdt_id)
+        )
+        return
 
 
 def convert_block(df, root, event_names=None, invert_events=False):
     blocks = df.block.unique()
     if len(blocks) > 1:
-        df.groupby('block').apply(convert_block, root, event_names,
-                                  invert_events)
+        df.groupby("block")[df.columns].apply(convert_block, root, event_names, invert_events)
     else:
-        logger.info('Opening block {}'.format(blocks[0]))
+        logger.info("Opening block {}".format(blocks[0]))
         try:
             block = read_block(blocks[0])
-            df.apply(convert_stream, block=block, root=root,
-                     event_names=event_names, invert_events=invert_events,
-                     axis=1)
+            df.apply(
+                convert_stream,
+                block=block,
+                root=root,
+                event_names=event_names,
+                invert_events=invert_events,
+                axis=1,
+            )
         except FileNotFoundError:
-            logger.warn('Cannot open block at path {}'.format(blocks[0]))
+            logger.warn("Cannot open block at path {}".format(blocks[0]))
+        except Exception as e:
+            logger.error(
+                "Error reading block {}: {}".format(blocks[0], e),
+                exc_info=True,
+            )
 
 
-def generate_mapping(root: str,
-                     files_from: str = None,
-                     filename_re: str = None,
-                     subject: str = None,
-                     session: str = None,
-                     task: str = None,
-                     run: str = None,
-                     subject_map: dict[str, str] = None,
-                     session_map: dict[str, str] = None,
-                     task_map: dict[str, str] = None,
-                     run_map: dict[str, str] = None,
-                     stream_map: dict[str, (str, str)] = None,
-                     epoc_map: dict[str, str] = None) -> pd.DataFrame:
+def generate_mapping(
+    root: str,
+    files_from: str = None,
+    filename_re: str = None,
+    default_subject: str = None,
+    default_session: str = None,
+    default_task: str = None,
+    default_run: str = None,
+    subject_map: dict[str, str] = None,
+    session_map: dict[str, str] = None,
+    task_map: dict[str, str] = None,
+    run_map: dict[str, str] = None,
+    stream_map: dict[str, (str, str)] = None,
+    epoc_map: dict[str, str] = None,
+) -> pd.DataFrame:
     """Generates a session mapping table.
 
     Given a root directory and optionally a relative path, generates a
@@ -190,74 +263,94 @@ def generate_mapping(root: str,
     files_from = files_from.resolve()
     if filename_re is None:
         filename_re = r".*"
-    session_map = defaultdict(list)
-    for tev_path in files_from.glob('**/*.tev'):
+    session_dict = defaultdict(list)
+    for tev_path in files_from.glob("**/*.tev"):
         # First get the TDT block and extract any metadata from it that
         # we can
         block_path = tev_path.relative_to(root).parent
         block = read_block(tev_path.parent)
-        if subject is None:
-            subject = block.info.subject
-        if session is None:
-            session = block.info.start_date.strftime('%Y%m%d_%H%M%S')
-
         # Now add / overwrite any information with what we can extract
         # from the filename.
         match = re.search(filename_re, str(tev_path))
         if not match:
-            logger.warning(f'Bad template match for {tev_path.name}')
+            logger.warning(f"Bad template match for {tev_path}")
             continue
         groups = match.groupdict()
-        if 'subject' in groups:
-            subject = groups['subject']
-        if 'session' in groups:
-            session = groups['session']
-        if 'task' in groups:
-            task = groups['task']
-        if 'run' in groups:
-            run = groups['run']
+        subject = groups.get("subject", default_subject)
+        session = groups.get("session", default_session)
+        task = groups.get("task", default_task)
+        run = groups.get("run", default_run)
+        label = groups.get("label", None)
+        if subject is None:
+            subject = block.info.subject
+        if session is None:
+            session = block.info.start_date.strftime("%Y%m%d_%H%M%S")
 
         if subject is None or session is None or task is None or run is None:
-            logger.warning(f'Incomplete subject/session information for '
-                            f'{tev_path.name}, skipping file')
+            logger.warning(
+                f"Incomplete subject/session information for "
+                f"{tev_path.name}, skipping file"
+            )
             continue
 
         # Ignore any streams and epocs that don't have a mapping
         streams = []
         if stream_map:
             streams = block.streams.keys() & stream_map.keys()
-        logger.info(f'Ignoring streams {block.streams.keys() - streams}')
+        logger.info(f"Ignoring streams {block.streams.keys() - streams}")
         epocs = []
         if epoc_map:
             epocs = block.epocs.keys() & epoc_map.keys()
-        logger.info(f'Ignoring epocs {block.epocs.keys() - epocs}')
+        logger.info(f"Ignoring epocs {block.epocs.keys() - epocs}")
 
         for stream in streams:
-            session_map['block'].append(block_path)
-            session_map['subject'].append(subject)
-            session_map['session'].append(session)
-            session_map['task'].append(task)
-            session_map['run'].append(run)
-            session_map['type'].append('stream')
-            session_map['tdt_id'].append(stream)
-            session_map['channel'].append(stream_map[stream][0])
-            session_map['label'].append(stream_map[stream][1])
+            session_dict["block"].append(block_path)
+            session_dict["subject"].append(subject)
+            session_dict["session"].append(session)
+            session_dict["task"].append(task)
+            session_dict["run"].append(run)
+            session_dict["type"].append(stream_map[stream][0])
+            session_dict["tdt_id"].append(stream)
+            session_dict["channel"].append(stream_map[stream][1])
+            session_dict["reference"].append(stream_map[stream][2])
+            session_dict["label"].append(stream_map[stream][3] if label is None else label)
         for epoc in epocs:
-            session_map['block'].append(block_path)
-            session_map['subject'].append(subject)
-            session_map['session'].append(session)
-            session_map['task'].append(task)
-            session_map['run'].append(run)
-            session_map['type'].append('epoc')
-            session_map['tdt_id'].append(epoc)
-            session_map['channel'].append('events')
-            session_map['label'].append(epoc_map[epoc])
+            session_dict["block"].append(block_path)
+            session_dict["subject"].append(subject)
+            session_dict["session"].append(session)
+            session_dict["task"].append(task)
+            session_dict["run"].append(run)
+            session_dict["type"].append("epoc")
+            session_dict["tdt_id"].append(epoc)
+            session_dict["channel"].append("events")
+            session_dict["reference"].append("")
+            session_dict["label"].append(epoc_map[epoc] if label is None else label)
 
-    df = pd.DataFrame(session_map,
-                      columns=["block", "subject", "session", "task", "run",
-                               "type", "tdt_id", "channel", "label"])
-    df['subject'] = df['subject'].replace(subject_map)
-    df['session'] = df['session'].replace(session_map)
-    df['task'] = df['task'].replace(task_map)
-    df['run'] = df['run'].replace(run_map)
-    return df
+    df = pd.DataFrame(
+        session_dict,
+        columns=[
+            "block",
+            "subject",
+            "session",
+            "task",
+            "run",
+            "type",
+            "tdt_id",
+            "channel",
+            "reference",
+            "label",
+        ],
+    )
+
+    def format_column(col, mapper):
+        if mapper is None:
+            return col.str.replace("-", ".").str.replace("_", ".")
+        else:
+            return col.replace(mapper).str.replace("-", ".").str.replace("_", ".")
+
+    df["subject"] = format_column(df["subject"], subject_map)
+    df["session"] = format_column(df["session"], session_map)
+    df["task"] = format_column(df["task"], task_map)
+    df["run"] = format_column(df["run"], run_map)
+
+    return df.sort_values(by=["block", "tdt_id"])
