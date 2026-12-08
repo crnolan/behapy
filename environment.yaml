@@ -1,25 +1,24 @@
 name: behapy
 channels:
   - conda-forge
-  - defaults
 dependencies:
-  - python
+  - python>=3.14
   - pip
-  - ipykernel
   - numpy
+  - scipy
   - pandas
   - statsmodels
-  - matplotlib
-  - seaborn
   - intervaltree
-  - bokeh
-  - jupyter_bokeh
-  - holoviews
-  - datashader
   - pyarrow
-  - bottleneck
+  - tqdm
+  # the dashboard (behapy dashboard and behapy view)
+  - panel
+  - holoviews
+  - bokeh
+  - param
+  # the tests
+  - pytest
+  # notebooks
   - ipykernel
   - pip:
     - tdt
-    - rpy2
-

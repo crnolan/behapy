@@ -1,0 +1,22 @@
+case,tests,n,channels,fs,t0,intervals,intervals_pad0,dark_samples,no_light
+clean,nothing lost: no interval,19074,sig ctl,15.894572257995605,0.0,,,0,False
+start_ramp,the 0.19 s demodulator ramp at the start,19074,sig ctl,15.894572257995605,0.0,0.000-2.063,0.000-0.063,2,False
+fibre_dark_zero,"whole fibre dark (0.5% of the level, console end), 600-660 s",19074,sig ctl,15.894572257995605,0.0,598.016-661.974,600.016-659.974,954,False
+fibre_dark_autofluorescence,"whole fibre at 20% of the level (patch-cord autofluorescence, animal end), 600-660 s",19074,sig ctl,15.894572257995605,0.0,598.016-661.974,600.016-659.974,954,False
+control_dropout,control channel alone dark for 10 s,19074,sig ctl,15.894572257995605,0.0,398.011-411.951,400.011-409.951,159,False
+short_signal_dropout,signal channel alone dark for 0.5 s,19074,sig ctl,15.894572257995605,0.0,298.040-302.480,300.040-300.480,8,False
+merge_close_dropouts,two 0.3 s whole-fibre dropouts 1.2 s apart: one interval,19074,sig ctl,15.894572257995605,0.0,498.045-503.744,500.045-501.744,9,False
+control_unlit_start,control LED off for the first 300 s while the signal is lit,19074,sig ctl,15.894572257995605,0.0,0.000-301.977,0.000-299.977,4769,False
+partial_loss,"both channels at 40% for 30 s: partial loss, not rejected",19074,sig ctl,15.894572257995605,0.0,,,0,False
+control_low_power,"control at 22% for 600 s with abrupt edges (a low-power segment): the local level follows it; only the ringing at the first edge is rejected",19074,sig ctl,15.894572257995605,0.0,298.040-302.040,300.040-300.071,1,False
+control_at_27pct,"control at 27% for 10 s (1 s smooth edges): above the one-channel threshold (0.25), not rejected",19074,sig ctl,15.894572257995605,0.0,,,0,False
+control_at_23pct,"control at 23% for 10 s (1 s smooth edges): below the one-channel threshold (0.25), rejected",19074,sig ctl,15.894572257995605,0.0,398.640-411.385,400.640-409.385,140,False
+fibre_at_18pct_long,"whole fibre at 18% for 300 s (1 s smooth edges): the joint test against the 90th percentile keeps it out of the local level, rejected whole",19074,sig ctl,15.894572257995605,0.0,398.577-701.421,400.577-699.421,4751,False
+control_at_3pct_long,"control at 3% for 300 s (1 s smooth edges): unlit (below 5% of its 90th percentile), rejected whole",19074,sig ctl,15.894572257995605,0.0,398.514-701.484,400.514-699.484,4753,False
+control_at_7pct_long,"control at 7% for 300 s (1 s smooth edges): neither unlit nor joint, so the local level follows it and only its edges are rejected (a known limit)",19074,sig ctl,15.894572257995605,0.0,,,0,False
+no_light,no usable light (level below 4 noise scales): the whole recording,9537,sig ctl,15.894572257995605,0.0,0.000-599.953,0.000-599.953,1436,True
+three_channels_second_signal_dark,three channels; the second signal (e.g. GRABDA) alone dark for 100 s,19074,sig1 sig2 ctl,15.894572257995605,0.0,698.050-801.959,700.050-799.959,1589,False
+dark_end,whole fibre dark for the last 200 s,19074,sig ctl,15.894572257995605,0.0,998.027-1199.969,1000.027-1199.969,3179,False
+clock_offset,recording starts at 100 s; fibre dark 700-760 s,19074,sig ctl,15.894572257995605,100.0,698.016-761.974,700.016-759.974,954,False
+rate_63hz,"downsampled by 16 (63.6 Hz): fibre dark 600-660 s, control dark 400-410 s",76294,sig ctl,63.57828903198242,0.0,398.011-411.998;598.000-661.989,400.011-409.998;600.000-659.989,4451,False
+rate_raw,"not downsampled (1017 Hz), 120 s: signal dark 60-61 s (A was evaluated at 15.9 and 63.6 Hz only)",122070,sig ctl,1017.2526245117188,0.0,58.001-63.000,60.001-61.000,1017,False

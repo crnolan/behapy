@@ -1,0 +1,1256 @@
+"""A project folder and the recordings in it.
+
+``RecordingId`` is the identity of one recording: its subject, session,
+task, run and label (the recording site). ``Dataset`` is one project
+folder. Every file of a project that belongs to a recording is found,
+read and written through it, and every path is built here, from
+``RecordingId.stem``::
+
+    <root>/
+      etc/preprocess.json                      the preprocess config
+      rawdata/sub-<subject>/ses-<session>/
+        <run stem>_events.csv                  the events of a run
+        fp/<stem>_channel-<channel>.npy|.json  a raw recording, per channel
+        fp/<stem>.parquet|.json                a raw recording, one file
+      derivatives/preprocess/sub-<subject>/ses-<session>/
+        <stem>_rejected-intervals.csv          hand-made inputs to
+        <stem>_preprocess.json                 preprocessing
+      derivatives/<name>/sub-<subject>/ses-<session>/fp/
+        <stem>.parquet|.json                   a preprocessed recording
+
+with ``<stem>`` =
+``sub-<subject>_ses-<session>_task-<task>_run-<run>_label-<label>`` and
+``<run stem>`` the same without the label.
+
+A preprocessed recording is stored in format ``FORMAT_VERSION``: the
+parquet file holds the samples with the column levels ``(signal,
+quantity)`` (``behapy.containers.Preprocessed``), and the JSON file
+holds ``format_version``, ``behapy_version``, ``id``, ``fs``,
+``n_samples``, ``duration_s``, ``n_valid`` per signal, ``types``,
+``references``, ``fits`` and ``config``. A JSON file without
+``format_version`` was written before this format, and so was a parquet
+file without a JSON file beside it: a derivative that holds one is of
+the old format, is not read and is never written into.
+"""
+from __future__ import annotations
+
+import enum
+import glob
+import json
+import logging
+import numbers
+import re
+from dataclasses import astuple, dataclass
+from pathlib import Path
+from typing import ClassVar
+
+import numpy as np
+import pandas as pd
+from intervaltree import IntervalTree
+
+from . import __version__
+from . import config as _config
+from .containers import Derivative, OldFormatError, Preprocessed, Raw
+from .fp.io import downsample
+from .fp.normalise import normalise
+from .fp.rejection import reject
+
+__all__ = [
+    "RecordingId",
+    "PreprocessStatus",
+    "Dataset",
+    "RESERVED_DERIVATIVE",
+    "FORMAT_VERSION",
+]
+
+logger = logging.getLogger(__name__)
+
+# The folder of derivatives/ that holds the hand-made inputs to
+# preprocessing. It is not a derivative and cannot be the name of one.
+RESERVED_DERIVATIVE = "preprocess"
+
+_PART = r"([^_]+)"
+_STEM_RE = re.compile(
+    rf"sub-{_PART}_ses-{_PART}_task-{_PART}_run-{_PART}_label-{_PART}"
+)
+
+# The format of a stored preprocessed recording, in its JSON file.
+FORMAT_VERSION = 2
+
+# The code that reads a derivative of the old format.
+_OLD_FORMAT_READER = (
+    "an earlier version of behapy reads it; this version "
+    "does not. Dataset.preprocess writes the new format under another "
+    "derivative name."
+)
+
+
+@dataclass(frozen=True, order=True)
+class RecordingId:
+    """The identity of one recording.
+
+    Recordings compare and sort by their five names, in the order of
+    ``LEVELS``. A whole number given for a name is converted to its
+    string, so that ``run=1`` and ``run="1"`` name the same recording.
+    The names are parts of file names, joined by underscores: a name
+    that holds an underscore can be read and written, but the listings
+    of ``Dataset``, which read the names back from the file names, do
+    not find it.
+
+    Args:
+        subject: The subject.
+        session: The session.
+        task: The task.
+        run: The run of the task within the session.
+        label: The recording site, for example ``"LDMS"``.
+    """
+
+    subject: str
+    session: str
+    task: str
+    run: str
+    label: str
+
+    # The names of the five parts, in the order of the fields. They are
+    # also the names of the index levels of frames that hold several
+    # recordings.
+    LEVELS: ClassVar[tuple[str, ...]] = ("subject", "session", "task", "run", "label")
+
+    def __post_init__(self):
+        for level in self.LEVELS:
+            value = getattr(self, level)
+            is_number = isinstance(value, numbers.Integral) and not isinstance(
+                value, bool
+            )
+            if not (is_number or isinstance(value, str)):
+                raise TypeError(
+                    f"The {level} of a recording must be a string, not {value!r}."
+                )
+            # A plain str, also for a number or a numpy string of a table row.
+            object.__setattr__(self, level, str(value))
+
+    @property
+    def stem(self) -> str:
+        """The start of the name of every file of the recording."""
+        return f"{self.run_stem}_label-{self.label}"
+
+    @property
+    def run_stem(self) -> str:
+        """The start of the name of the files of the run, which have no label."""
+        return (
+            f"sub-{self.subject}_ses-{self.session}_task-{self.task}_run-{self.run}"
+        )
+
+    @property
+    def session_folder(self) -> str:
+        """The folder of the session, relative to ``rawdata`` or a derivative."""
+        return f"sub-{self.subject}/ses-{self.session}"
+
+    @classmethod
+    def from_stem(cls, stem: str) -> RecordingId:
+        """The recording that a stem names; ValueError if it names none."""
+        match = _STEM_RE.fullmatch(stem)
+        if match is None:
+            raise ValueError(f"Not the stem of a recording: {stem!r}.")
+        return cls(*match.groups())
+
+    def __str__(self):
+        return self.stem
+
+
+class PreprocessStatus(enum.Enum):
+    """What ``Dataset.preprocess`` did with a recording.
+
+    Only ``WRITTEN`` is true in a condition, as the True that the
+    function returned before; the other members are false.
+    """
+
+    # The recording was processed and stored.
+    WRITTEN = "written"
+    # A result is stored and ``overwrite`` is false; nothing was written.
+    EXISTS = "exists"
+    # The recording has no rejections file; nothing was written.
+    NO_REJECTIONS_FILE = "no_rejections_file"
+    # The folder of the derivative holds data of the old format; nothing
+    # was written, for this recording or any other.
+    OLD_FORMAT = "old_format"
+
+    def __bool__(self):
+        return self is PreprocessStatus.WRITTEN
+
+
+def _filters(filters: dict) -> dict:
+    """The filters of a listing as strings; TypeError for an unknown name."""
+    unknown = [key for key in filters if key not in RecordingId.LEVELS]
+    if unknown:
+        raise TypeError(
+            f"Unknown filter(s) {', '.join(map(repr, unknown))}; recordings are "
+            f"selected by {', '.join(RecordingId.LEVELS)}."
+        )
+    out = {}
+    for key, value in filters.items():
+        if value is None:
+            continue
+        if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+            value = str(value)
+        if not isinstance(value, str):
+            raise TypeError(f"The filter {key} must be a string, not {value!r}.")
+        out[key] = str(value)
+    return out
+
+
+# What follows the stem in the name of a file that makes a recording.
+_PARQUET = (".parquet", r"\.parquet")
+_CHANNEL_NPY = ("_channel-*.npy", r"_channel-[^_]+\.npy")
+
+
+def _list_stems(base: Path, filters: dict, suffixes: tuple) -> list:
+    """Recordings that have a file under ``base``, each once, sorted.
+
+    Args:
+        base: ``rawdata`` or the folder of a derivative.
+        filters: Level name to the value a recording must have.
+        suffixes: What may follow the stem in the name of a file under
+            ``sub-*/ses-*/fp/``, each as a pair of a ``glob`` pattern
+            and a regular expression.
+
+    Returns:
+        A sorted list of RecordingId. A file whose name gives another
+        subject or session than its folder is left out with a warning.
+    """
+    part = {
+        level: glob.escape(filters[level]) if level in filters else "*"
+        for level in RecordingId.LEVELS
+    }
+    stem = (
+        f"sub-{part['subject']}_ses-{part['session']}_task-{part['task']}"
+        f"_run-{part['run']}_label-{part['label']}"
+    )
+    folder = f"sub-{part['subject']}/ses-{part['session']}/fp"
+    found = set()
+    for pattern, tail in suffixes:
+        name_re = re.compile(_STEM_RE.pattern + tail)
+        for fn in base.glob(f"{folder}/{stem}{pattern}"):
+            match = name_re.fullmatch(fn.name)
+            if match is None:
+                continue
+            rec = RecordingId(*match.groups()[:5])
+            if any(getattr(rec, key) != value for key, value in filters.items()):
+                continue
+            if fn.parent.parent.relative_to(base).as_posix() != rec.session_folder:
+                logger.warning(
+                    f"{fn} is not in the folder of its subject and session "
+                    f"({rec.session_folder}) and is left out."
+                )
+                continue
+            found.add(rec)
+    return sorted(found)
+
+
+def _check_overrides(overrides, source: str) -> dict:
+    """Checked copy of the settings of one recording; ValueError that names ``source``.
+
+    Args:
+        overrides: A partial config in the dict form (``behapy.config``).
+        source: The file, or what else to call the settings in a message.
+
+    Returns:
+        The settings as the config keeps them, without sections that
+        hold nothing.
+    """
+    try:
+        if isinstance(overrides, dict) and "default_derivative" in overrides:
+            raise ValueError(
+                "'default_derivative' cannot be set for one recording; it "
+                "belongs to the config of the project."
+            )
+        checked = _config.check_config_dict(overrides)
+    except ValueError as e:
+        raise ValueError(f"{source}: {e}") from None
+    return {key: value for key, value in checked.items() if value != {}}
+
+
+def _timedelta_index(data: pd.DataFrame) -> pd.DataFrame:
+    """``data`` with its index, given in seconds, as a TimedeltaIndex named ``time``."""
+    if not pd.api.types.is_timedelta64_dtype(data.index):
+        data.index = pd.to_timedelta(data.index, unit="s")
+        data.index.name = "time"
+    return data
+
+
+def _format_version(meta_fn: Path):
+    """``format_version`` of the JSON file of a preprocessed recording.
+
+    Returns:
+        None for a file of the old format: one without the key, or one
+        that is not a JSON object.
+    """
+    try:
+        with open(meta_fn, "r") as file:
+            meta = json.load(file)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    return meta.get("format_version")
+
+
+def _check_format(version, fn: Path) -> None:
+    """ValueError for a ``format_version`` that this version does not read."""
+    if version != FORMAT_VERSION:
+        raise ValueError(
+            f"{fn} has format_version {version!r}, and this version of behapy "
+            f"reads and writes format {FORMAT_VERSION}: a later version wrote "
+            "the file."
+        )
+
+
+class Dataset:
+    """One project folder: raw data, the hand-made inputs to preprocessing, and its derivatives.
+
+    - ``rawdata/`` holds the raw recordings and the events files.
+    - ``derivatives/<name>/`` holds one derivative: the recordings as
+      ``preprocess`` normalised them under that name.
+    - ``derivatives/preprocess/`` is not a derivative. It holds the
+      hand-made inputs to preprocessing, per recording: the rejected
+      intervals (``<stem>_rejected-intervals.csv``) and the settings of
+      the recording (``<stem>_preprocess.json``, a partial preprocess
+      config). Its name is reserved: no derivative can be called
+      ``preprocess``.
+    - ``etc/preprocess.json`` is the preprocess config
+      (``behapy.config.PreprocessConfig``).
+
+    Where a method takes the name of a derivative and none is given, the
+    name is the argument ``derivative`` of the Dataset, and without that
+    the value of ``default_derivative`` in the preprocess config. With
+    neither, the call raises ValueError; the one derivative of a project
+    that has exactly one is not taken.
+
+    Args:
+        root: The root folder of the project.
+        derivative: The name of the derivative to use where a method is
+            given none.
+    """
+
+    def __init__(self, root, derivative: str | None = None):
+        self.root = Path(root)
+        self._derivative = derivative
+        # derivative name -> the JSON files that are known to be of the
+        # current format (see _old_format_file)
+        self._current_format = {}
+
+    def __repr__(self):
+        if self._derivative is None:
+            return f"Dataset({str(self.root)!r})"
+        return f"Dataset({str(self.root)!r}, derivative={self._derivative!r})"
+
+    # ------------------------------------------------------------------
+    # Paths
+
+    def config_path(self) -> Path:
+        """Path of the preprocess config, ``etc/preprocess.json``."""
+        return _config.preprocess_config_path(self.root)
+
+    def session_path(self, rec: RecordingId, name: str | None = None) -> Path:
+        """Folder of the session of a recording.
+
+        Args:
+            rec: The recording.
+            name: None for the folder under ``rawdata``; otherwise the
+                name of a folder of ``derivatives``, which may be
+                ``"preprocess"``.
+        """
+        base = "rawdata" if name is None else f"derivatives/{name}"
+        return self.root / base / rec.session_folder
+
+    def raw_path(
+        self, rec: RecordingId, channel: str | None = None, ext: str | None = None
+    ) -> Path:
+        """Path of a file of a raw recording.
+
+        Args:
+            rec: The recording.
+            channel: The channel, for a recording stored per channel;
+                None for a recording stored as one file.
+            ext: The extension without its dot: ``"npy"`` (the default
+                with a channel) or ``"parquet"`` (the default without)
+                for the samples, ``"json"`` for the metadata beside them.
+        """
+        if channel is None:
+            name = f"{rec.stem}.{ext or 'parquet'}"
+        else:
+            name = f"{rec.stem}_channel-{channel}.{ext or 'npy'}"
+        return self.session_path(rec) / "fp" / name
+
+    def events_path(self, rec: RecordingId, name: str = "events") -> Path:
+        """Path of the events file of the run of a recording.
+
+        The file belongs to the run and has no label in its name, so the
+        recordings of one run share it.
+
+        Args:
+            rec: A recording of the run.
+            name: The last part of the name of the file. ``tdt2bids``
+                writes one file per epoc stream and gives it the label
+                of the stream here.
+        """
+        return self.session_path(rec) / f"{rec.run_stem}_{name}.csv"
+
+    def rejections_path(self, rec: RecordingId) -> Path:
+        """Path of the rejections file of a recording."""
+        return (
+            self.session_path(rec, RESERVED_DERIVATIVE)
+            / f"{rec.stem}_rejected-intervals.csv"
+        )
+
+    def overrides_path(self, rec: RecordingId) -> Path:
+        """Path of the settings of one recording (see load_overrides)."""
+        return (
+            self.session_path(rec, RESERVED_DERIVATIVE)
+            / f"{rec.stem}_preprocess.json"
+        )
+
+    def _old_settings_path(self, rec: RecordingId) -> Path:
+        """Path of the settings file of earlier versions, which held two
+        settings of the joint fit; ``behapy.convert`` rewrites it."""
+        return (
+            self.session_path(rec, RESERVED_DERIVATIVE)
+            / f"{rec.stem}_joint-settings.json"
+        )
+
+    def preprocessed_path(
+        self, rec: RecordingId, name: str | None = None, ext: str = "parquet"
+    ) -> Path:
+        """Path of a file of a preprocessed recording.
+
+        Args:
+            rec: The recording.
+            name: The derivative; None for the default derivative.
+            ext: ``"parquet"`` for the samples, ``"json"`` for their
+                metadata.
+        """
+        name = self._derivative_name(name)
+        return self.session_path(rec, name) / "fp" / f"{rec.stem}.{ext}"
+
+    # ------------------------------------------------------------------
+    # Config
+
+    def load_config(self) -> _config.PreprocessConfig:
+        """The preprocess config of the project.
+
+        Returns:
+            The config that ``etc/preprocess.json`` holds, with the
+            default for every key that the file does not have; the
+            default config for a project without the file.
+
+        Raises:
+            ValueError: If the file is not a preprocess config: it holds
+                a section or key that the config does not have, an
+                invalid method name or a value of the wrong kind
+                (``PreprocessConfig.from_dict``), or it is not JSON. The
+                message names the file. A file that an earlier version
+                of behapy wrote holds such keys, and ``behapy convert``
+                rewrites it; the message says so when the converter
+                would change the file (``behapy.convert.convert_config``).
+        """
+        fn = self.config_path()
+        try:
+            with open(fn, "r") as file:
+                stored = json.load(file)
+        except FileNotFoundError:
+            logger.info(f"No preprocess config found at {fn}, using default config.")
+            return _config.PreprocessConfig()
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{fn} is not a preprocess config: not JSON ({e}).") from None
+        try:
+            return _config.PreprocessConfig.from_dict(stored)
+        except ValueError as e:
+            message = f"{fn} is not a preprocess config of this version of behapy: {e}"
+        from .convert import convert_config
+
+        if convert_config(stored)[0] != stored:
+            message += (
+                " It holds what an earlier version wrote, and the converter "
+                f"changes it: 'behapy convert {self.root} --apply' (without "
+                "--apply it reports what it would change)."
+            )
+        raise ValueError(message)
+
+    def save_config(self, config: _config.PreprocessConfig) -> None:
+        """Write the preprocess config of the project.
+
+        Args:
+            config: The config. Its dict form is checked before anything
+                is written, and written as ``etc/preprocess.json``.
+
+        Raises:
+            TypeError: If ``config`` is not a PreprocessConfig.
+            ValueError: If it holds a value that ``from_dict`` refuses;
+                the file is then left as it is.
+        """
+        if not isinstance(config, _config.PreprocessConfig):
+            raise TypeError(
+                "config must be a behapy.config.PreprocessConfig, not "
+                f"{type(config).__name__}; PreprocessConfig.from_dict makes "
+                "one from a dict."
+            )
+        stored = _config.PreprocessConfig.from_dict(config.to_dict()).to_dict()
+        fn = self.config_path()
+        fn.parent.mkdir(parents=True, exist_ok=True)
+        with open(fn, "w", newline="\n") as file:
+            json.dump(stored, file, indent=4)
+        logger.debug(f"Saved preprocess config to {fn}")
+
+    # ------------------------------------------------------------------
+    # Raw data
+
+    def recordings(self, **filters) -> list[RecordingId]:
+        """The raw recordings of the project, each once, sorted.
+
+        A recording is listed when ``rawdata/sub-<subject>/
+        ses-<session>/fp/`` holds its parquet file or the ``.npy`` file
+        of one of its channels.
+
+        Args:
+            **filters: Any of ``subject``, ``session``, ``task``, ``run``
+                and ``label``, each with the value that the recordings
+                must have. Another name raises TypeError.
+        """
+        return _list_stems(
+            self.root / "rawdata", _filters(filters), (_PARQUET, _CHANNEL_NPY)
+        )
+
+    def _channel_files(self, rec: RecordingId) -> list[tuple[str, Path]]:
+        """(channel, path of its ``.npy`` file) of a recording stored per channel.
+
+        The channels are sorted by their names, which is the order of
+        the columns of ``load_raw``.
+        """
+        prefix = f"{rec.stem}_channel-"
+        folder = self.session_path(rec) / "fp"
+        channels = []
+        for fn in folder.glob(f"{glob.escape(prefix)}*.npy"):
+            channel = fn.name[len(prefix):-len(".npy")]
+            if channel and "_" not in channel:
+                channels.append((channel, fn))
+        return sorted(channels)
+
+    def load_raw(self, rec: RecordingId) -> Raw:
+        """Load the raw channels of one recording.
+
+        A recording stored as one parquet file is read from it; otherwise
+        its channels are read from their ``.npy`` files.
+
+        Args:
+            rec: The recording.
+
+        Returns:
+            A ``behapy.containers.Raw``. Its ``data`` has one column per
+            channel, sorted by the names of the channels, and a
+            TimedeltaIndex named ``time`` on the clock of the recording,
+            which starts at the start time of the recording. ``fs`` is
+            the sampling rate in Hz, ``types`` and ``references`` are
+            those of the channels, and ``id`` is ``rec``.
+
+            Channels that differ in length are all cut to the shortest,
+            and one warning gives the length of each.
+
+        Raises:
+            FileNotFoundError: The recording has neither a parquet file
+                nor a channel file.
+            ValueError: The channels differ in their sampling rate or
+                their start time, or the JSON file of a recording stored
+                as one parquet file lacks ``fs``, ``types`` or
+                ``references``.
+        """
+        data_fn = self.raw_path(rec)
+        if data_fn.exists():
+            data = _timedelta_index(pd.read_parquet(data_fn))
+            meta_fn = self.raw_path(rec, ext="json")
+            with open(meta_fn, "r") as file:
+                meta = json.load(file)
+            missing = [key for key in ("fs", "types", "references") if key not in meta]
+            if missing:
+                raise ValueError(
+                    f"{meta_fn} does not hold {', '.join(missing)}, which a raw "
+                    "recording needs."
+                )
+            return Raw(
+                data=data[sorted(data.columns)],
+                fs=meta["fs"],
+                types=meta["types"],
+                references=meta["references"],
+                id=rec,
+            )
+
+        channels = self._channel_files(rec)
+        if not channels:
+            raise FileNotFoundError(
+                f"No raw data for recording {rec}: neither {data_fn} nor a "
+                f"channel file {self.raw_path(rec, '*')} exists."
+            )
+        samples = {}
+        t0 = None
+        fs = None
+        channel_types = {}
+        references = {}
+        for channel, fn in channels:
+            with open(self.raw_path(rec, channel, "json")) as file:
+                meta = json.load(file)
+            samples[channel] = np.load(fn).astype(np.float64)
+            if fs is None:
+                fs = meta["fs"]
+            if t0 is None:
+                t0 = meta["start_time"]
+            if (fs != meta["fs"]) or (t0 != meta["start_time"]):
+                raise ValueError(
+                    "Unequal sample frequencies and/or start times "
+                    f"for recording {rec}"
+                )
+            if "type" in meta:
+                channel_types[channel] = meta["type"]
+            elif channel in ["iso", "isos", "isosbestic"]:
+                channel_types[channel] = "isosbestic"
+            else:
+                channel_types[channel] = "unknown"
+            if (
+                "reference" in meta
+                and meta["reference"] is not None
+                and meta["reference"] != ""
+            ):
+                references[channel] = meta["reference"]
+            else:
+                references[channel] = None
+
+        lengths = {channel: d.shape[0] for channel, d in samples.items()}
+        n = min(lengths.values())
+        if any(length != n for length in lengths.values()):
+            logger.warning(
+                f"The channels of recording {rec} differ in length ("
+                + ", ".join(f"{channel}: {length}" for channel, length in lengths.items())
+                + f" samples); all are cut to the shortest, {n} samples."
+            )
+        t = pd.Index(np.arange(n) / fs + t0, name="time")
+        time = pd.to_timedelta(t, unit="s")
+        time.name = "time"
+        data = pd.DataFrame(
+            {channel: d[:n] for channel, d in samples.items()}, index=time
+        )
+        return Raw(
+            data=data, fs=fs, types=channel_types, references=references, id=rec
+        )
+
+    # ------------------------------------------------------------------
+    # Events
+
+    def _load_run_events(self, rec: RecordingId) -> pd.DataFrame:
+        fn = self.events_path(rec)
+        if not fn.exists():
+            raise FileNotFoundError(f"Events file {fn} does not exist")
+        events = pd.read_csv(fn, index_col=0)
+        events.index = pd.to_timedelta(events.index, unit="s")
+        if "event_id" not in events.columns:
+            raise ValueError(f"Events file {fn} has no column event_id")
+        events = events.set_index("event_id", append=True)
+        shared = int(events.index.duplicated(keep=False).sum())
+        if shared:
+            logger.warning(
+                f"{shared} events of {fn} share their onset and event_id "
+                "with another event. All of them are returned; a join on "
+                "the index of the events repeats the rows of such events."
+            )
+        return events.sort_index()
+
+    def load_events(self, rec: RecordingId | None = None, **filters) -> pd.DataFrame:
+        """Load the events of one run, or of every raw recording.
+
+        Args:
+            rec: A recording. Its events are those of its run; two
+                recordings of one run share the events file.
+            **filters: Without ``rec``: any of ``subject``, ``session``,
+                ``task``, ``run`` and ``label``, as for ``recordings``.
+
+        Returns:
+            An events frame, sorted by its index, with the column
+            ``duration`` and any other column of the events file. With
+            ``rec``, the events of its run, indexed by ``onset`` (a
+            Timedelta on the clock of the recording) and ``event_id``,
+            the type of the event. Without it, the events of every raw
+            recording that the filters select, indexed by the five
+            names of the recording, ``onset`` and ``event_id``.
+
+            Two events of one type at one onset are both returned, so
+            the index need not be unique. For a file that holds such
+            events one warning gives their number.
+
+        Raises:
+            FileNotFoundError: A recording has no events file, or, without
+                ``rec``, no raw recording is selected.
+            ValueError: An events file has no column ``event_id``.
+        """
+        if rec is not None:
+            if filters:
+                raise TypeError("Give a recording or filters, not both.")
+            return self._load_run_events(rec)
+        recordings = self.recordings(**filters)
+        if not recordings:
+            selected = _filters(filters)
+            raise FileNotFoundError(
+                f"No raw recording under {self.root / 'rawdata'}"
+                + (f" matches {selected}." if selected else ".")
+            )
+        # the recordings of a run share its events file: read it once
+        files = {}
+        events = {}
+        for r in recordings:
+            fn = self.events_path(r)
+            if fn not in files:
+                files[fn] = self._load_run_events(r)
+            events[astuple(r)] = files[fn]
+        return pd.concat(events, names=RecordingId.LEVELS)
+
+    # ------------------------------------------------------------------
+    # The hand-made inputs to preprocessing
+
+    def load_rejections(self, rec: RecordingId) -> IntervalTree | None:
+        """Read the rejected intervals of one recording from its rejections file.
+
+        Args:
+            rec: The recording.
+
+        Returns:
+            None when the recording has no rejections file. Otherwise an
+            IntervalTree of the rejected intervals, in seconds on the
+            clock of the recording. A file without intervals gives a tree
+            without intervals, whether it holds the header only or
+            nothing at all. So None says that nobody has saved intervals
+            for the recording, and a tree without intervals that nothing
+            in it is rejected.
+        """
+        fn = self.rejections_path(rec)
+        if not fn.exists():
+            return None
+        try:
+            rej = pd.read_csv(fn)
+        except pd.errors.EmptyDataError:
+            # A file without any content.
+            return IntervalTree()
+        intervals = [(r.start_time, r.end_time) for r in rej.itertuples()]
+        return IntervalTree.from_tuples(intervals)
+
+    def save_rejections(self, rec: RecordingId, intervals: IntervalTree) -> None:
+        """Write the rejected intervals of one recording to its rejections file.
+
+        The file is ``<stem>_rejected-intervals.csv`` in
+        ``derivatives/preprocess/sub-<subject>/ses-<session>/``, with the
+        columns ``start_time`` and ``end_time``. An existing file is
+        replaced.
+
+        Args:
+            rec: The recording.
+            intervals: An IntervalTree of the intervals to reject, in
+                seconds on the clock of the recording. Overlapping
+                intervals are merged, in ``intervals`` itself. A tree
+                without intervals writes a file that holds the header
+                only: it records that the recording was looked at and
+                that nothing is rejected, and ``preprocess`` processes
+                such a recording.
+        """
+        fn = self.rejections_path(rec)
+        intervals.merge_overlaps()
+        df = pd.DataFrame.from_records(
+            [(b[0], b[1]) for b in list(intervals)], columns=["start_time", "end_time"]
+        )
+        fn.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(fn, index=False, lineterminator="\n")
+
+    def load_overrides(self, rec: RecordingId) -> dict:
+        """Load the settings that belong to one recording.
+
+        The file lies beside the rejected intervals of the recording
+        (``overrides_path``) and holds a partial preprocess config in
+        the dict form (``behapy.config``), for example
+        ``{"joint": {"reference_window": [300, 900]}}``,
+        ``{"normalisation": {"isosbestic": "sequential"}}`` or
+        ``{"downsample_factor": 16}``. It may hold any key of the config
+        except ``default_derivative``. Times are in seconds on the clock
+        of the recording, as the rejected intervals are.
+
+        In ``preprocess`` these values replace those of the config of
+        the project for this recording
+        (``PreprocessConfig.with_overrides``); the other keys, those of
+        the same section among them, keep the values of the project.
+
+        Returns:
+            The settings that the file holds, checked; an empty dict if
+            there is no file.
+
+        Raises:
+            ValueError: If the file holds a key that the config does not
+                have, ``default_derivative``, an invalid method name or
+                a value of the wrong kind. The message names the file.
+        """
+        fn = self.overrides_path(rec)
+        if not fn.exists():
+            return {}
+        with open(fn, "r") as file:
+            try:
+                overrides = json.load(file)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{fn}: not JSON ({e}).") from None
+        return _check_overrides(overrides, str(fn))
+
+    def save_overrides(self, rec: RecordingId, overrides: dict) -> None:
+        """Save the settings that belong to one recording.
+
+        Args:
+            rec: The recording.
+            overrides: A partial preprocess config in the dict form (see
+                load_overrides). An empty dict removes the file.
+
+        Raises:
+            ValueError: As load_overrides; nothing is written then.
+        """
+        fn = self.overrides_path(rec)
+        overrides = _check_overrides(overrides, "The settings of a recording")
+        if not overrides:
+            fn.unlink(missing_ok=True)
+            return
+        fn.parent.mkdir(parents=True, exist_ok=True)
+        with open(fn, "w", newline="\n") as file:
+            json.dump(overrides, file, indent=4)
+
+    # ------------------------------------------------------------------
+    # Derivatives
+
+    def derivatives(self) -> list[str]:
+        """The names of the derivatives that hold preprocessed data, sorted.
+
+        A folder of ``derivatives/`` is listed when it holds at least one
+        ``sub-*/ses-*/fp/*.parquet``, so folders of other tools are not.
+        ``preprocess`` is never listed: it holds the hand-made inputs to
+        preprocessing.
+        """
+        base = self.root / "derivatives"
+        if not base.is_dir():
+            return []
+        return sorted(
+            folder.name
+            for folder in base.iterdir()
+            if folder.is_dir()
+            and folder.name != RESERVED_DERIVATIVE
+            and any(folder.glob("sub-*/ses-*/fp/*.parquet"))
+        )
+
+    @property
+    def default_derivative(self) -> str:
+        """The derivative that is used where a method is given no name.
+
+        It is the argument ``derivative`` of the Dataset, and without
+        that the value of ``default_derivative`` in the preprocess
+        config. Raises ValueError, with the derivatives found, when
+        neither names one.
+        """
+        return self._derivative_name(None)
+
+    def _derivative_name(
+        self, name: str | None, config: _config.PreprocessConfig | None = None
+    ) -> str:
+        """The name of the derivative that a call means; ValueError if it has none.
+
+        Args:
+            name: The name given to the call, or None.
+            config: The preprocess config, if the caller has loaded it.
+        """
+        source = "The derivative name"
+        if name is None:
+            name = self._derivative
+            source = "The argument 'derivative' of the Dataset"
+        if name is None:
+            if config is None:
+                config = self.load_config()
+            name = config.default_derivative
+            source = f"'default_derivative' in {self.config_path()}"
+        if name is None:
+            found = self.derivatives()
+            raise ValueError(
+                "No derivative is named: give its name, give the Dataset the "
+                "argument 'derivative', or set 'default_derivative' in "
+                f"{self.config_path()}. Derivatives found in "
+                f"{self.root / 'derivatives'}: "
+                + (", ".join(found) if found else "none")
+                + "."
+            )
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+        ):
+            raise ValueError(
+                f"{source} must be the name of a folder of derivatives/, "
+                f"not {name!r}."
+            )
+        if name == RESERVED_DERIVATIVE:
+            raise ValueError(
+                f"{source} is '{RESERVED_DERIVATIVE}', which is reserved: "
+                f"derivatives/{RESERVED_DERIVATIVE} holds the rejected intervals "
+                "and the settings per recording, not a derivative. Please "
+                "choose a different name."
+            )
+        return name
+
+    def preprocess(
+        self, rec: RecordingId, name: str | None = None, overwrite: bool = False
+    ) -> PreprocessStatus:
+        """Normalise one recording and store the result in a derivative.
+
+        The raw recording is downsampled, the samples in its rejected
+        intervals are set to NaN, and each signal channel is normalised
+        with the method that the config gives the type of its reference
+        channel. The config is that of the project with the settings of
+        the recording in it (load_overrides), for the downsampling
+        factor as for the methods and their settings. The result is
+        written to ``derivatives/<name>/
+        sub-<subject>/ses-<session>/fp/`` as a parquet file, with a
+        JSON file beside it that holds what else a
+        ``behapy.containers.Preprocessed`` has (see the module
+        docstring).
+
+        A derivative that was written before format ``FORMAT_VERSION``
+        is never written into: when the folder of the derivative holds a
+        file of the old format, nothing is written for any recording,
+        also with ``overwrite``, so that a folder never holds both
+        formats and no old file is replaced. Such a derivative needs
+        another name.
+
+        A recording without a rejections file is not processed: nobody
+        has saved rejected intervals for it. A recording whose rejections
+        file holds no intervals is processed with nothing rejected (see
+        load_rejections and save_rejections).
+
+        Args:
+            rec: The recording.
+            name: The name of the derivative; None for the default
+                derivative. ``"preprocess"`` is reserved.
+            overwrite: Whether to replace a stored result. A recording
+                without a rejections file is not processed with
+                ``overwrite`` either, and a result stored for it stays as
+                it is.
+
+        Returns:
+            ``PreprocessStatus.WRITTEN`` when the recording was processed
+            and stored. With nothing written: ``EXISTS`` when a result is
+            already stored and ``overwrite`` is false, and
+            ``NO_REJECTIONS_FILE`` when the recording has no rejections
+            file. The check for a stored result comes before that one.
+            ``OLD_FORMAT`` when the folder of the derivative holds a file
+            of the old format; this check comes before both, and a
+            warning names the file.
+
+        Raises:
+            ValueError: If the config of the project or the settings of
+                the recording do not load, or if the recording still has
+                a settings file of an earlier version
+                (``<stem>_joint-settings.json``), which
+                ``behapy convert`` rewrites. Nothing is written then.
+        """
+        config = None
+        if name is None and self._derivative is None:
+            config = self.load_config()
+        name = self._derivative_name(name, config)
+        old = self._old_format_file(name)
+        if old is not None:
+            logger.warning(
+                f"The derivative {name} holds data of the old format ({old}), "
+                f"and nothing is written into it: {_OLD_FORMAT_READER}"
+            )
+            return PreprocessStatus.OLD_FORMAT
+        data_fn = self.preprocessed_path(rec, name)
+        meta_fn = self.preprocessed_path(rec, name, "json")
+        if not overwrite and (data_fn.exists() or meta_fn.exists()):
+            logger.info(
+                f"Preprocessed data for subject {rec.subject}, "
+                f"session {rec.session}, task {rec.task}, "
+                f"run {rec.run} and label {rec.label} already exists in "
+                f"derivative {name}, "
+                "skipping preprocessing, set overwrite to True to replace."
+            )
+            return PreprocessStatus.EXISTS
+
+        if config is None:
+            config = self.load_config()
+        intervals = self.load_rejections(rec)
+        # A recording without a rejections file is not processed.
+        if intervals is None:
+            logger.warning(
+                f"Recording for subject {rec.subject}, session {rec.session}, "
+                f"task {rec.task}, "
+                f"run {rec.run} and label {rec.label} has no rejections file, "
+                "skipping. "
+                "Save its rejected intervals in the dashboard, or write a file "
+                "without intervals with save_rejections and an empty IntervalTree."
+            )
+            return PreprocessStatus.NO_REJECTIONS_FILE
+        logger.info(
+            f"Preprocessing subject {rec.subject}, "
+            f"session {rec.session}, task {rec.task}, "
+            f"run {rec.run}, label {rec.label}..."
+        )
+        old_settings = self._old_settings_path(rec)
+        if old_settings.exists():
+            raise ValueError(
+                f"{old_settings} is a settings file of an earlier version of "
+                "behapy, and this recording is not processed while it is "
+                "there: its settings would be left out. "
+                f"'behapy convert {self.root} --apply' rewrites it as "
+                f"{self.overrides_path(rec).name}."
+            )
+        # The settings that belong to this recording replace those of the
+        # config of the project, which apply to every recording.
+        overrides = self.load_overrides(rec)
+        if overrides:
+            logger.info(f"Settings of this recording: {overrides}")
+            config = config.with_overrides(overrides)
+        raw = self.load_raw(rec)
+        raw = downsample(raw, config.downsample_factor)
+        pre = normalise(reject(raw, intervals), config)
+        meta = {
+            "format_version": FORMAT_VERSION,
+            "behapy_version": __version__,
+            "id": {level: getattr(rec, level) for level in RecordingId.LEVELS},
+            "fs": pre.fs,
+            "n_samples": len(pre.data),
+            "duration_s": len(pre.data) / pre.fs,
+            "n_valid": {
+                signal: int(pre.data[signal, "dff"].notna().sum())
+                for signal in pre.signals
+            },
+            "types": pre.types,
+            "references": pre.references,
+            "fits": pre.fits,
+            "config": pre.config,
+        }
+        data_fn.parent.mkdir(parents=True, exist_ok=True)
+        # The JSON file first: a parquet file without one counts as old.
+        with open(meta_fn, "w", newline="\n") as file:
+            json.dump(meta, file)
+        try:
+            pre.data.to_parquet(data_fn, engine="pyarrow")
+        except TypeError as e:
+            logger.warning(f"Serialization error with pyarrow: {e}")
+            pre.data.to_parquet(data_fn, engine="fastparquet")
+        self._current_format.setdefault(name, set()).add(meta_fn)
+        return PreprocessStatus.WRITTEN
+
+    def _old_format_file(self, name: str) -> Path | None:
+        """A file of the old format in the folder of a derivative, or None.
+
+        A JSON file without ``format_version`` is of the old format, and
+        so is a parquet file without a JSON file beside it. Each JSON
+        file is read once per Dataset; the files that this Dataset wrote
+        are not read.
+
+        Raises:
+            ValueError: A file has a ``format_version`` that this version
+                does not read.
+        """
+        current = self._current_format.setdefault(name, set())
+        base = self.root / "derivatives" / name
+        for fn in sorted(base.glob("sub-*/ses-*/fp/*")):
+            if fn.name.endswith(".parquet"):
+                if not fn.with_name(fn.name[: -len(".parquet")] + ".json").exists():
+                    return fn
+            elif fn.name.endswith(".json") and fn not in current:
+                version = _format_version(fn)
+                if version is None:
+                    return fn
+                _check_format(version, fn)
+                current.add(fn)
+        return None
+
+    def preprocessed(self, name: str | None = None, **filters) -> list[RecordingId]:
+        """The recordings that a derivative holds, each once, sorted.
+
+        Args:
+            name: The derivative; None for the default derivative.
+            **filters: As for ``recordings``.
+
+        Returns:
+            The recordings that have a parquet file in the derivative; an
+            empty list for a derivative without any.
+        """
+        name = self._derivative_name(name)
+        return _list_stems(
+            self.root / "derivatives" / name, _filters(filters), (_PARQUET,)
+        )
+
+    def _load_meta(self, rec: RecordingId, name: str) -> dict:
+        """The JSON file of a preprocessed recording of the current format.
+
+        Raises:
+            FileNotFoundError: The recording is not in the derivative.
+            OldFormatError: The recording is stored in the old format.
+            ValueError: A later version wrote the file, or it is stored
+                under the name of another recording.
+        """
+        data_fn = self.preprocessed_path(rec, name)
+        meta_fn = self.preprocessed_path(rec, name, "json")
+        if not data_fn.exists():
+            raise FileNotFoundError(
+                f"Cannot load preprocessed data for recording {rec} in "
+                f"derivative {name}: file {data_fn} not found."
+            )
+        version = _format_version(meta_fn) if meta_fn.exists() else None
+        if version is None:
+            raise OldFormatError(
+                f"{data_fn} is a preprocessed recording of the old format: "
+                + _OLD_FORMAT_READER
+            )
+        _check_format(version, meta_fn)
+        with open(meta_fn, "r") as file:
+            meta = json.load(file)
+        stored = RecordingId(**meta["id"])
+        if stored != rec:
+            raise ValueError(
+                f"{meta_fn} holds the recording {stored}, not {rec}."
+            )
+        return meta
+
+    def load_preprocessed(
+        self, rec: RecordingId, name: str | None = None
+    ) -> Preprocessed:
+        """Load one preprocessed recording of a derivative.
+
+        Args:
+            rec: The recording.
+            name: The derivative; None for the default derivative.
+
+        Returns:
+            The ``behapy.containers.Preprocessed`` that ``preprocess``
+            stored: the samples with a TimedeltaIndex named ``time`` and
+            the column levels ``(signal, quantity)``, the sampling rate,
+            the fit records, the types and references of the channels,
+            and the config that was applied.
+
+        Raises:
+            FileNotFoundError: The recording is not in the derivative.
+            OldFormatError: The recording was written before format
+                ``FORMAT_VERSION``. The message names the code that
+                reads it.
+        """
+        name = self._derivative_name(name)
+        meta = self._load_meta(rec, name)
+        data = pd.read_parquet(self.preprocessed_path(rec, name))
+        return Preprocessed(
+            data=data,
+            fs=meta["fs"],
+            fits=meta["fits"],
+            types=meta["types"],
+            references=meta["references"],
+            id=rec,
+            config=meta.get("config"),
+        )
+
+    def _events_of(self, recordings: list) -> pd.DataFrame:
+        """The events of some recordings; no rows for one without an events file."""
+        files = {}
+        events = {}
+        for rec in recordings:
+            fn = self.events_path(rec)
+            if fn not in files:
+                try:
+                    files[fn] = self._load_run_events(rec)
+                except FileNotFoundError:
+                    files[fn] = None
+            if files[fn] is None:
+                logger.warning(
+                    f"No events found for subject {rec.subject}, "
+                    f"session {rec.session}, task {rec.task} and "
+                    f"run {rec.run}"
+                )
+            else:
+                events[astuple(rec)] = files[fn]
+        if events:
+            return pd.concat(events, names=RecordingId.LEVELS)
+        index = pd.MultiIndex.from_arrays(
+            [pd.Index([], dtype=object) for _ in RecordingId.LEVELS]
+            + [pd.to_timedelta([]), pd.Index([], dtype=object)],
+            names=[*RecordingId.LEVELS, "onset", "event_id"],
+        )
+        return pd.DataFrame({"duration": pd.Series(dtype=float)}, index=index)
+
+    def derivative(self, name: str | None = None, **filters) -> Derivative:
+        """Load a derivative: the table of its recordings, and their events.
+
+        The samples are not read here: ``Derivative.dff``,
+        ``Derivative.z`` and ``Derivative.load`` read them.
+
+        Args:
+            name: The derivative; None for the default derivative.
+            **filters: As for ``recordings``.
+
+        Returns:
+            A ``behapy.containers.Derivative`` of the recordings that
+            the filters select:
+
+            - ``recordings``: one row per recording and signal, with the
+              sampling rate, the method and the other columns that
+              ``Derivative`` describes, read from the JSON files.
+            - ``events``: the events of ``load_events`` for each
+              recording, indexed by the five names, ``onset`` and
+              ``event_id``. A recording without an events file has no
+              rows; a warning is logged for it.
+
+        Raises:
+            FileNotFoundError: The derivative holds no recording (that
+                the filters select).
+            OldFormatError: The derivative holds a file that was written
+                before format ``FORMAT_VERSION``. The message names the
+                code that reads it.
+        """
+        name = self._derivative_name(name)
+        found = self.preprocessed(name, **filters)
+        if not found:
+            selected = _filters(filters)
+            raise FileNotFoundError(
+                f"No preprocessed recording in {self.root / 'derivatives' / name}"
+                + (f" matches {selected}." if selected else ".")
+            )
+        old = self._old_format_file(name)
+        if old is not None:
+            raise OldFormatError(
+                f"The derivative {name} of {self.root} is of the old format "
+                f"({old}): " + _OLD_FORMAT_READER
+            )
+        columns = [
+            "fs", "method", "zero_level", "control", "control_type",
+            "n_samples", "duration_s", "n_valid", "behapy_version",
+        ]
+        rows = []
+        for rec in found:
+            meta = self._load_meta(rec, name)
+            for signal, fit in meta["fits"].items():
+                rows.append(
+                    astuple(rec)
+                    + (
+                        signal,
+                        float(meta["fs"]),
+                        fit["method"],
+                        fit["zero_level"],
+                        fit["channels"]["control"],
+                        fit["channels"]["control_type"],
+                        meta["n_samples"],
+                        meta["duration_s"],
+                        meta["n_valid"][signal],
+                        meta["behapy_version"],
+                    )
+                )
+        levels = [*RecordingId.LEVELS, "signal"]
+        recordings = (
+            pd.DataFrame(rows, columns=levels + columns).set_index(levels).sort_index()
+        )
+        return Derivative(
+            dataset=self, name=name, recordings=recordings, events=self._events_of(found)
+        )

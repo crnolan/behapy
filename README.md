@@ -1,34 +1,387 @@
 # behapy
-Behavioural neuroscience data wrangling and analysis tools
+
+Fibre photometry preprocessing and analysis for behavioural neuroscience:
+raw recordings in a BIDS-like project folder, rejected intervals and
+settings set in a dashboard, normalisation to dF/F, and response
+templates of behavioural events.
+
+Version 0.9.0. [CHANGELOG.md](CHANGELOG.md) lists what changed since
+earlier versions, and how a script written for them is rewritten.
 
 ## Installation
 
-Execute the following from the project folder in a shell with conda on the path:
+behapy needs Python 3.14 or later. From the folder of the repository:
+
+```bash
+pip install -e .                     # the package and the behapy command
+pip install -e ".[dashboard]"        # with the dashboard and the viewer
+pip install -e ".[dashboard,test]"   # and pytest, to run the tests
+```
+
+The extra `dashboard` installs `panel`, `holoviews`, `bokeh` and
+`param`; without it `behapy dashboard` and `behapy view` name the
+command that installs them. Or with conda, from conda-forge:
 
 ```bash
 conda env create -f environment.yaml
 conda activate behapy
-pip install -e .
+pip install -e . --no-deps
 ```
 
-## Examples
+`behapy --version` prints the version.
 
-There is a MedPC event reading example in the examples subfolder. This example by default assumes MedPC data files are in the same folder as the notebook file.
+## The pipeline
 
+```
+behapy tdt2bids <session_fn> <experiment_fn> <root> [--sourcedata-root DIR]
+behapy dashboard <root>
+behapy preprocess <root> [<derivative>] [--overwrite]
+behapy view <root> [<derivative>]
+```
 
-## Preprocessing
+1. **`behapy tdt2bids`** converts the TDT tanks that a sessions file
+   lists into raw recordings, one file per channel, and the events of
+   each run, under `<root>/rawdata`. `behapy medpc2csv <source_pattern>
+   <output_path> <config_fn>` converts MedPC files into two CSV files,
+   the information of each file and the events of all of them.
+2. **`behapy dashboard <root>`** opens the preprocessing dashboard in a
+   browser. For each recording it shows the raw channels and what
+   preprocessing would make of them. In it you set:
+   - the **rejected intervals** of the recording. The first time a
+     recording is opened, the dashboard saves what
+     `behapy.fp.find_disconnects` finds (the samples at which a channel
+     or the whole fibre lost its light). With *Reject* chosen above the
+     trace, a box selection adds an interval and a double tap removes
+     the interval under it. The buttons reset the intervals, find the
+     disconnects again, or reject the recording before its first event
+     and after its last.
+   - the **settings of the project**, `etc/preprocess.json`: the
+     downsampling factor, the method for each type of reference channel,
+     and the settings of `detrend` and of the joint fit.
+   - the **settings of the recording**: its reference window (with
+     *Reference window* chosen, a box selection sets it) and its fixed
+     steps (with *Fixed step*, a box selection adds one at its start and
+     a double tap removes the nearest). They apply to that recording
+     only.
 
-Convert TDT source data to BIDS-like raw data format:
+   Every change is written at once. *Update normalised data* draws the
+   recording normalised as `preprocess` would store it; for a joint fit
+   it also draws the reference segment that the fit used, the detected
+   transitions, and the gap and instrument steps. A line under the mode
+   buttons says what a box selection does in that mode, and a legend
+   above the trace and one above the plots of the fit name each mark.
+3. **`behapy preprocess <root> [<derivative>]`** normalises every
+   recording that has a rejections file and stores it under
+   `derivatives/<derivative>/`. Without a name it takes
+   `default_derivative` of the config. It does not overwrite a stored
+   recording unless `--overwrite` is given, goes on after a recording
+   that fails, and ends with one line that counts what it did; the exit
+   status is 1 when a recording failed. A recording without a rejections
+   file is not processed: open it in the dashboard first.
+4. **`behapy view <root> [<derivative>]`** shows the stored recordings
+   of a derivative with the panels of the dashboard.
+5. **Analysis** is a script that loads the derivative with `Dataset`
+   and fits response templates with `behapy.templates`; see the worked
+   example below.
 
-`tdt2bids [session_fn] [experiment_fn] [bidsroot]`
+Each subcommand has `--help`. An error is printed as `ERROR: <message>`
+and gives exit status 1.
 
-Open the preprocessing dashboard and confirm rejected regions of the recording:
+## A project folder
 
-`ppd [bidsroot]`
+```
+<root>/
+  etc/preprocess.json                  the preprocess config
+  rawdata/sub-<s>/ses-<s>/
+    fp/<stem>_channel-<c>.npy          a raw channel, with its .json
+    <run>_events.csv                   the events of a run
+  derivatives/preprocess/sub-<s>/ses-<s>/
+    <stem>_rejected-intervals.csv      the rejected intervals of a recording
+    <stem>_preprocess.json             the settings of a recording
+  derivatives/<derivative>/sub-<s>/ses-<s>/fp/
+    <stem>.parquet, <stem>.json        a recording as preprocess stored it
+```
 
-Write the preprocessed data to the `derivatives/preprocess` tree:
+A recording is named by its subject, session, task, run and label (the
+recording site): its stem is `sub-<s>_ses-<s>_task-<t>_run-<r>_label-<l>`.
+A raw recording can also be one parquet file, `fp/<stem>.parquet` with
+its `.json`. `derivatives/preprocess/` holds the hand-made inputs to
+preprocessing, not a derivative: `preprocess` is a reserved name, and no
+derivative can have it. A rejections file without intervals means that
+nothing is rejected; a recording without a file has not been looked at.
 
-`preprocess [bidsroot]`
+## The methods
+
+`behapy.fp.normalise` normalises each signal channel with the method
+that the config gives the type of its reference channel (`isosbestic`,
+`control`, `ratiometric`, or `raw` for a signal without one). Each
+method returns dF/F and a fit record (`Preprocessed.fits[signal]`) that
+holds the method, `zero_level` (the rule that sets the zero of dF/F),
+the baselines, every setting and the diagnostics of the fit.
+
+- **`joint`** (the default for every type of control). The sensor and
+  the control each get a double-exponential bleaching baseline, and the
+  level of the sensor relative to the control may step: at a detected
+  tonic change of the sensor, across a rejected interval of at least
+  `gap_step_s`, and at the `fixed_steps` given. The control, divided by
+  its baseline, divides the sensor, with a coefficient fitted per
+  frequency range (`control_ranges`), so that artefacts shared by both
+  channels are removed. **The zero** (`zero_level` `"reference"`) is
+  the level of the reference segment: the `reference_window`, or the
+  first segment with at least 120 s of kept data; dF/F averages about 0
+  over it. **Slow changes** of the sensor stay in dF/F, apart from the
+  steps, which the fit takes out. The fit runs from `n_starts` starts
+  (32) and keeps the best.
+- **`sequential`**. Each channel gets a double-exponential baseline
+  through all its valid samples, and a robust regression of the sensor
+  on the control (both divided by their baselines) gives
+  `dff = Fa / Pa - (const + slope * Fb / Pb)`. **The zero**
+  (`"regression"`) is the regression line, so dF/F averages close to 0
+  over the recording. **Slow changes** that the double exponential does
+  not follow stay in dF/F, and a step is not modelled.
+- **`debleach`**. One channel: `dff = F / P - 1` with its
+  double-exponential baseline `P`. **The zero** (`"mean"`) is the mean
+  of the recording. No control is used.
+- **`detrend`** (the default for a signal without a control). One
+  channel, high-pass filtered and divided by its low-pass filtered
+  level (by its mean, with `scale` false). **The zero** (`"highpass"`)
+  is the local mean on the time scale of the high-pass filter (0.05 Hz
+  by default), so slow changes are removed with the bleaching. No
+  control is used.
+
+Rejected samples are NaN in the output of every method.
+
+## The config and the settings of a recording
+
+`etc/preprocess.json` holds a `behapy.config.PreprocessConfig` in its
+dict form; a key that is absent has its default. For example:
+
+```json
+{
+  "default_derivative": "dff",
+  "downsample_factor": 64,
+  "normalisation": {"raw": "detrend", "isosbestic": "joint",
+                    "control": "joint", "ratiometric": "joint"},
+  "detrend": {"hp_numtaps": 1001, "hp_cutoff": 0.05,
+              "lp_numtaps": 1001, "lp_cutoff": 1.0, "scale": true},
+  "joint": {"reference_window": null, "fixed_steps": [], "gap_step_s": 10.0}
+}
+```
+
+The `joint` section has the settings of `JointSettings` (in
+`behapy.config`): `inverted_sensor`, `control_ranges`,
+`control_min_samples`, `control_max_coefficient`, `reference_window`,
+`fixed_steps`, `gap_step_s`, `min_step`, `n_starts` and `seed`; the
+`detrend` section those of `DetrendSettings`. A key that the config does
+not have, or a method name that is not a method, raises: `behapy
+convert` rewrites a config of an earlier version. Times are in seconds
+on the clock of the recording.
+
+The settings of one recording, `<stem>_preprocess.json`, are a partial
+config of the same form (any key but `default_derivative`), for example
+`{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}`.
+They replace the values of the project for that recording; the other
+keys keep the values of the project. The dashboard writes the reference
+window and the fixed steps, and `Dataset.load_overrides` and
+`Dataset.save_overrides` read and write the file.
+
+## The API
+
+- **`behapy.dataset`**: `Dataset(root)` is a project folder. It lists
+  recordings (`recordings`, `preprocessed`, `derivatives`), loads them
+  (`load_raw`, `load_events`, `load_rejections`, `load_overrides`,
+  `load_preprocessed`, `derivative`), stores them (`save_rejections`,
+  `save_overrides`, `save_config`), gives their paths, and preprocesses
+  (`preprocess` returns a `PreprocessStatus`). `RecordingId(subject,
+  session, task, run, label)` names a recording.
+- **`behapy.containers`**: `Raw` is a raw recording (`data`, `fs`,
+  `types`, `references`). `Preprocessed` is a normalised one:
+  `pre[signal]` has the stored quantities of a signal (`dff`, `raw`,
+  `baseline`, `control_raw`, `control_baseline`, `control_ratio`,
+  `highpass`, `lowpass`, as its method has them), `pre.z(signal)` the
+  z-score, `pre.fits` the fit records and `pre.config` the config.
+  `Derivative` is a loaded derivative: `der.dff(signal)` and
+  `der.z(signal)` are Series over all its recordings, `der.recordings`
+  has one row per recording and signal with its method and sampling
+  rate, and `der.fs(signal)` and `der.events` are the sampling rate and
+  the events. A derivative that an earlier version wrote raises
+  `OldFormatError`.
+- **`behapy.fp`**: `normalise(raw, config)`; `downsample`,
+  `find_disconnects`, `intervals_to_mask` and `reject`, which take a
+  `Raw` or a frame of channels; `METHODS`, the registry of the methods
+  (each a `Method`, whose function returns a `MethodResult`); and the
+  array functions `joint_fit_arrays`, `sequential_fit_arrays`,
+  `debleach_arrays` and `detrend_arrays`, which work on numpy arrays
+  without a config.
+- **`behapy.config`**: `PreprocessConfig`, with `from_dict`, `to_dict`
+  and `with_overrides`; `JointSettings` and `DetrendSettings`.
+- **`behapy.events`**: an events frame is indexed by the recording,
+  `onset` and `event_id`. `find_events` names events by what precedes or
+  follows them; `fixed_window_erts`, `per_event_erts` and `extract_erts`
+  cut event-related traces.
+- **`behapy.templates`**: `build_templates(data, events, window, fs=,
+  pooling=)` fits a response template per event type by regression and
+  returns a `TemplateFit`; `pooling` is `"recording"`, `"all"`,
+  `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
+  chosen by cross-validation). `fit_event_scales` fits one scale per
+  event on the template of its type, and `two_level_fit` does both and
+  returns a `TwoLevelFit`.
+
+## Worked example
+
+`examples/analyse.py` does the following on a derivative of a lever
+press task, and also draws the templates with seaborn, which behapy does
+not install. The tests run these statements on a stored derivative.
+
+```python
+import logging
+from pathlib import Path
+import pandas as pd
+from behapy.dataset import Dataset
+from behapy.events import find_events
+from behapy.templates import build_templates, fit_event_scales
+
+logging.basicConfig(format="%(levelname)s:%(message)s", level=logging.INFO)
+
+BIDSROOT = Path("..")
+CHANNEL = "dLight"
+# the derivative, the dF/F of one signal in every recording as one
+# Series, and its sampling rate
+pre = Dataset(BIDSROOT).derivative("detrend")
+signals = pre.dff(CHANNEL)
+FS = pre.fs(CHANNEL)
+
+# name the lever presses by the side of the recording site
+SIDES = {
+    "RDMS": {"rlp": "ipsilp", "llp": "contralp"},
+    "LDMS": {"rlp": "contralp", "llp": "ipsilp"},
+}
+by_side = []
+for label, of_label in pre.events.groupby(level="label"):
+    if label not in SIDES:
+        raise ValueError(f"Unknown label {label}")
+    by_side.append(of_label.rename(index=SIDES[label], level="event_id"))
+events = pd.concat(by_side).sort_index()
+events
+
+# magazine entries after a reward or not, and presses that follow
+# another press or a magazine entry within 2 s or not
+events = find_events(
+    events,
+    reference="mag",
+    source=["pel", "suc"],
+    direction="forward",
+    concatenate_as="REWmag",
+    add_inverse_as="NOREWmag",
+)
+events = find_events(
+    events,
+    reference="ipsilp",
+    source=["ipsilp", "mag"],
+    direction="forward",
+    allow_exact_matches=False,
+    tolerance=pd.to_timedelta("2s"),
+    concatenate_as="chain_ipsilp",
+    add_inverse_as="first_ipsilp",
+)
+events = find_events(
+    events,
+    reference="contralp",
+    source=["contralp", "mag"],
+    direction="forward",
+    allow_exact_matches=False,
+    tolerance=pd.to_timedelta("2s"),
+    concatenate_as="chain_contralp",
+    add_inverse_as="first_contralp",
+)
+
+plot_meta = {
+    "Magazine": ["REWmag", "NOREWmag"],
+    "Reward": ["pel", "suc"],
+    "First press": ["first_ipsilp", "first_contralp"],
+    "Other press": ["chain_ipsilp", "chain_contralp"],
+}
+event_ids_of_interest = sum(plot_meta.values(), [])
+event_id = events.index.get_level_values("event_id")
+events_of_interest = events.loc[event_id.isin(event_ids_of_interest)]
+
+# one template per event type and recording, from 1 s before to 2 s
+# after the event
+fit = build_templates(
+    signals, events_of_interest, (-1, 2), fs=FS, pooling="recording", min_events=10
+)
+
+templates_long = fit.templates.reset_index()
+templates_long["event_type"] = templates_long["event_id"].map(
+    {v: k for k, l in plot_meta.items() for v in l}
+)
+
+# one scale per event on the template of its type
+scales = fit_event_scales(signals, events_of_interest, fit, fs=FS)
+scales.loc[scales.status == "ok"].groupby("event_id").scale.describe()
+```
+
+## Moving from earlier versions
+
+```
+behapy convert <root> [--apply] [--scripts PATH ...] [--report FILE]
+```
+
+Without `--apply` it reports what it would change in the config and in
+the settings files of the recordings, and which names that changed the
+scripts of the project use (`<root>/scripts`, or the paths given), with
+their new form. With `--apply` it rewrites those files and keeps each
+old one as `<name>.before-convert`; it never edits a script. Derivatives
+of earlier versions are not read: preprocess again under a new name.
+A config of 0.0.3 (keys `method` and `detrend_cutoff`) is reported but
+not converted: set `normalisation` and `detrend` by hand.
+`python -m behapy.convert` is the same command.
+
+## Known limits
+
+- **Rejection.** `find_disconnects` finds loss of light only: a partial
+  loss, in which every channel stays above a quarter of its level, is
+  not found, and nor are movement, coupling steps or reconnection
+  transients. A channel that stays between 5% of its 90th percentile
+  and 25% of its level is rejected whole for up to about 30 s; for
+  longer than about 35 s its local level follows it, so it is rejected
+  for at most about 5 s at an edge and can be left whole. Check the
+  intervals in the dashboard.
+- **The joint fit.** Step detection marks about one transition per
+  simulated recording that has no shift, and gradual drifts are
+  untested. An instrument step inside a detected transition leaves its
+  sensor part in the signal. A transition at the edge of a recording is
+  not modelled as a step, and pruning treats a tonic change below
+  `min_step` as no step. From 32 starts the fit still depends on the
+  seed in some recorded recordings (in 10 of 70, dF/F differed by more
+  than 0.001 between 20 seeds, in most of them only in the first 120 s);
+  a recording that matters can be fitted again with another `seed`.
+- **A control that carries inverted sensor signal** (a 405 nm channel
+  away from the isosbestic point, or the second wavelength of a
+  ratiometric sensor). With the control `1 + r s` and `r < 0`, below
+  0.02 Hz the output is scaled by `1 - r`, and above it by `1 - c_k r`
+  with the coefficient `c_k` of each range; a negative coefficient is
+  set to 0, and the shared artefact in that range is then not
+  corrected. The zero level and the transition detection are not
+  affected. The warning for negative coupling is raised reliably from
+  about `r = -0.2` and misses small inversions.
+- **`detrend`.** Rejected samples are interpolated for the filters, and
+  each filter runs forwards and backwards, so the valid samples within
+  about one filter length of a rejected stretch (1000 samples with the
+  default 1001 taps, 63 s at 15.9 Hz) are computed in part from
+  interpolated samples. `build_templates` leaves out NaN samples only;
+  every method gives NaN at rejected samples, so those do not enter.
+- **Templates.** With the intercept (the default) every valid sample of
+  a recording enters the fit, not only those inside an event window: a
+  response whose event is not in `events`, or whose type is left out
+  with `event_types`, is unexplained signal in the fit of the whole
+  recording. Shrunk templates were tested on simulations and checked on
+  recorded data; the penalties of rare event types (fewer than about 300
+  events, or present at a minority of sites) are not stable, and event
+  types with a small response are attenuated relative to pooling over
+  all recordings.
+- **`find_events`** has the defects listed under "Known defects that
+  stay" in [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributors
 

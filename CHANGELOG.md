@@ -1,0 +1,387 @@
+# Changelog
+
+## 0.9.0
+
+The first release since 0.0.3. It is a rewrite of the preprocessing and
+analysis interfaces: most scripts written for earlier code need changes.
+`behapy convert <root>` reports what a project and its scripts need, and
+`behapy convert <root> --apply` rewrites the config files. The section
+[Moving to 0.9.0](#moving-to-090-from-earlier-versions)
+lists every public name that changed, with its new form. A config of
+0.0.3 holds `method` and `detrend_cutoff`, which the converter reports
+and does not convert: set `normalisation` and `detrend` by hand.
+
+Derivatives that an earlier version wrote are not read by this one:
+preprocess again under a new derivative name.
+
+### The command and the installation
+
+- One command, `behapy`, with six subcommands: `dashboard`, `view`,
+  `preprocess`, `tdt2bids`, `medpc2csv` and `convert`. The console
+  scripts `ppd`, `ppv`, `preprocess`, `tdt2bids` and `medpc2csv` are
+  gone.
+- `behapy preprocess <root> [<derivative>] [--overwrite]` and
+  `behapy view <root> [<derivative>]` take the default derivative of the
+  project when none is named. `preprocess` goes on after a recording that
+  fails, ends with one line that counts the recordings written, already
+  stored, without a rejections file and failed, and exits with status 1
+  when one failed. Every subcommand prints an error as `ERROR: <message>`
+  and exits with status 1.
+- `behapy medpc2csv` works again: it failed for every file.
+- Python 3.14 or later. `torch` is no longer needed or installed. The
+  dependencies are `numpy`, `scipy`, `pandas`, `statsmodels`,
+  `intervaltree`, `pyarrow`, `tqdm` and `tdt`; `seaborn`, `matplotlib`,
+  `datashader`, `bottleneck`, `jupyter_bokeh`, `mathjax` and `rpy2` are
+  gone. The dashboard and the viewer need the extra:
+  `pip install "behapy[dashboard]"` (`panel`, `holoviews`, `bokeh`,
+  `param`). `behapy dashboard` and `behapy view` without it exit with a
+  message that names the extra.
+- `behapy.__version__` exists.
+- The events files that `tdt2bids` and `medpc2csv` write have LF line
+  ends on Windows.
+
+### The project folder and `Dataset`
+
+- `behapy.dataset.Dataset` is the one way to load, store and list the
+  recordings of a project; `behapy.pathutils` and `behapy.utils` are
+  gone. `fp.load_raw`, `fp.preprocess`, `fp.load_preprocessed_fibre`,
+  `fp.load_rejections`, `fp.save_rejections`, `events.load_events` and
+  `utils.load_preprocessed_experiment` are methods of `Dataset` and take
+  a `RecordingId`.
+- `Dataset.preprocess` returns a `PreprocessStatus`, where it returned
+  True or False; only `WRITTEN` is true in a condition. Its messages are
+  logged by `behapy.dataset`.
+- Loaders raise `FileNotFoundError`, where `load_preprocessed_fibre`
+  returned None and `load_preprocessed_experiment` a tuple of None.
+  `load_events` without any raw recording raises `FileNotFoundError` too.
+- A derivative can be loaded without its name when the project names a
+  default (`default_derivative` in `etc/preprocess.json`).
+- Listings, `load_events` without a recording and `derivative` return
+  their recordings in sorted order, and the listings read only file
+  names of the exact form.
+- `derivatives/preprocess/` holds the hand-made inputs to preprocessing
+  (the rejected intervals and the settings of each recording) and is a
+  reserved name: no derivative can be called `preprocess`. The dashboard
+  keeps the rejections file of a raw recording stored as one parquet
+  file there too; a file under `rawdata/derivatives/preprocess/` is no
+  longer read.
+- **A recording without a rejections file is not preprocessed**, also
+  with `overwrite`, which then leaves a stored result as it is.
+  `load_rejections` returns None for it, and `fp.reject` and
+  `fp.intervals_to_mask` raise for None. A rejections file without
+  intervals means that nothing is rejected: `Dataset.save_rejections`
+  with an empty `IntervalTree` writes one, and a file without content
+  loads as a tree without intervals. The dashboard writes the file the
+  first time it opens a recording.
+- `behapy.config.preprocess_config_path` gives the path of the config.
+
+### The config
+
+- The config is a `behapy.config.PreprocessConfig`. `etc/preprocess.json`
+  keeps its layout, without the removed options. **A file with a key
+  that the config does not have, or with a method name that is not a
+  method, no longer loads**: `behapy convert <root> --apply` rewrites it
+  and keeps the old file as `preprocess.json.before-convert`. Until then
+  `preprocess`, the dashboard and a call that takes the default
+  derivative from the config raise for that project; calls that name
+  their derivative work. The error names the converter only when the
+  converter would change the file.
+- These keys now raise: `downsample.factor` (it is `downsample_factor`);
+  the sections `exp_fit` and `smooth`; `debleach.fit_points`,
+  `debleach.dynamic_fit`, `debleach.window_length`, `debleach.step`;
+  `sequential.fit_signal_limit`, `sequential.inverted_sensor`,
+  `sequential.dynamic_fit`, `sequential.window_length`,
+  `sequential.step`; `joint.window_length`, `joint.step`, `joint.method`,
+  `joint.maxiter`, `joint.weights`, `joint.autoweight`,
+  `joint.fit_noise_scale`; `detrend.numtaps` and `detrend.cutoff` (they
+  are `detrend.hp_numtaps` and `detrend.hp_cutoff`; the low-pass filter
+  is `detrend.lp_numtaps` and `detrend.lp_cutoff`). The converter drops
+  or renames each, with a note.
+- The method names are `joint`, `sequential`, `debleach` and `detrend`;
+  `normalisation.raw` takes `debleach` or `detrend`. Any other name
+  raises, `fit` and `ratio` among them; the converter cannot choose for
+  them, and its report names the value to set by hand.
+- After the conversion, earlier versions of behapy no longer find the
+  removed options in the file and use their own defaults for them.
+- **The settings of a recording** are in
+  `derivatives/preprocess/.../<stem>_preprocess.json`, a partial config
+  that can set any key but `default_derivative`, the method among them;
+  they replace those of the project for that recording. An unknown key
+  in the file raises. `Dataset.load_overrides` and
+  `Dataset.save_overrides` read and write the file.
+- `detrend` reads its settings from the `detrend` section
+  (`hp_numtaps`, `hp_cutoff`, `lp_numtaps`, `lp_cutoff`, `scale`); before,
+  changed settings had no effect. Its filters are kept per sampling rate.
+
+### Normalisation
+
+- `fp.joint_fit`, `fp.sequential_fit`, `fp.debleach`, `fp.detrend` and
+  `fp.smooth` are gone. A recording is normalised with `fp.normalise`
+  and a `PreprocessConfig`, or with the array functions
+  (`joint_fit_arrays`, `sequential_fit_arrays`, `debleach_arrays`,
+  `detrend_arrays`). `behapy.types` is gone, and `behapy.fp.detrend` is a
+  module.
+- The joint fit is step-aware: it has an edge rule, prunes steps smaller
+  than `min_step`, gives a free step at rejected intervals of at least
+  `gap_step_s`, takes fixed steps and a reference window, fits the
+  control coefficient per frequency range, and runs from `n_starts`
+  starts (32 by default). The rolling-window fits are gone.
+- `debleach` and `sequential` fit a double exponential through all
+  valid samples; `fit_points` is gone.
+- `detrend` gives NaN at rejected samples (`dff`, `highpass`, `lowpass`),
+  and `z` changes with it; template fits on such channels change,
+  because the interpolated stretches no longer enter. Called without a
+  config, `scale` is True, as in the default config.
+- A signal without a reference whose method needs a control raises; it
+  was normalised with `detrend`, with a warning. Constant and too short
+  channels raise with a message that says so.
+- The fit record `fits[signal]` (was `attrs["fit_params"]`) is nested:
+  `method` and `zero_level` (the rule that sets the zero of dF/F); the
+  baseline parameters under `baselines` by role; every setting under
+  `settings`; `steps`, `reference`, `control_ranges`, `optimiser`,
+  `const` and `slope` under `diagnostics`; the name and the type of the
+  control.
+- A derivative can hold recordings that were normalised with different
+  methods; `Derivative.dff` raises for them.
+- The negative-coupling warning of `fit_control_ranges` describes an
+  inverted control instead of advising a channel type.
+
+### Containers
+
+- `Dataset.load_raw` returns a `Raw`: the frame is `raw.data`, and
+  `raw.fs`, `raw.types` and `raw.references` are what `attrs` held. Its
+  channels are sorted by name, and channels of different lengths are cut
+  to the shortest with a warning.
+- `fp.normalise` takes a `Raw` and returns a `Preprocessed`;
+  `include_raw` is gone. `fp.downsample` and `fp.reject` return what
+  they are given, a `Raw` or a frame. `fp.find_disconnects` and
+  `fp.downsample` take `fs` for a frame. `intervals_to_mask` and
+  `reject` also take an index in seconds.
+- `Dataset.load_preprocessed` returns a `Preprocessed`, and
+  `Dataset.derivative` a `Derivative`: `der.dff(signal)` and
+  `der.z(signal)` in place of a selection from `dff`, `der.recordings`
+  with one row per recording and signal, `der.fs(signal)`, `der.events`.
+- The stored columns are `(signal, quantity)`, where they were
+  `(signal, channel, quantity)`. The dF/F of every method is `dff`: the
+  joint fit and `debleach` stored it as `g_est`. `raw_fit` of the signal
+  is `baseline`, `raw_fit` of the control is `control_baseline`, the raw
+  control is `control_raw`, `noise` of the joint fit is `control_ratio`,
+  and `fhp` and `flp` are `highpass` and `lowpass`. The sequential fit
+  stores `dff`, `baseline` and `control_baseline`, where it stored
+  `g_est` of both channels, `df_diff`, `dff_fit` and `control_fit`.
+  `raw_error_fit` is not stored, and neither is `z`:
+  `Preprocessed.z(signal)` and `Derivative.z(signal)` give it.
+- A derivative that was written before this version is not read: loading
+  it raises `OldFormatError` and names the code that reads it, and
+  `preprocess` refuses its name.
+- Nothing is in `attrs` any more: `fs`, the types, the references and
+  the fit records are fields.
+
+### Rejected intervals
+
+- `fp.find_disconnects` finds loss of light, where it looked
+  for shifts of a running mean: one-channel and short losses of light
+  are rejected; the ends follow the light, with 2 s of padding; a
+  recording without usable light is rejected whole; start ramps are
+  rejected; darkness of any channel counts, also of a channel that no
+  fit uses. Its thresholds are constants of `behapy.fp.rejection`, and
+  its only arguments are `pad` and `fs`; `find_discontinuities` is gone.
+  Rejections files that exist are not touched: the rule runs for a
+  recording without a file, or when the button of the dashboard is
+  pressed.
+- `fp.downsample` extends each channel before filtering, so
+  the dashboard no longer shows a dip at the start and an overshoot at
+  the end of each recording. The output of `preprocess` changes in the
+  first and last 10 downsampled samples (0.6 s at 15.9 Hz) where they
+  are not rejected; fits that use those samples can change slightly
+  everywhere. For a recording whose channels differ in length, the
+  shorter channel has NaN in its first 10 downsampled samples as well as
+  at its end.
+
+### Events and templates
+
+- An events frame has `event_id` in its index. `events.event_id` and
+  `events["event_id"]` no longer work;
+  `events.index.get_level_values("event_id")`,
+  `events.query("event_id == ...")` and
+  `events.xs(name, level="event_id")` do. `events.reset_index("event_id")`
+  gives the old form. `find_events`, `per_event_erts`, `extract_erts`,
+  `build_templates` and `fit_event_scales` raise for a frame with an
+  `event_id` column.
+- `Dataset.load_events` and `find_events` return events sorted by the
+  recording, the onset and `event_id`.
+- `extract_erts` runs with a window per event type. It
+  raises for a recording that fails, where it logged a warning and
+  returned the other recordings. A recording without events
+  gives no rows, and a result without rows has its columns and index
+  levels. The index of `per_event_erts` is that of `fixed_window_erts`.
+  `fixed_window_erts`, `per_event_erts` and `extract_erts` need `fs=`;
+  `fixed_window_erts` skips events without a data sample.
+- `build_templates` and `fit_templates` of `behapy.events` are
+  `build_templates` and `fit_event_scales` of `behapy.templates`, whose
+  solver functions are under `behapy.templates.solvers` and
+  `behapy.templates.pooling`.
+- `build_templates` takes `fs` and `pooling` by name and returns a
+  `TemplateFit`; the Series is `fit.templates`, named `template` with
+  the level `event_id`, where it was named `beta` with the level `event`.
+  `pooling` is `"all"`, for what `levels=None` did; a `Group`, for a
+  grouping by `levels`; `"recording"`; or a `Shrink` (partial pooling:
+  one template per recording, shrunk towards its recording site and all
+  recordings, with the penalty chosen by cross-validation). `Group` and
+  `Shrink` without `levels` group by the recording site, subject and
+  label. `event_scales` is `weights`, and `intercepts` and `data_fit`
+  are gone.
+- `fit_event_scales` takes `fs` and returns one table with a row per
+  event and `event_id` in the index, where `fit_templates` returned the
+  scales and the intercepts as two Series. `two_level_fit` fits the
+  templates and the scales in one call and returns a `TwoLevelFit` with
+  `fit` and `scales`.
+- Against the dense functions of earlier versions: an intercept per
+  recording is fitted by default; events of a type that has no template
+  no longer shift the scales of other events; events with no data
+  sample within half a sample are skipped and reported; template
+  offsets are rounded to samples, not truncated;
+  removed samples leave gaps on the sampling grid; the scales are one
+  table, in which events of a type without a template have the status
+  `no_template`, an event whose window holds no valid sample has scale
+  NaN, and the scales do not depend on the order of the events. With
+  `intercept=False` and the grouping of the old call, the templates and
+  scales equal the old ones to rounding.
+
+### The dashboard and the viewer
+
+- `behapy dashboard <root>` sets the rejected intervals, the settings of
+  the project (every key of the config but `default_derivative`) and the
+  settings of a recording: its reference window and its fixed steps. A
+  box selection on the raw trace rejects an interval, sets the reference
+  window or adds a fixed step, as the mode above the trace says; a double
+  tap removes an interval or a step.
+- It normalises with the settings of the recording, as `preprocess`
+  does, and for a joint fit draws the reference segment, the detected
+  transitions and the gap and instrument steps of the fit.
+- A legend above the trace and one above the plots of the fit name each
+  mark, and a line under the mode buttons says what each mode does. The
+  settings of the recording are above the list of recordings. Before
+  *Update normalised data* the plots of the fit are drawn empty, one for
+  each panel that the methods of the recording fill. The trace and the
+  plots of the fit are as wide as each other.
+- When `find_disconnects` raises at the first opening of a recording,
+  the dashboard warns and writes no file. "Add event-bound rejects"
+  works in seconds on every kind of index.
+- It has no settings of removed options, and it does not open for a
+  project whose config is not converted.
+- `behapy view <root> [<derivative>]` lists the recordings of a
+  derivative in a table that cannot be edited and draws the selected
+  one with the panels of the dashboard and their legend.
+
+### Known defects that stay
+
+`find_events`: it returns a new event twice when two source
+events at one onset are equally near a reference event; `bins` without
+`labels` raises; a latency outside every bin gives the new event the
+`event_id` NaN; an `event_id` that is not text (numbers in some events
+files) fails as a bare `reference` and with `add_inverse_as`. And
+`n_events` of a `TemplateFit` counts an event whose sample is NaN as
+placed.
+
+## Moving to 0.9.0 from earlier versions
+
+Every public name of earlier versions that changed, by module, with its
+new form where there is one. `behapy convert <root> --scripts PATH`
+reports the uses of these names in a project's scripts.
+
+### `behapy.fp`
+
+- `behapy.fp.CONTROL_FILTER_ORDER`: moved. New form: `behapy.fp.control.CONTROL_FILTER_ORDER`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.CONTROL_FLAG_Z`: moved. New form: `behapy.fp.control.CONTROL_FLAG_Z`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.CONTROL_MAX_COEFFICIENT`: moved. New form: `behapy.fp.control.CONTROL_MAX_COEFFICIENT`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.CONTROL_MIN_SAMPLES`: moved. New form: `behapy.fp.control.CONTROL_MIN_SAMPLES`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.CONTROL_RANGES`: moved. New form: `behapy.fp.control.CONTROL_RANGES`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.CONTROL_RATIO_FLOOR`: moved. New form: `behapy.fp.control.CONTROL_RATIO_FLOOR`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.debleach`: removed. New form: `behapy.fp.normalise(raw, config) or behapy.fp.debleach_arrays(t, F)`. The frame functions are gone. A recording is normalised with behapy.fp.normalise(raw, config), where raw is a behapy.containers.Raw (Dataset.load_raw returns one, and Raw(frame, fs, types, references) makes one from a frame) and config is a behapy.config.PreprocessConfig that names the method for each type of reference channel ('debleach'); debleach_arrays is the fit on arrays.
+- `behapy.fp.detrend`: removed. New form: `behapy.fp.normalise(raw, config) or behapy.fp.detrend_arrays(F, fs, ...)`. The frame functions are gone. A recording is normalised with behapy.fp.normalise(raw, config), where raw is a behapy.containers.Raw (Dataset.load_raw returns one, and Raw(frame, fs, types, references) makes one from a frame) and config is a behapy.config.PreprocessConfig that names the method for each type of reference channel ('detrend') and holds its settings in config.detrend; detrend_arrays is the filter on arrays. behapy.fp.detrend is now the module that holds it.
+- `behapy.fp.downsample`: new arguments. New form: `behapy.fp.downsample(signal, factor=None, max_fs=20.0, fs=None)`. signal is a behapy.containers.Raw or a frame of channels, and attrs are not read. The result is of the kind that was given: a Raw with its new sampling rate, or a frame. A frame needs fs= when factor is None. Beyond its two ends a channel is now extended by the line through its first and last sample, where zeros pulled the first and last ten samples towards zero.
+- `behapy.fp.downsample_factor`: moved. New form: `behapy.fp.io.downsample_factor`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.epoch_events`: moved. New form: `behapy.fp.io.epoch_events`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.err_dblexp`: removed. New form: `behapy.fp.baseline.fit_dblexp(t, F)`. The residual of the double exponential is private; fit_dblexp fits it.
+- `behapy.fp.err_joint_rolling`: removed. The rolling-window fits are gone; behapy.fp.joint_fit_arrays is the step-aware joint fit.
+- `behapy.fp.Event`: moved. New form: `behapy.fp.io.Event`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.find_disconnects`: new arguments. New form: `behapy.fp.find_disconnects(signal, pad=2.0, fs=None)`. find_disconnects no longer looks for shifts of a running mean: it marks the samples at which a channel, or the whole fibre, has lost its light, and returns them as intervals. Its thresholds are constants of behapy.fp.rejection, and it has no other arguments than pad and fs. signal is a behapy.containers.Raw, or a frame of channels with its sampling rate as fs=; attrs are not read.
+- `behapy.fp.find_discontinuities`: removed. New form: `behapy.fp.find_disconnects(signal, pad=2.0, fs=None)`. find_disconnects no longer looks for shifts of a running mean: it marks the samples at which a channel, or the whole fibre, has lost its light, and returns them as intervals. Its thresholds are constants of behapy.fp.rejection, and it has no other arguments than pad and fs. signal is a behapy.containers.Raw, or a frame of channels with its sampling rate as fs=; attrs are not read.
+- `behapy.fp.fit_dblexp`: moved. New form: `behapy.fp.baseline.fit_dblexp`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.FitPointsLiteral`: removed. The option fit_points is gone: debleach and sequential fit a double exponential through all samples.
+- `behapy.fp.get_normalisation_method`: removed. New form: `behapy.config.PreprocessConfig().normalisation[reference_type]`. The method of a signal is the entry of config.normalisation for the type of its reference channel ('raw' without one); behapy.fp.METHODS holds the methods. An invalid name raises; it is not replaced.
+- `behapy.fp.get_signal_channels`: removed. New form: `[ch for ch, kind in raw.types.items() if kind == 'signal']`. The signal channels are those typed 'signal' in the field types of a behapy.containers.Raw.
+- `behapy.fp.guess_x0`: removed. New form: `behapy.fp.starting_point(t, Fa, Fb)`. starting_point returns the start and the bounds of the joint fit, (x0, bounds).
+- `behapy.fp.intervals_to_mask`: new arguments. New form: `behapy.fp.intervals_to_mask(signal, intervals)`. signal is a behapy.containers.Raw or a frame of channels, and attrs are not read. The index may be in seconds as well as a TimedeltaIndex.
+- `behapy.fp.is_reference_type`: removed. New form: `channel_type in ('isosbestic', 'control', 'ratiometric')`. The types of a reference channel are the keys of config.normalisation other than 'raw'.
+- `behapy.fp.joint_bounds`: removed. New form: `behapy.fp.starting_point(t, Fa, Fb)`. starting_point returns the start and the bounds of the joint fit, (x0, bounds).
+- `behapy.fp.joint_fit`: removed. New form: `behapy.fp.normalise(raw, config) or behapy.fp.joint_fit_arrays(t, Fa, Fb, fs, ...)`. The frame functions are gone. A recording is normalised with behapy.fp.normalise(raw, config), where raw is a behapy.containers.Raw (Dataset.load_raw returns one, and Raw(frame, fs, types, references) makes one from a frame) and config is a behapy.config.PreprocessConfig that names the method for each type of reference channel ('joint') and holds its settings in config.joint; joint_fit_arrays is the fit on arrays.
+- `behapy.fp.joint_fit_run`: removed. New form: `behapy.fp.joint_fit_arrays(t, Fa, Fb, fs)`. The rolling-window fits are gone; behapy.fp.joint_fit_arrays is the step-aware joint fit.
+- `behapy.fp.JOINT_PARAM_NAMES`: removed. The parameters of the joint fit are under 'baselines' in the fit record, fits[signal] of the behapy.containers.Preprocessed that behapy.fp.normalise returns.
+- `behapy.fp.load_channel`: removed. New form: `behapy.dataset.Dataset(root).load_raw(rec)`. load_raw reads all channels of a recording; raw_path(rec, channel) is the file of one. It returns a behapy.containers.Raw: the frame of the channels is raw.data, and raw.fs, raw.types and raw.references are what the attrs of the frame held. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.fp.load_preprocessed_fibre`: moved. New form: `behapy.dataset.Dataset(root).load_preprocessed(rec, name=None)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names. The derivative comes after it. It returns a behapy.containers.Preprocessed: pre[signal] has the columns of one signal under the names dff (was g_est of the joint fit and debleach), raw, baseline (was raw_fit), control_raw, control_baseline (was raw_fit of the control), control_ratio (was noise of the joint fit), highpass (was fhp) and lowpass (was flp); pre.z(signal) is the z-score, which is no longer a column; and pre.fs and pre.fits (was attrs['fit_params']) are fields. A recording that is not in the derivative raises FileNotFoundError, where None was returned. A derivative that an earlier version of behapy wrote raises behapy.containers.OldFormatError: that version reads it, and preprocess writes the new format under another derivative name.
+- `behapy.fp.load_raw`: moved. New form: `behapy.dataset.Dataset(root).load_raw(rec)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names. It returns a behapy.containers.Raw: the frame of the channels is raw.data, and raw.fs, raw.types and raw.references are what the attrs of the frame held. The channels are sorted by name, and channels of different lengths are cut to the shortest with a warning. A recording without raw data raises FileNotFoundError.
+- `behapy.fp.load_raw_parquet`: removed. New form: `behapy.dataset.Dataset(root).load_raw(rec)`. load_raw reads a recording stored as one parquet file and one stored per channel. It returns a behapy.containers.Raw: the frame of the channels is raw.data, and raw.fs, raw.types and raw.references are what the attrs of the frame held. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.fp.load_rejections`: moved. New form: `behapy.dataset.Dataset(root).load_rejections(rec)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names. It returns None for a recording without a rejections file.
+- `behapy.fp.map_events`: moved. New form: `behapy.fp.io.map_events`. behapy.fp no longer re-exports the name; it is where it was defined.
+- `behapy.fp.normalise`: new arguments. New form: `behapy.fp.normalise(raw, config=None)`. normalise takes a behapy.containers.Raw, where it took a frame with attrs (Raw(frame, fs, types, references) makes one from a frame), and a behapy.config.PreprocessConfig, where it took methods and params; include_raw is gone. It returns a behapy.containers.Preprocessed: pre[signal] has the columns of one signal under the names dff (was g_est of the joint fit and debleach), raw, baseline (was raw_fit), control_raw, control_baseline (was raw_fit of the control), control_ratio (was noise of the joint fit), highpass (was fhp) and lowpass (was flp); pre.z(signal) is the z-score, which is no longer a column; and pre.fs and pre.fits (was attrs['fit_params']) are fields.
+- `behapy.fp.preprocess`: moved. New form: `behapy.dataset.Dataset(root).preprocess(rec, name=None, overwrite=False)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names. It returns a behapy.dataset.PreprocessStatus (WRITTEN, EXISTS, NO_REJECTIONS_FILE, OLD_FORMAT) in place of True or False; only WRITTEN is true in a condition. It stores the columns of a recording as (signal, quantity) and writes nothing into a derivative that an earlier version of behapy wrote (OLD_FORMAT): such a derivative stays as it is, and the new one needs another name.
+- `behapy.fp.reject`: new arguments. New form: `behapy.fp.reject(signal, intervals, trim=True)`. signal is a behapy.containers.Raw or a frame of channels, and attrs are not read. The result is of the kind that was given, a Raw or a frame, and the index may be in seconds as well as a TimedeltaIndex.
+- `behapy.fp.rolling_err_weights`: removed. The rolling-window fits are gone; behapy.fp.joint_fit_arrays is the step-aware joint fit.
+- `behapy.fp.save_rejections`: moved. New form: `behapy.dataset.Dataset(root).save_rejections(rec, intervals)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names. The intervals come after it.
+- `behapy.fp.sequential_fit`: removed. New form: `behapy.fp.normalise(raw, config) or behapy.fp.sequential_fit_arrays(t, Fa, Fb)`. The frame functions are gone. A recording is normalised with behapy.fp.normalise(raw, config), where raw is a behapy.containers.Raw (Dataset.load_raw returns one, and Raw(frame, fs, types, references) makes one from a frame) and config is a behapy.config.PreprocessConfig that names the method for each type of reference channel ('sequential'); sequential_fit_arrays is the fit on arrays.
+- `behapy.fp.series_like`: removed. Nothing called it. It made pd.Series(default, index=frame.index, name=name) and copied the attrs of the frame, where behapy keeps nothing any more.
+- `behapy.fp.smooth`: removed. New form: `behapy.fp.detrend_arrays(F, fs, ...).flp`. The low-pass filtered channel is flp of the result of detrend_arrays.
+- `behapy.fp.solve_dblexp`: removed. New form: `behapy.fp.baseline.fit_dblexp(t, F)`. fit_dblexp fits the double exponential through all samples and returns its four shape parameters.
+- `behapy.fp.solve_dblexp_rolling`: removed. New form: `behapy.fp.baseline.fit_dblexp(t, F)`. The rolling-window fit is gone; fit_dblexp fits through all samples.
+- `behapy.fp.solve_joint_rolling_err`: removed. New form: `behapy.fp.joint_fit_arrays(t, Fa, Fb, fs)`. The rolling-window fits are gone; behapy.fp.joint_fit_arrays is the step-aware joint fit.
+
+### `behapy.events`
+
+- `behapy.events.build_design_matrices`: removed. New form: `behapy.templates.build_templates(data, events, window, fs=fs, pooling=pooling)`. The dense regression is gone: build_templates fits the templates without a design matrix. build_templates takes the sampling rate fs and pooling by name, and neither has a default: pooling is 'all' for what levels=None did, behapy.templates.Group(levels) for a grouping by levels, 'recording' for a template per recording, or behapy.templates.Shrink(levels, penalty, block_s, folds) for partial pooling. event_scales is now weights; intercepts and data_fit are gone, and an intercept per recording is fitted unless intercept=False. It returns a behapy.templates.TemplateFit whose field templates is the Series, named 'template' with the level event_id (it was 'beta' with the level event). Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.build_design_matrix`: removed. New form: `behapy.templates.build_templates(data, events, window, fs=fs, pooling=pooling)`. The dense regression is gone: build_templates fits the templates without a design matrix. build_templates takes the sampling rate fs and pooling by name, and neither has a default: pooling is 'all' for what levels=None did, behapy.templates.Group(levels) for a grouping by levels, 'recording' for a template per recording, or behapy.templates.Shrink(levels, penalty, block_s, folds) for partial pooling. event_scales is now weights; intercepts and data_fit are gone, and an intercept per recording is fitted unless intercept=False. It returns a behapy.templates.TemplateFit whose field templates is the Series, named 'template' with the level event_id (it was 'beta' with the level event). Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.build_ert_matrices`: removed. New form: `behapy.events.extract_erts(data, events, window)`. The deprecated matrix of event-related traces is gone; extract_erts returns the traces as a frame.
+- `behapy.events.build_ert_matrix`: removed. New form: `behapy.events.extract_erts(data, events, window)`. The deprecated matrix of event-related traces is gone; extract_erts returns the traces as a frame.
+- `behapy.events.build_event_design_matrix`: removed. New form: `behapy.templates.fit_event_scales(data, events, templates, fs=fs)`. The dense regression is gone: fit_event_scales fits the scale of every event without a design matrix. fit_event_scales takes the sampling rate fs by name and a TemplateFit or its Series of templates, and data_fit is gone. It returns one table with a row per event (scale, cluster, cluster_intercept, n_samples, status), indexed as the events are: event_id is a level of its index, not a column. Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.build_templates`: moved. New form: `behapy.templates.build_templates(data, events, window, fs=fs, pooling=pooling)`. build_templates takes the sampling rate fs and pooling by name, and neither has a default: pooling is 'all' for what levels=None did, behapy.templates.Group(levels) for a grouping by levels, 'recording' for a template per recording, or behapy.templates.Shrink(levels, penalty, block_s, folds) for partial pooling. event_scales is now weights; intercepts and data_fit are gone, and an intercept per recording is fitted unless intercept=False. It returns a behapy.templates.TemplateFit whose field templates is the Series, named 'template' with the level event_id (it was 'beta' with the level event). Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.extract_erts`: new arguments. New form: `behapy.events.extract_erts(data, events, window, fs=fs, ...)`. The sampling rate of the data is the keyword argument fs, which has no default; data.attrs is not read. Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError. A window per event type (a dict) now works, and gives the index of a call with one window: the recording levels, onset, event_id, time and offset. A recording whose traces cannot be cut raises RuntimeError that names it, where a warning was logged and the recording left out; a recording without events has no rows; and a result without rows has the columns of the data and those index levels.
+- `behapy.events.find_events`: new arguments. New form: `behapy.events.find_events(events, reference, source, ...)`. Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError. With concatenate_as or bins the result is an events frame too, sorted by its index; without them it is the events found, indexed by the recording levels and onset, as before.
+- `behapy.events.fit_templates`: moved. New form: `behapy.templates.fit_event_scales(data, events, templates, fs=fs)`. fit_event_scales takes the sampling rate fs by name and a TemplateFit or its Series of templates, and data_fit is gone. It returns one table with a row per event (scale, cluster, cluster_intercept, n_samples, status), indexed as the events are: event_id is a level of its index, not a column. fit_templates returned the scales and the intercepts as two Series. Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.fixed_window_erts`: new arguments. New form: `behapy.events.fixed_window_erts(data, events, window, fs=fs, ...)`. The sampling rate of the data is the keyword argument fs, which has no default; data.attrs is not read. The traces are indexed by the index levels of the events, then time and offset: with the events of load_events or find_events these are onset and event_id, where onset alone came before. The function still takes events without a type.
+- `behapy.events.load_events`: moved. New form: `behapy.dataset.Dataset(root).load_events(rec) or behapy.dataset.Dataset(root).load_events(**filters)`. With a RecordingId it returns the events of its run, indexed by onset and event_id; with filters (subject=..., session=..., ...) those of every raw recording selected, indexed by the five names, onset and event_id. event_id is a level of the index and no longer a column, and the rows are sorted by the index. The form with the name of a derivative is gone: behapy.dataset.Dataset(root).derivative(name).events holds the events of its recordings. No raw recording raises FileNotFoundError.
+- `behapy.events.per_event_erts`: new arguments. New form: `behapy.events.per_event_erts(data, events, window, fs=fs, ...)`. The sampling rate of the data is the keyword argument fs, which has no default; data.attrs is not read. Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError. The traces are indexed by onset, event_id, time and offset, the index of fixed_window_erts, and sorted by it; event_id came first.
+- `behapy.events.regress`: removed. New form: `behapy.templates.build_templates(data, events, window, fs=fs, pooling=pooling)`. The dense regression is gone: build_templates fits the templates without a design matrix. build_templates takes the sampling rate fs and pooling by name, and neither has a default: pooling is 'all' for what levels=None did, behapy.templates.Group(levels) for a grouping by levels, 'recording' for a template per recording, or behapy.templates.Shrink(levels, penalty, block_s, folds) for partial pooling. event_scales is now weights; intercepts and data_fit are gone, and an intercept per recording is fitted unless intercept=False. It returns a behapy.templates.TemplateFit whose field templates is the Series, named 'template' with the level event_id (it was 'beta' with the level event). Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.regress_events`: removed. New form: `behapy.templates.fit_event_scales(data, events, templates, fs=fs)`. The dense regression is gone: fit_event_scales fits the scale of every event without a design matrix. fit_event_scales takes the sampling rate fs by name and a TemplateFit or its Series of templates, and data_fit is gone. It returns one table with a row per event (scale, cluster, cluster_intercept, n_samples, status), indexed as the events are: event_id is a level of its index, not a column. Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+- `behapy.events.regress_levels`: removed. New form: `behapy.templates.build_templates(data, events, window, fs=fs, pooling=pooling)`. The dense regression is gone: build_templates fits the templates without a design matrix. build_templates takes the sampling rate fs and pooling by name, and neither has a default: pooling is 'all' for what levels=None did, behapy.templates.Group(levels) for a grouping by levels, 'recording' for a template per recording, or behapy.templates.Shrink(levels, penalty, block_s, folds) for partial pooling. event_scales is now weights; intercepts and data_fit are gone, and an intercept per recording is fitted unless intercept=False. It returns a behapy.templates.TemplateFit whose field templates is the Series, named 'template' with the level event_id (it was 'beta' with the level event). Events are an events frame: event_id is a level of the index, after the recording levels and onset, and no longer a column (events.set_index('event_id', append=True) gives that form); a frame with the column raises ValueError.
+
+### `behapy.pathutils`
+
+- `behapy.pathutils.get_events_path`: moved. New form: `behapy.dataset.Dataset(root).events_path(rec, name='events')`. The events file belongs to the run: give any recording of that run. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.pathutils.get_preprocessed_fibre_path`: removed. New form: `behapy.dataset.Dataset(root).preprocessed_path(rec, name=None, ext='parquet')`. The old function pointed into derivatives/preprocess whatever the derivative; preprocessed_path gives the file of a recording in the derivative that is named. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.pathutils.get_raw_fibre_path`: moved. New form: `behapy.dataset.Dataset(root).raw_path(rec, channel=None, ext=None)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.pathutils.get_rejected_intervals_path`: moved. New form: `behapy.dataset.Dataset(root).rejections_path(rec)`. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.pathutils.get_session_meta_path`: removed. It had no caller and has no replacement; the path was <root>/session-meta.csv.
+- `behapy.pathutils.get_session_root`: moved. New form: `behapy.dataset.Dataset(root).session_path(rec, name=None)`. The folder of the session under rawdata, or under derivatives/<name>; the base folder is no longer an argument. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.pathutils.list_channels`: removed. New form: `behapy.dataset.Dataset(root).load_raw(rec)`. load_raw reads all channels of a recording, and the columns of its raw.data are their names; raw_path(rec, channel) is the file of one. The recording is a behapy.dataset.RecordingId(subject, session, task, run, label) in place of the five names.
+- `behapy.pathutils.list_preprocessed`: moved. New form: `behapy.dataset.Dataset(root).preprocessed(name=None, **filters)`. It returns each recording of the derivative once, sorted, as a RecordingId, where it returned named tuples with file_path; preprocessed_path(rec, name) is the file.
+- `behapy.pathutils.list_recordings`: moved. New form: `behapy.dataset.Dataset(root).recordings(**filters)`. It returns each raw recording once, sorted, as a RecordingId, where it returned one named tuple with file_path per file. The Dataset takes the project root, not its rawdata folder.
+- `behapy.pathutils.preprocess_config_path`: moved. New form: `behapy.dataset.Dataset(root).config_path()`. Also behapy.config.preprocess_config_path(root).
+
+### `behapy.utils`
+
+- `behapy.utils.load_preprocessed_experiment`: moved. New form: `behapy.dataset.Dataset(root).derivative(name=None, **filters)`. It returns a behapy.containers.Derivative in place of the named tuple (recordings, dff, events): der.dff(signal) and der.z(signal) are one Series for all recordings, indexed by the five names and time, and raise ValueError when the recordings were normalised with different methods (mixed_methods='allow' returns them); der.recordings has one row per recording and signal, with its method and sampling rate; der.fs(signal) is the sampling rate; der.events are the events; and der.load(rec) is one recording. A derivative without any recording raises FileNotFoundError, where a tuple of None was returned. A derivative that an earlier version of behapy wrote raises behapy.containers.OldFormatError: that version reads it, and preprocess writes the new format under another derivative name.
+
+### `behapy.config`
+
+- `behapy.config.default_preprocess_config`: removed. New form: `behapy.config.PreprocessConfig().to_dict()`. The preprocess config is a behapy.config.PreprocessConfig. A key that it does not have and a method name that is not a method raise ValueError; behapy convert rewrites a config file of an earlier version. PreprocessConfig() holds the defaults, and to_dict() is the form of a config file: 'downsample_factor' in place of 'downsample': {'factor': ...}, and no sections 'debleach' and 'sequential'.
+- `behapy.config.load_preprocess_config`: removed. New form: `behapy.dataset.Dataset(root).load_config()`. The preprocess config is a behapy.config.PreprocessConfig. A key that it does not have and a method name that is not a method raise ValueError; behapy convert rewrites a config file of an earlier version. load_config returns a PreprocessConfig, not a dict.
+- `behapy.config.save_preprocess_config`: removed. New form: `behapy.dataset.Dataset(root).save_config(config)`. The preprocess config is a behapy.config.PreprocessConfig. A key that it does not have and a method name that is not a method raise ValueError; behapy convert rewrites a config file of an earlier version. save_config takes a PreprocessConfig only.
+- `behapy.config.update`: removed. New form: `behapy.config.PreprocessConfig.with_overrides(overrides)`. with_overrides returns a new config in which the keys of a partial config replace those of the config; an unknown key raises.
+
+### `behapy.types`
+
+- `behapy.types.FP_CONTROL_METHODS`: removed. New form: `list(behapy.fp.METHODS)`. Every method of behapy.fp.METHODS can normalise a signal with a control.
+- `behapy.types.FP_RATIOMETRIC_METHODS`: removed. New form: `list(behapy.fp.METHODS)`. Every method of behapy.fp.METHODS can normalise a signal with a control; a control typed 'ratiometric' is fitted as an isosbestic one.
+- `behapy.types.FP_RAW_METHODS`: removed. New form: `[m for m in behapy.fp.METHODS if not behapy.fp.METHODS[m].needs_control]`. A signal without a reference takes a method that needs no control.
+- `behapy.types.FP_REFERENCE_TYPES`: removed. New form: `('isosbestic', 'control', 'ratiometric')`. The types of a reference channel are the keys of config.normalisation other than 'raw'.
