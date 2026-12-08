@@ -1,0 +1,1018 @@
+"""The workbench: the layer of the desktop app that has no window.
+
+The project session and the recording editor against the files that
+``Dataset`` reads back, batch preprocessing, the job pool with real
+worker processes, the recipes and the scripts they write (run in a
+fresh interpreter and compared to the last bit), and the rules of the
+layer: only public names of the core, no file but through ``Dataset``,
+and no window toolkit.
+"""
+
+import ast
+import json
+import logging
+import operator
+import os
+import pickle
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import warnings
+from dataclasses import astuple
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+from intervaltree import Interval, IntervalTree
+
+import behapy
+from behapy import fp
+from behapy.dataset import Dataset, PreprocessStatus, RecordingId
+from behapy.events import find_events
+from behapy.templates import Group, Shrink
+from behapy import workbench
+from behapy.workbench import (
+    PROGRESS,
+    ErtRecipe,
+    EventsRecipe,
+    FindEvents,
+    JobPool,
+    JobState,
+    Marks,
+    Mode,
+    ProjectSession,
+    Relabel,
+    SelectTypes,
+    TemplateRecipe,
+    preprocess_recordings,
+)
+from behapy.workbench import session as session_module
+
+SRC = Path(behapy.__file__).parent
+WORKBENCH = SRC / "workbench"
+FS = 10.0
+REC = RecordingId("s1", "a", "t", "1", "RDMS")
+REC2 = RecordingId("s2", "a", "t", "1", "LDMS")
+SEQUENTIAL = {"downsample_factor": 1, "normalisation": {"isosbestic": "sequential"}}
+# the event types of the synthetic events
+TYPES = ("rlp", "llp", "mag", "pel")
+
+
+def _frame(seed=0, duration=300.0, drop=None):
+    """A signal and an isosbestic control that bleach, with noise; both
+    near zero in ``drop``."""
+    rng = np.random.default_rng(seed)
+    n = int(duration * FS)
+    t = np.arange(n) / FS
+    sig = 60 * (1 + 0.4 * np.exp(-t / 300)) * (1 + 0.01 * rng.standard_normal(n))
+    ctl = 80 * (1 + 0.2 * np.exp(-t / 400)) * (1 + 0.01 * rng.standard_normal(n))
+    if drop is not None:
+        dark = (t >= drop[0]) & (t < drop[1])
+        sig[dark] *= 0.01
+        ctl[dark] *= 0.01
+    index = pd.Index(pd.to_timedelta(t, unit="s"), name="time")
+    return pd.DataFrame({"sig": sig, "ctl": ctl}, index=index)
+
+
+def _write_channels(root, rec, frame):
+    """A raw recording stored per channel, as tdt2bids writes it."""
+    dataset = Dataset(root)
+    dataset.raw_path(rec, "sig").parent.mkdir(parents=True, exist_ok=True)
+    for channel, meta in (
+        ("sig", {"type": "signal", "reference": "ctl"}),
+        ("ctl", {"type": "isosbestic"}),
+    ):
+        np.save(dataset.raw_path(rec, channel), frame[channel].to_numpy())
+        with open(dataset.raw_path(rec, channel, "json"), "w") as f:
+            json.dump({"fs": FS, "start_time": 0.0, **meta}, f)
+
+
+def _write_events(root, rec, seed, n=120):
+    """An events file of the run of ``rec`` with ``n`` events of ``TYPES``."""
+    rng = np.random.default_rng(100 + seed)
+    onsets = np.sort(rng.uniform(5.0, 290.0, n)).round(2)
+    fn = Dataset(root).events_path(rec)
+    fn.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {"duration": 0.1, "event_id": rng.choice(TYPES, n)},
+        index=pd.Index(onsets, name="onset"),
+    ).to_csv(fn)
+
+
+def _project(root, recordings=(REC,), rejections=((50.0, 53.0),), config=SEQUENTIAL,
+             events=True, drop=None):
+    """A project; returns its Dataset. ``rejections`` None leaves the
+    recordings without a rejections file."""
+    dataset = Dataset(root)
+    for i, rec in enumerate(recordings):
+        _write_channels(root, rec, _frame(seed=i, drop=drop))
+        if rejections is not None:
+            dataset.save_rejections(rec, IntervalTree.from_tuples(rejections))
+        if events:
+            _write_events(root, rec, i)
+    (Path(root) / "etc").mkdir(exist_ok=True)
+    (Path(root) / "etc" / "preprocess.json").write_text(json.dumps(config))
+    return dataset
+
+
+def _files(root):
+    root = Path(root)
+    return {
+        fn.relative_to(root).as_posix(): fn.read_bytes()
+        for fn in sorted(root.rglob("*"))
+        if fn.is_file()
+    }
+
+
+class _TempRoot(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.root, True)
+
+
+# ----------------------------------------------------------------------
+# The project session
+
+
+class StatusTests(_TempRoot):
+    def test_the_table_of_the_recordings(self):
+        dataset = _project(self.root, (REC, REC2), rejections=None)
+        dataset.save_rejections(REC, IntervalTree.from_tuples([(5.0, 8.0), (50.0, 53.0)]))
+        dataset.update_overrides(REC2, {"joint": {"fixed_steps": [10.0]}, "downsample_factor": 2})
+        self.assertIs(dataset.preprocess(REC, "d"), PreprocessStatus.WRITTEN)
+        session = ProjectSession(self.root)
+        table = session.status()
+        self.assertEqual(list(table.columns), list(session_module.STATUS_COLUMNS))
+        self.assertEqual(list(table.index.names), list(RecordingId.LEVELS))
+        self.assertEqual(list(table.index), [astuple(REC), astuple(REC2)])
+        self.assertEqual(list(table["rejections"]), [True, False])
+        self.assertEqual(list(table["n_rejected"]), [2, 0])
+        self.assertEqual(list(table["settings"]), [(), ("downsample_factor", "joint.fixed_steps")])
+        self.assertEqual(list(table["problem"]), ["", ""])
+        # without a derivative nothing is stored
+        self.assertEqual(list(table["stored"]), [False, False])
+        self.assertEqual(list(table["methods"]), [{}, {}])
+        table = session.status("d")
+        self.assertEqual(list(table["stored"]), [True, False])
+        self.assertEqual(list(table["methods"]), [{"sig": "sequential"}, {}])
+        # a derivative that holds nothing yet
+        self.assertEqual(list(session.status("new")["stored"]), [False, False])
+
+    def test_problems(self):
+        dataset = _project(self.root, (REC, REC2))
+        fn = dataset.overrides_path(REC2)
+        fn.write_text("{not json")
+        table = ProjectSession(self.root).status()
+        self.assertEqual(table.loc[astuple(REC), "problem"], "")
+        self.assertIn("not JSON", table.loc[astuple(REC2), "problem"])
+        self.assertEqual(table.loc[astuple(REC2), "settings"], ())
+        with self.assertRaises(ValueError):
+            ProjectSession(self.root).status("preprocess")
+
+    def test_a_project_without_recordings(self):
+        table = ProjectSession(self.root).status()
+        self.assertEqual(len(table), 0)
+        self.assertEqual(list(table.columns), list(session_module.STATUS_COLUMNS))
+        self.assertEqual(list(table.index.names), list(RecordingId.LEVELS))
+
+    def test_the_default_derivative(self):
+        _project(self.root)
+        self.assertIsNone(ProjectSession(self.root).default_derivative())
+        (Path(self.root) / "etc" / "preprocess.json").write_text(
+            json.dumps({**SEQUENTIAL, "default_derivative": "d"})
+        )
+        self.assertEqual(ProjectSession(self.root).default_derivative(), "d")
+
+    def test_open_and_close(self):
+        _project(self.root)
+        session = ProjectSession(self.root)
+        self.assertIsNone(session.recording)
+        editor = session.open(REC)
+        self.assertIs(session.editor, editor)
+        self.assertEqual(session.recording, REC)
+        with self.assertRaises(FileNotFoundError):
+            session.open(REC2)
+        self.assertIs(session.editor, editor)
+        session.close()
+        self.assertIsNone(session.editor)
+
+
+class FirstOpeningTests(_TempRoot):
+    def test_what_find_disconnects_finds_is_saved(self):
+        dataset = _project(self.root, rejections=None, drop=(100.0, 130.0))
+        editor = ProjectSession(self.root).open(REC)
+        found = fp.find_disconnects(fp.downsample(dataset.load_raw(REC), 1))
+        self.assertGreater(len(found), 0)
+        self.assertEqual(dataset.load_rejections(REC), found)
+        self.assertEqual(editor.intervals, found)
+        self.assertFalse(editor.can_undo)
+
+    def test_when_find_disconnects_raises(self):
+        dataset = _project(self.root, rejections=None)
+        with mock.patch.object(session_module.fp, "find_disconnects", side_effect=RuntimeError("boom")):
+            with self.assertLogs("behapy.workbench.session", level="WARNING") as logs:
+                editor = ProjectSession(self.root).open(REC)
+            self.assertIn("boom", logs.output[0])
+            self.assertIn("no rejections file is written", logs.output[0])
+            self.assertIsNone(dataset.load_rejections(REC))
+            self.assertEqual(editor.marks, Marks())
+            # the button keeps what is there
+            with self.assertLogs("behapy.workbench.session", level="WARNING"):
+                self.assertFalse(editor.find_disconnects())
+        self.assertIsNone(dataset.load_rejections(REC))
+        # an interval saved by hand writes the file; undoing it leaves the
+        # file, without intervals
+        self.assertTrue(editor.reject(10.0, 20.0))
+        self.assertEqual(dataset.load_rejections(REC), IntervalTree.from_tuples([(10.0, 20.0)]))
+        self.assertTrue(editor.undo())
+        self.assertEqual(dataset.load_rejections(REC), IntervalTree())
+
+    def test_a_file_is_kept(self):
+        _project(self.root, drop=(100.0, 130.0))
+        before = _files(self.root)
+        with mock.patch.object(session_module.fp, "find_disconnects") as find:
+            editor = ProjectSession(self.root).open(REC)
+        find.assert_not_called()
+        self.assertEqual(_files(self.root), before)
+        self.assertEqual(editor.marks.rejected, ((50.0, 53.0),))
+
+
+class EditorTests(_TempRoot):
+    def setUp(self):
+        super().setUp()
+        self.dataset = _project(self.root)
+        self.editor = ProjectSession(self.root).open(REC)
+
+    def _on_disk(self):
+        """The marks as the files hold them."""
+        joint = self.dataset.load_overrides(REC).get("joint", {})
+        window = joint.get("reference_window")
+        return Marks(
+            rejected=tuple(sorted((i.begin, i.end) for i in self.dataset.load_rejections(REC))),
+            reference_window=None if window is None else tuple(window),
+            fixed_steps=tuple(joint.get("fixed_steps", ())),
+        )
+
+    def test_the_gestures_in_each_mode(self):
+        editor = self.editor
+        self.assertTrue(editor.box_select(20.0, 10.0))
+        self.assertTrue(editor.box_select(52.0, 60.0, Mode.REJECT))
+        self.assertEqual(editor.marks.rejected, ((10.0, 20.0), (50.0, 60.0)))
+        # a box inside a rejected interval changes nothing
+        self.assertFalse(editor.box_select(11.0, 12.0))
+        self.assertFalse(editor.box_select(30.0, 30.0))
+        self.assertTrue(editor.box_select(170.0, 150.0, Mode.REFERENCE_WINDOW))
+        self.assertTrue(editor.box_select(250.0, 252.0, "fixed step"))
+        self.assertTrue(editor.box_select(301.0, 300.0, Mode.FIXED_STEP))
+        self.assertFalse(editor.box_select(250.0, 260.0, Mode.FIXED_STEP))
+        self.assertEqual(
+            editor.marks,
+            Marks(((10.0, 20.0), (50.0, 60.0)), (150.0, 170.0), (250.0, 300.0)),
+        )
+        self.assertEqual(self._on_disk(), editor.marks)
+        # a double tap keeps the interval under it, or removes the step
+        # nearest to it; in the reference window mode it does nothing
+        self.assertTrue(editor.double_tap(15.0))
+        self.assertFalse(editor.double_tap(30.0, Mode.REJECT))
+        self.assertTrue(editor.double_tap(290.0, Mode.FIXED_STEP))
+        self.assertFalse(editor.double_tap(160.0, Mode.REFERENCE_WINDOW))
+        self.assertEqual(editor.marks, Marks(((50.0, 60.0),), (150.0, 170.0), (250.0,)))
+        self.assertEqual(self._on_disk(), editor.marks)
+        with self.assertRaises(ValueError):
+            editor.box_select(1.0, 2.0, "sideways")
+
+    def test_settings_that_are_emptied_are_removed(self):
+        editor = self.editor
+        self.dataset.save_overrides(REC, {"downsample_factor": 1, "joint": {"n_starts": 2}})
+        editor = ProjectSession(self.root).open(REC)
+        editor.set_reference_window(10.0, 20.0)
+        editor.set_fixed_steps([30.0, 5.0])
+        self.assertEqual(
+            self.dataset.load_overrides(REC),
+            {"downsample_factor": 1,
+             "joint": {"n_starts": 2, "reference_window": [10.0, 20.0], "fixed_steps": [5.0, 30.0]}},
+        )
+        editor.clear_reference_window()
+        editor.set_fixed_steps([])
+        self.assertEqual(
+            self.dataset.load_overrides(REC), {"downsample_factor": 1, "joint": {"n_starts": 2}}
+        )
+        # with nothing else in it, the file goes
+        editor.update_settings(remove=["downsample_factor", "joint"])
+        editor.set_reference_window(1.0, 2.0)
+        self.assertTrue(self.dataset.overrides_path(REC).exists())
+        editor.clear_reference_window()
+        self.assertFalse(self.dataset.overrides_path(REC).exists())
+        self.assertEqual(editor.settings, {})
+
+    def test_undo_and_redo(self):
+        editor = self.editor
+        self.assertFalse(editor.undo())
+        self.assertFalse(editor.redo())
+        states = [editor.marks]
+        for edit in (
+            lambda: editor.reject(10.0, 20.0),
+            lambda: editor.set_reference_window(150.0, 170.0),
+            lambda: editor.add_fixed_step(250.0),
+            lambda: editor.keep(51.0),
+            lambda: editor.clear_rejections(),
+        ):
+            self.assertTrue(edit())
+            states.append(editor.marks)
+        # an edit that changes nothing is not one to undo
+        self.assertFalse(editor.clear_rejections())
+        for state in reversed(states[:-1]):
+            self.assertTrue(editor.can_undo)
+            self.assertTrue(editor.undo())
+            self.assertEqual(editor.marks, state)
+            self.assertEqual(self._on_disk(), state)
+        self.assertFalse(editor.can_undo)
+        for state in states[1:3]:
+            self.assertTrue(editor.redo())
+            self.assertEqual(self._on_disk(), state)
+        # a new edit ends what can be redone
+        self.assertTrue(editor.can_redo)
+        editor.reject(200.0, 210.0)
+        self.assertFalse(editor.can_redo)
+        self.assertEqual(
+            self._on_disk(), Marks(((10.0, 20.0), (50.0, 53.0), (200.0, 210.0)), (150.0, 170.0))
+        )
+
+    def test_a_settings_file_that_does_not_load(self):
+        self.dataset.overrides_path(REC).write_text('{"joint": {"step": 1}}')
+        editor = ProjectSession(self.root).open(REC)
+        self.assertIn("step", editor.settings_problem)
+        self.assertEqual(editor.settings, {})
+        before = _files(self.root)
+        with self.assertRaises(ValueError):
+            editor.set_reference_window(10.0, 20.0)
+        with self.assertRaises(ValueError):
+            editor.update_settings({"downsample_factor": 2})
+        self.assertEqual(_files(self.root), before)
+        self.assertFalse(editor.can_undo)
+        # the intervals are another file
+        self.assertTrue(editor.reject(10.0, 20.0))
+        # a file that is mended loads again
+        self.dataset.overrides_path(REC).write_text('{"joint": {"n_starts": 1}}')
+        editor.set_reference_window(10.0, 20.0)
+        self.assertEqual(editor.settings_problem, "")
+        self.assertEqual(
+            self.dataset.load_overrides(REC),
+            {"joint": {"n_starts": 1, "reference_window": [10.0, 20.0]}},
+        )
+
+    def test_a_change_of_the_factor_makes_the_trace_again(self):
+        editor = self.editor
+        self.assertEqual(len(editor.trace.data), 3000)
+        self.assertEqual(editor.update_settings({"downsample_factor": 2}), {"downsample_factor": 2})
+        self.assertEqual(len(editor.trace.data), 1500)
+        self.assertEqual(editor.trace.fs, FS / 2)
+        self.assertEqual(len(editor.raw.data), 3000)
+        # not an edit of the marks
+        self.assertFalse(editor.can_undo)
+        # the settings of the joint fit are, also through update_settings
+        editor.update_settings({"joint": {"fixed_steps": [12.0]}})
+        self.assertTrue(editor.undo())
+        self.assertEqual(self.dataset.load_overrides(REC), {"downsample_factor": 2})
+
+    def test_event_bounds(self):
+        editor = self.editor
+        events = self.dataset.load_events(REC)
+        onsets = fp.index_seconds(events.index.get_level_values("onset"))
+        self.assertTrue(editor.add_event_bounds())
+        end = fp.index_seconds(editor.trace.data.index)[-1]
+        self.assertEqual(
+            editor.marks.rejected,
+            ((-1.0, onsets.min() - 1), (50.0, 53.0), (onsets.max() + 1, end + 1)),
+        )
+        self.assertFalse(editor.add_event_bounds())
+        self.dataset.events_path(REC).unlink()
+        with self.assertLogs("behapy.workbench.session", level="WARNING"):
+            self.assertFalse(editor.add_event_bounds())
+
+    def test_the_preview_is_what_preprocess_stores(self):
+        editor = self.editor
+        editor.reject(100.0, 110.0)
+        pre = editor.preview()
+        self.assertIs(self.dataset.preprocess(REC, "d"), PreprocessStatus.WRITTEN)
+        stored = self.dataset.load_preprocessed(REC, "d")
+        pd.testing.assert_frame_equal(pre.data, stored.data, check_exact=True)
+        self.assertEqual(pre.fits, stored.fits)
+        self.assertEqual(editor.config(), self.dataset.effective_config(REC))
+
+
+class BatchTests(_TempRoot):
+    def test_counts_progress_and_errors(self):
+        recs = [REC, REC2, RecordingId("s3", "a", "t", "1", "RDMS")]
+        dataset = _project(self.root, recs[:2])
+        # a recording without a rejections file, and one that cannot be fitted
+        _write_channels(self.root, recs[2], _frame(seed=2))
+        np.save(dataset.raw_path(REC2, "sig"), np.zeros(3000))
+        calls = []
+        with self.assertLogs("behapy.workbench.session", level="ERROR"):
+            result = preprocess_recordings(
+                dataset, name="d", progress=lambda *a: calls.append(a)
+            )
+        self.assertEqual(calls, [(1, 3, recs[0]), (2, 3, recs[1]), (3, 3, recs[2])])
+        self.assertEqual(result.derivative, "d")
+        self.assertEqual(
+            result.statuses,
+            {REC: PreprocessStatus.WRITTEN, recs[2]: PreprocessStatus.NO_REJECTIONS_FILE},
+        )
+        self.assertEqual(list(result.errors), [REC2])
+        self.assertEqual(
+            result.counts(), {"written": 1, "exists": 0, "no_rejections_file": 1, "failed": 1}
+        )
+        self.assertEqual(str(result), "1 written, 0 already stored, 1 without a rejections file, 1 failed")
+        # again, for the first two only
+        result = preprocess_recordings(dataset, recs[:1], "d")
+        self.assertEqual(result.statuses, {REC: PreprocessStatus.EXISTS})
+        result = preprocess_recordings(dataset, recs[:1], "d", overwrite=True)
+        self.assertEqual(result.statuses, {REC: PreprocessStatus.WRITTEN})
+
+    def test_the_checks_before_the_first_recording(self):
+        dataset = _project(self.root)
+        calls = []
+        for name in ("preprocess", None):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                preprocess_recordings(dataset, name=name, progress=lambda *a: calls.append(a))
+        self.assertEqual(calls, [])
+        with self.assertRaises(TypeError):
+            preprocess_recordings(dataset, name="d", progress="yes")
+        self.assertEqual(dataset.preprocessed("d"), [])
+
+    def test_a_derivative_of_the_old_format_stops_it(self):
+        dataset = _project(self.root)
+        fn = dataset.preprocessed_path(REC, "old")
+        fn.parent.mkdir(parents=True)
+        _frame().to_parquet(fn)
+        logging.disable(logging.WARNING)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        with self.assertRaisesRegex(ValueError, "earlier version"):
+            preprocess_recordings(dataset, name="old")
+
+
+# ----------------------------------------------------------------------
+# The job pool
+
+
+class JobPoolTests(unittest.TestCase):
+    """With two real worker processes, shared by the tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pool = JobPool(2)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.pool.close()
+
+    def _run(self, fn, *args, **kwargs):
+        return self.pool.wait(self.pool.submit(fn, *args, **kwargs), timeout=120)
+
+    def test_a_result(self):
+        job = self._run(operator.add, 2, 3)
+        self.assertIs(job.state, JobState.DONE)
+        self.assertEqual(job.result, 5)
+        self.assertEqual(job.label, "add")
+        self.assertIsNone(job.error)
+
+    def test_an_error(self):
+        job = self._run(int, "x")
+        self.assertIs(job.state, JobState.FAILED)
+        self.assertTrue(job.error.startswith("ValueError: invalid literal"), job.error)
+        self.assertIn("Traceback", job.traceback)
+
+    def test_logs_and_warnings(self):
+        job = self._run(logging.getLogger("behapy.workbench.test").warning, "careful %s", 1)
+        self.assertEqual(
+            [(e.level, e.logger, e.message) for e in job.logs],
+            [(logging.WARNING, "behapy.workbench.test", "careful 1")],
+        )
+        # below the level of the pool: not kept
+        job = self._run(logging.getLogger("behapy.workbench.test").debug, "detail")
+        self.assertEqual(job.logs, [])
+        # a warning is kept by every job that gives it
+        for _ in range(2):
+            job = self._run(warnings.warn, "twice")
+            self.assertEqual(len(job.logs), 1)
+            self.assertIn("UserWarning: twice", job.logs[0].message)
+            self.assertEqual(job.logs[0].logger, "py.warnings")
+
+    def test_progress_of_a_batch(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, (REC, REC2))
+            job = self._run(preprocess_recordings, dataset, None, "d", progress=PROGRESS)
+            self.assertIs(job.state, JobState.DONE, job.error)
+            self.assertEqual(job.progress, (2, 2, REC2))
+            self.assertEqual(job.result.counts()["written"], 2)
+            self.assertEqual(dataset.preprocessed("d"), [REC, REC2])
+            self.assertTrue(any("Preprocessing subject s2" in e.message for e in job.logs))
+
+    def test_a_preview_in_a_worker(self):
+        with tempfile.TemporaryDirectory() as root:
+            _project(root)
+            editor = ProjectSession(root).open(REC)
+            editor.reject(100.0, 120.0)
+            job = self._run(editor.dataset.normalise, editor.recording, intervals=editor.intervals)
+            self.assertIs(job.state, JobState.DONE, job.error)
+            pd.testing.assert_frame_equal(job.result.data, editor.preview().data, check_exact=True)
+
+    def test_cancel(self):
+        pool = self.pool
+        first = pool.submit(time.sleep, 60)
+        second = pool.submit(time.sleep, 60)
+        queued = pool.submit(operator.add, 1, 1)
+        self.assertEqual((first.state, second.state, queued.state),
+                         (JobState.RUNNING, JobState.RUNNING, JobState.QUEUED))
+        self.assertTrue(pool.cancel(queued))
+        self.assertIs(queued.state, JobState.CANCELLED)
+        self.assertTrue(pool.cancel(first))
+        self.assertIs(first.state, JobState.CANCELLED)
+        self.assertEqual(pool.workers, 2)
+        # a new worker takes the next job
+        job = self._run(operator.add, 1, 2)
+        self.assertEqual(job.result, 3)
+        self.assertIs(second.state, JobState.RUNNING)
+        self.assertTrue(pool.cancel(second))
+        self.assertFalse(pool.cancel(job))
+        self.assertFalse(pool.cancel(second))
+        self.assertIsNone(queued.result)
+
+    def test_a_worker_that_ends(self):
+        job = self._run(os._exit, 3)
+        self.assertIs(job.state, JobState.FAILED)
+        self.assertIn("exit code 3", job.error)
+        self.assertEqual(self._run(operator.mul, 2, 4).result, 8)
+
+    def test_what_cannot_be_pickled(self):
+        before = repr(self.pool)
+        with self.assertRaises((pickle.PicklingError, AttributeError, TypeError)):
+            self.pool.submit(lambda: 1)
+        self.assertEqual(repr(self.pool), before)
+        job = self._run(memoryview, b"abc")
+        self.assertIs(job.state, JobState.FAILED)
+        self.assertIn("memoryview", job.error)
+
+    def test_wait_has_a_timeout(self):
+        job = self.pool.submit(time.sleep, 30)
+        with self.assertRaises(TimeoutError):
+            self.pool.wait(job, timeout=0.2)
+        self.assertTrue(self.pool.cancel(job))
+
+
+class ClosedPoolTests(unittest.TestCase):
+    def test_close(self):
+        with JobPool(1) as pool:
+            running = pool.submit(time.sleep, 30)
+            queued = pool.submit(time.sleep, 30)
+        self.assertIs(running.state, JobState.CANCELLED)
+        self.assertIs(queued.state, JobState.CANCELLED)
+        self.assertEqual(pool.workers, 0)
+        self.assertEqual(pool.poll(), [])
+        with self.assertRaises(RuntimeError):
+            pool.submit(operator.add, 1, 2)
+        pool.close()
+
+    def test_the_number_of_workers(self):
+        for workers in (0, -1, 1.5, True):
+            with self.subTest(workers=workers), self.assertRaises(ValueError):
+                JobPool(workers)
+
+
+# ----------------------------------------------------------------------
+# Recipes
+
+SIDES = {
+    "RDMS": {"rlp": "ipsilp", "llp": "contralp"},
+    "LDMS": {"rlp": "contralp", "llp": "ipsilp"},
+}
+STEPS = (
+    Relabel("label", SIDES),
+    FindEvents("mag", ["pel"], concatenate_as="REWmag", add_inverse_as="NOREWmag"),
+    FindEvents(
+        "ipsilp", ["ipsilp", "mag"], allow_exact_matches=False, tolerance=2,
+        concatenate_as="chain_ipsilp", add_inverse_as="first_ipsilp",
+    ),
+    SelectTypes(["REWmag", "NOREWmag", "first_ipsilp", "chain_ipsilp", "pel"]),
+)
+EVENTS = EventsRecipe(STEPS)
+RECIPES = {
+    "events": EVENTS,
+    # the latency of a magazine entry from the pellet before it, in bins
+    "events_in_bins": EventsRecipe([
+        FindEvents("mag", "pel", direction="backward", bins=(0, 1, 10), labels=("near", "far")),
+        FindEvents("mag", "pel", direction="backward", bins=2, labels=("early", "late")),
+    ]),
+    "erts": ErtRecipe("sig", (-1, 2), events=EVENTS),
+    "erts_per_type": ErtRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="baseline",
+        baseline_window={"REWmag": (-1.0, 0.0), "pel": (-0.5, 0.0)}, events=EVENTS,
+    ),
+    "erts_z": ErtRecipe("sig", (-1.0, 2.0), method="z", baseline_window=(-1.0, 0.0),
+                        quantity="z", events=EVENTS),
+    "group_bspline": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Group(("subject",)), basis=("bspline", 8),
+        min_events=1, events=EVENTS,
+    ),
+    "all_cosine": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling="all", basis=("raised_cosine", 6), per_event=False,
+        intercept=False, events=EVENTS,
+    ),
+    "shrink": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0),
+        event_types=["REWmag", "pel"], events=EVENTS,
+    ),
+    "shrink_cv": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Shrink(levels=(), block_s=60.0, folds=3),
+        quantity="z", events=EventsRecipe(STEPS[:2]),
+    ),
+}
+
+
+class RecipeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp()
+        dataset = _project(cls.root, (REC, REC2))
+        logging.disable(logging.WARNING)
+        try:
+            preprocess_recordings(dataset, name="d")
+        finally:
+            logging.disable(logging.NOTSET)
+        cls.pre = dataset.derivative("d")
+
+    @classmethod
+    def tearDownClass(cls):
+        __import__("shutil").rmtree(cls.root, True)
+
+    def test_the_steps_are_the_calls_of_the_example(self):
+        events = self.pre.events
+        # as examples/analyse.py names the presses
+        by_side = [
+            of_label.rename(index=SIDES[label], level="event_id")
+            for label, of_label in events.groupby(level="label")
+        ]
+        expected = pd.concat(by_side).sort_index()
+        pd.testing.assert_frame_equal(STEPS[0].apply(events), expected, check_exact=True)
+        expected = find_events(
+            expected, reference="mag", source=["pel"], direction="forward",
+            concatenate_as="REWmag", add_inverse_as="NOREWmag",
+        )
+        pd.testing.assert_frame_equal(
+            EventsRecipe(STEPS[:2]).run(self.pre), expected, check_exact=True
+        )
+        expected = find_events(
+            expected, reference="ipsilp", source=["ipsilp", "mag"], direction="forward",
+            allow_exact_matches=False, tolerance=pd.to_timedelta("2s"),
+            concatenate_as="chain_ipsilp", add_inverse_as="first_ipsilp",
+        )
+        types = expected.index.get_level_values("event_id")
+        expected = expected.loc[types.isin(STEPS[3].types)]
+        got = EVENTS.run(self.pre)
+        pd.testing.assert_frame_equal(got, expected, check_exact=True)
+        self.assertEqual(
+            set(got.index.get_level_values("event_id")),
+            {"REWmag", "NOREWmag", "first_ipsilp", "chain_ipsilp", "pel"},
+        )
+        # a type that a value of the level does not name keeps its name
+        kept = Relabel("label", {"RDMS": {"rlp": "right"}}).apply(events)
+        ids = kept.index.to_frame()
+        left = ids["label"] == "LDMS"
+        self.assertTrue(set(ids.loc[left, "event_id"]) <= set(TYPES))
+        self.assertIn("right", set(ids.loc[~left, "event_id"]))
+        self.assertNotIn("rlp", set(ids.loc[~left, "event_id"]))
+
+    def test_the_runs_are_the_calls_of_the_api(self):
+        from behapy.events import extract_erts
+        from behapy.templates import two_level_fit, bspline_basis
+
+        events = EVENTS.run(self.pre)
+        data = self.pre.dff("sig")
+        recipe = RECIPES["erts_per_type"]
+        pd.testing.assert_frame_equal(
+            recipe.run(self.pre),
+            extract_erts(data, events, {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, "baseline",
+                         {"REWmag": (-1.0, 0.0), "pel": (-0.5, 0.0)}, fs=FS),
+            check_exact=True,
+        )
+        recipe = RECIPES["group_bspline"]
+        fit = recipe.run(self.pre)
+        expected = two_level_fit(
+            data, events, (-1.0, 2.0), fs=FS, pooling=Group(("subject",)), min_events=1,
+            basis=bspline_basis(np.arange(-10, 20), 8),
+        )
+        for name, table in recipe.tables(fit).items():
+            pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+
+    def test_the_scripts_give_the_tables_to_the_last_bit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            scripts = []
+            for name, recipe in RECIPES.items():
+                script = folder / f"{name}.py"
+                script.write_text(recipe.to_script(self.pre, folder / name), encoding="utf-8")
+                scripts.append(str(script))
+            # one fresh interpreter runs every script, as a file
+            code = "import runpy, sys\nfor fn in sys.argv[1:]:\n    runpy.run_path(fn, run_name='__main__')\n"
+            out = subprocess.run(
+                [sys.executable, "-c", code, *scripts], capture_output=True, text=True,
+                env={**os.environ, "PYTHONPATH": str(SRC.parent)},
+            )
+            self.assertEqual(out.returncode, 0, out.stderr[-3000:])
+            for name, recipe in RECIPES.items():
+                tables = recipe.tables(recipe.run(self.pre))
+                self.assertEqual(
+                    sorted(fn.name for fn in (folder / name).iterdir()),
+                    sorted(f"{t}.parquet" for t in tables),
+                )
+                for table, frame in tables.items():
+                    with self.subTest(recipe=name, table=table):
+                        self.assertGreater(len(frame), 0)
+                        got = pd.read_parquet(folder / name / f"{table}.parquet")
+                        pd.testing.assert_frame_equal(got, frame, check_exact=True)
+
+    def test_a_script_without_output_writes_nothing(self):
+        recipe = RECIPES["erts"]
+        script = recipe.to_script(self.pre)
+        self.assertNotIn("OUTPUT", script)
+        before = _files(self.root)
+        namespace = {}
+        exec(compile(script, "<script>", "exec"), namespace)
+        self.assertEqual(_files(self.root), before)
+        pd.testing.assert_frame_equal(namespace["erts"], recipe.run(self.pre), check_exact=True)
+
+    def test_a_derivative_with_filters_is_refused(self):
+        part = self.pre.dataset.derivative("d", subject="s1")
+        with self.assertRaisesRegex(ValueError, "whole derivative"):
+            RECIPES["erts"].to_script(part)
+        # it runs on what it is given
+        self.assertEqual(
+            set(RECIPES["erts"].run(part).index.get_level_values("subject")), {"s1"}
+        )
+
+    def test_progress(self):
+        calls = []
+        RECIPES["erts"].run(self.pre, progress=lambda *a: calls.append(a))
+        self.assertEqual(calls, [(1, 2, astuple(REC)), (2, 2, astuple(REC2))])
+        calls.clear()
+        RECIPES["group_bspline"].run(self.pre, progress=lambda *a: calls.append(a))
+        self.assertEqual([c[:2] for c in calls], [(1, 2), (2, 2), (1, 2), (2, 2)])
+
+    def test_the_values_are_checked_and_kept_as_given(self):
+        self.assertEqual(
+            FindEvents(["mag"], "pel", reject=["x"], tolerance=np.float64(2), concatenate_as="m"),
+            FindEvents("mag", ("pel",), reject=("x",), tolerance=2.0, concatenate_as="m"),
+        )
+        recipe = ErtRecipe("sig", [np.int64(-1), 2.0], events=EventsRecipe([STEPS[3]]))
+        self.assertEqual(recipe.window, (-1.0, 2.0))
+        self.assertIsInstance(recipe.window[0], float)
+        self.assertEqual(recipe.events.steps, (STEPS[3],))
+        for make in (
+            lambda: FindEvents("mag", "pel"),
+            lambda: FindEvents(["mag", "x"], "pel", concatenate_as="m", add_inverse_as="n"),
+            lambda: FindEvents("mag", "pel", bins=3, labels=["a", "b"]),
+            lambda: FindEvents("mag", "pel", bins=0, labels=[]),
+            lambda: FindEvents("mag", "pel", bins=[0.0, 1.0, 2.0]),
+            lambda: FindEvents("mag", "pel", concatenate_as="m", direction="up"),
+            lambda: Relabel("site", {}),
+            lambda: ErtRecipe("sig", (-1, 2), quantity="raw"),
+            lambda: ErtRecipe("sig", (-1, 2), method="mean"),
+            lambda: ErtRecipe("sig", (-1, 2), mixed_methods="sometimes"),
+            lambda: TemplateRecipe("sig", (-1, 2), pooling="group"),
+            lambda: TemplateRecipe("sig", (-1, 2), basis=("splines", 4)),
+        ):
+            with self.assertRaises(ValueError):
+                make()
+        for make in (
+            lambda: ErtRecipe("sig", (-1, "2")),
+            lambda: ErtRecipe("sig", -1),
+            lambda: EventsRecipe([find_events]),
+            lambda: SelectTypes([1, 2]),
+        ):
+            with self.assertRaises(TypeError):
+                make()
+
+
+# ----------------------------------------------------------------------
+# The rules of the layer
+
+
+def _private(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _defined(trees) -> set:
+    """The private names that the workbench itself defines."""
+    names = set()
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                names.add(node.attr)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+    return {n for n in names if _private(n)}
+
+
+def _core_names_used(tree, package: str, own: set) -> list:
+    """Uses of names of the core that are not public: imports of private
+    modules or names, names missing from a module's ``__all__``, and
+    private attributes that the workbench does not define."""
+    import importlib
+    import importlib.util
+
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                parts = package.split(".")[: -node.level]
+                module = ".".join(parts + ([module] if module else []))
+            if not module.startswith("behapy") or module.startswith("behapy.workbench"):
+                continue
+            if any(_private(part) for part in module.split(".")):
+                found.append(module)
+            imported = importlib.import_module(module)
+            public = getattr(imported, "__all__", None)
+            for alias in node.names:
+                # a public module of a package is public too
+                submodule = hasattr(imported, "__path__") and importlib.util.find_spec(
+                    f"{module}.{alias.name}"
+                ) is not None
+                if _private(alias.name) or (
+                    public is not None and alias.name not in public and not submodule
+                ):
+                    found.append(f"{module}.{alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if any(_private(part) for part in alias.name.split(".")):
+                    found.append(alias.name)
+        elif isinstance(node, ast.Attribute) and _private(node.attr):
+            is_self = isinstance(node.value, ast.Name) and node.value.id in ("self", "cls")
+            if not is_self and node.attr not in own:
+                found.append(f".{node.attr}")
+    return found
+
+
+# What reads or writes a file other than through Dataset
+FILE_CALLS = {
+    "to_parquet", "to_csv", "to_json", "to_pickle", "read_parquet", "read_csv", "read_json",
+    "write_text", "read_text", "write_bytes", "read_bytes", "mkdir", "unlink", "rmdir",
+    "rglob", "glob", "iterdir", "exists", "touch", "rename", "save", "load", "savez",
+}
+FILE_MODULES = {"os", "pathlib", "shutil", "glob", "io", "tempfile", "json"}
+
+
+class LayerTests(unittest.TestCase):
+    def setUp(self):
+        self.files = sorted(WORKBENCH.glob("*.py"))
+        self.trees = {fn.name: ast.parse(fn.read_text(encoding="utf-8")) for fn in self.files}
+
+    def test_only_public_names_of_the_core(self):
+        own = _defined(self.trees.values())
+        # the check finds what it looks for
+        sample = ast.parse(
+            "from behapy.dataset import _check_overrides, Dataset\n"
+            "from behapy.fp import io, downsample\n"
+            "from behapy.templates import POOLING, block_statistics, solvers\n"
+            "import behapy.templates.solvers\n"
+            "from behapy.templates.solvers import bspline_basis\n"
+            "from behapy.events import find_events\n"
+            "from ..dataset import RecordingId\n"
+            "from ..config import _KINDS\n"
+            "dataset._derivative_name(None)\n"
+            "self._own()\n"
+            "other._lines()\n"
+        )
+        self.assertEqual(
+            _core_names_used(sample, "behapy.workbench.x", {"_lines"}),
+            [
+                "behapy.dataset._check_overrides", "behapy.templates.block_statistics",
+                "behapy.config._KINDS", "._derivative_name",
+            ],
+        )
+        found = {
+            name: _core_names_used(tree, f"behapy.workbench.{name[:-3]}", own)
+            for name, tree in self.trees.items()
+        }
+        self.assertEqual(set(found), {"__init__.py", "jobs.py", "recipes.py", "session.py"})
+        self.assertEqual({k: v for k, v in found.items() if v}, {})
+
+    def test_no_file_but_through_the_dataset(self):
+        for name, tree in self.trees.items():
+            with self.subTest(module=name):
+                imported = {
+                    alias.name.split(".")[0]
+                    for node in ast.walk(tree) if isinstance(node, ast.Import)
+                    for alias in node.names
+                } | {
+                    (node.module or "").split(".")[0]
+                    for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and not node.level
+                }
+                self.assertEqual(imported & FILE_MODULES, set())
+                calls = {
+                    node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                    for node in ast.walk(tree) if isinstance(node, ast.Call)
+                }
+                self.assertEqual(calls & (FILE_CALLS | {"open"}), set())
+
+    def test_a_session_writes_what_a_script_writes(self):
+        """The same edits through the workbench and through Dataset."""
+        with tempfile.TemporaryDirectory() as by_app, tempfile.TemporaryDirectory() as by_hand:
+            for root in (by_app, by_hand):
+                dataset = _project(root, (REC, REC2), rejections=None, drop=(100.0, 130.0))
+                dataset.save_rejections(REC2, IntervalTree.from_tuples([(5.0, 6.0)]))
+            # the workbench
+            session = ProjectSession(by_app)
+            editor = session.open(REC)
+            editor.box_select(20.0, 10.0)
+            editor.box_select(150.0, 170.0, Mode.REFERENCE_WINDOW)
+            editor.box_select(250.0, 252.0, Mode.FIXED_STEP)
+            editor.box_select(280.0, 281.0, Mode.FIXED_STEP)
+            editor.double_tap(279.0, Mode.FIXED_STEP)
+            editor.double_tap(15.0)
+            editor.undo()
+            editor.box_select(30.0, 40.0)
+            editor.undo()
+            editor.redo()
+            editor.box_select(160.0, 165.0, Mode.REFERENCE_WINDOW)
+            editor.undo()
+            editor.update_settings({"downsample_factor": 2})
+            logging.disable(logging.WARNING)
+            try:
+                preprocess_recordings(session.dataset, name="d")
+                # the same through Dataset
+                dataset = Dataset(by_hand)
+                trace = fp.downsample(dataset.load_raw(REC), 1)
+                dataset.save_rejections(REC, fp.find_disconnects(trace))
+                tree = dataset.load_rejections(REC)
+                tree.add(Interval(10.0, 20.0))
+                tree.add(Interval(30.0, 40.0))
+                dataset.save_rejections(REC, tree)
+                dataset.update_overrides(
+                    REC, {"joint": {"reference_window": [150.0, 170.0], "fixed_steps": [250.0]}}
+                )
+                dataset.update_overrides(REC, {"downsample_factor": 2})
+                for rec in dataset.recordings():
+                    dataset.preprocess(rec, "d")
+            finally:
+                logging.disable(logging.NOTSET)
+            app, hand = _files(by_app), _files(by_hand)
+            self.assertEqual(sorted(app), sorted(hand))
+            self.assertIn("derivatives/d/sub-s1/ses-a/fp/sub-s1_ses-a_task-t_run-1_label-RDMS.parquet", app)
+            self.assertEqual({k for k in app if app[k] != hand[k]}, set())
+
+    def test_no_window_toolkit_is_imported(self):
+        code = (
+            "import sys, behapy.workbench; "
+            "print(sorted(m for m in ('panel', 'holoviews', 'bokeh', 'PySide6', 'PyQt5', "
+            "'PyQt6', 'pyqtgraph', 'vispy', 'matplotlib', 'tkinter') if m in sys.modules))"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True,
+            env={**os.environ, "PYTHONPATH": str(SRC.parent)},
+        )
+        self.assertEqual(out.stdout.strip(), "[]")
+
+    def test_the_scripts_import_only_the_core(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, (REC, REC2))
+            logging.disable(logging.WARNING)
+            try:
+                preprocess_recordings(dataset, name="d")
+            finally:
+                logging.disable(logging.NOTSET)
+            pre = dataset.derivative("d")
+            for name, recipe in RECIPES.items():
+                with self.subTest(recipe=name):
+                    tree = ast.parse(recipe.to_script(pre, "out"))
+                    modules = {
+                        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                    } | {
+                        alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                        for alias in node.names
+                    }
+                    self.assertLessEqual(
+                        modules,
+                        {"pathlib", "numpy", "pandas", "behapy.dataset", "behapy.events",
+                         "behapy.templates"},
+                    )
+                    self.assertEqual(_core_names_used(tree, "__main__", set()), [])
+
+    def test_the_names_of_the_package(self):
+        self.assertEqual(
+            sorted(workbench.__all__),
+            sorted([
+                "PROGRESS", "BatchResult", "ErtRecipe", "EventsRecipe", "FindEvents", "Job",
+                "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
+                "RecordingEditor", "Relabel", "SelectTypes", "TemplateRecipe",
+                "preprocess_recordings",
+            ]),
+        )
+        for name in workbench.__all__:
+            self.assertTrue(hasattr(workbench, name), name)

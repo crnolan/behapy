@@ -242,6 +242,17 @@ gets, that of the project with its settings in it.
   chosen by cross-validation). `fit_event_scales` fits one scale per
   event on the template of its type, and `two_level_fit` does both and
   returns a `TwoLevelFit`.
+- **`behapy.workbench`**: what the coming desktop app does, without a
+  window, on the names above only. `ProjectSession(root)` has the table
+  of the recordings and what each has for preprocessing, and opens a
+  recording as a `RecordingEditor`: its rejected intervals, reference
+  window and fixed steps, edited as the dashboard edits them and saved
+  at once, with undo, and a preview of what `preprocess` would store.
+  `JobPool` runs long calls in worker processes, with progress, logs and
+  cancel. `EventsRecipe`, `ErtRecipe` and `TemplateRecipe` hold the
+  arguments of an analysis: `run(derivative)` makes the calls, and
+  `to_script(derivative, output)` writes a script that makes the same
+  calls with behapy alone and gives the same tables to the last bit.
 
 ## Worked example
 
