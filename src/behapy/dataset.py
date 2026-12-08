@@ -15,8 +15,15 @@ read and written through it, and every path is built here, from
       derivatives/preprocess/sub-<subject>/ses-<session>/
         <stem>_rejected-intervals.csv          hand-made inputs to
         <stem>_preprocess.json                 preprocessing
-      derivatives/<name>/sub-<subject>/ses-<session>/fp/
-        <stem>.parquet|.json                   a preprocessed recording
+      derivatives/<name>/
+        dataset_description.json               the derivative, described
+        sub-<subject>/ses-<session>/fp/
+          <stem>.parquet|.json                 a preprocessed recording
+      derivatives/<analysis>/                  an analysis of a derivative
+        dataset_description.json               (save_analysis)
+        analysis.json
+        <table>.parquet
+        script.py
 
 with ``<stem>`` =
 ``sub-<subject>_ses-<session>_task-<task>_run-<run>_label-<label>`` and
@@ -36,6 +43,7 @@ from __future__ import annotations
 
 import enum
 import glob
+import hashlib
 import json
 import logging
 import numbers
@@ -50,7 +58,7 @@ from intervaltree import IntervalTree
 
 from . import __version__
 from . import config as _config
-from .containers import Derivative, OldFormatError, Preprocessed, Raw
+from .containers import Analysis, Derivative, OldFormatError, Preprocessed, Raw
 from .fp.io import downsample
 from .fp.normalise import normalise
 from .fp.rejection import reject
@@ -76,6 +84,17 @@ _STEM_RE = re.compile(
 
 # The format of a stored preprocessed recording, in its JSON file.
 FORMAT_VERSION = 2
+
+# The files at the top of a folder of derivatives/: the BIDS description
+# of a derivative or an analysis, and what only an analysis has
+_DESCRIPTION_FILE = "dataset_description.json"
+_ANALYSIS_FILE = "analysis.json"
+_SCRIPT_FILE = "script.py"
+_BIDS_VERSION = "1.10.0"
+# The format of analysis.json
+_ANALYSIS_FORMAT = 1
+# The name of a table of an analysis, the stem of its parquet file
+_TABLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 # The code that reads a derivative of the old format.
 _OLD_FORMAT_READER = (
@@ -914,7 +933,7 @@ class Dataset:
         A folder of ``derivatives/`` is listed when it holds at least one
         ``sub-*/ses-*/fp/*.parquet``, so folders of other tools are not.
         ``preprocess`` is never listed: it holds the hand-made inputs to
-        preprocessing.
+        preprocessing. Nor is an analysis (``analyses``).
         """
         base = self.root / "derivatives"
         if not base.is_dir():
@@ -924,6 +943,7 @@ class Dataset:
             for folder in base.iterdir()
             if folder.is_dir()
             and folder.name != RESERVED_DERIVATIVE
+            and not (folder / _ANALYSIS_FILE).exists()
             and any(folder.glob("sub-*/ses-*/fp/*.parquet"))
         )
 
@@ -1156,11 +1176,17 @@ class Dataset:
                 a settings file of an earlier version
                 (``<stem>_joint-settings.json``), which
                 ``behapy convert`` rewrites. Nothing is written then.
+                Also if the derivative is the folder of an analysis
+                (``save_analysis``).
         """
         config = None
         if name is None and self._derivative is None:
             config = self.load_config()
         name = self._derivative_name(name, config)
+        if (self.root / "derivatives" / name / _ANALYSIS_FILE).exists():
+            raise ValueError(
+                f"derivatives/{name} holds an analysis: preprocess into another derivative."
+            )
         old = self._old_format_file(name)
         if old is not None:
             logger.warning(
@@ -1217,6 +1243,17 @@ class Dataset:
             "config": pre.config,
         }
         data_fn.parent.mkdir(parents=True, exist_ok=True)
+        self._describe(
+            name,
+            {
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": __version__,
+                     "Description": "Dataset.preprocess"}
+                ],
+                "SourceDatasets": [{"URL": "bids:raw:"}],
+                "DatasetLinks": {"raw": "../../rawdata"},
+            },
+        )
         # The JSON file first: a parquet file without one counts as old.
         with open(meta_fn, "w", newline="\n") as file:
             json.dump(meta, file)
@@ -1438,3 +1475,244 @@ class Dataset:
         return Derivative(
             dataset=self, name=name, recordings=recordings, events=self._events_of(found)
         )
+
+    # ------------------------------------------------------------------
+    # Analyses
+
+    def _describe(self, name: str, fields: dict) -> None:
+        """Write ``dataset_description.json`` of a folder of derivatives/
+        when it has none; one that is there is kept as it is."""
+        fn = self.root / "derivatives" / name / _DESCRIPTION_FILE
+        if fn.exists():
+            return
+        description = {
+            "Name": name,
+            "BIDSVersion": _BIDS_VERSION,
+            "DatasetType": "derivative",
+            **fields,
+        }
+        fn.parent.mkdir(parents=True, exist_ok=True)
+        with open(fn, "w", newline="\n") as file:
+            json.dump(description, file, indent=4)
+
+    def analyses(self) -> list[str]:
+        """The names of the analyses saved in the project, sorted.
+
+        An analysis is a folder of ``derivatives/`` that holds
+        ``analysis.json`` (``save_analysis``).
+        """
+        base = self.root / "derivatives"
+        if not base.is_dir():
+            return []
+        return sorted(
+            folder.name
+            for folder in base.iterdir()
+            if folder.is_dir() and (folder / _ANALYSIS_FILE).is_file()
+        )
+
+    def _fingerprint(self, rec: RecordingId, source: str) -> str:
+        """The SHA-256 of the stored files of a recording in a derivative
+        and of the events file of its run (empty when it has none)."""
+        digest = hashlib.sha256()
+        for fn in (
+            self.preprocessed_path(rec, source),
+            self.preprocessed_path(rec, source, "json"),
+            self.events_path(rec),
+        ):
+            data = fn.read_bytes() if fn.is_file() else b""
+            digest.update(f"{fn.name}:{len(data)}:".encode())
+            digest.update(data)
+        return digest.hexdigest()
+
+    def save_analysis(
+        self,
+        name: str,
+        tables: dict,
+        *,
+        source: str | None = None,
+        recipe: dict | None = None,
+        script: str | None = None,
+        overwrite: bool = False,
+    ) -> Path:
+        """Save an analysis of a derivative as ``derivatives/<name>/``.
+
+        The folder is a BIDS derivative of its own: its
+        ``dataset_description.json`` names the derivative it analysed in
+        ``SourceDatasets`` (the BIDS URI ``bids:source:``, with
+        ``DatasetLinks`` mapping ``source`` to ``../<source>``).
+        ``analysis.json`` holds the name of the source, the recipe, the
+        names of the tables, and for each recording of the source the
+        config it was preprocessed with and a fingerprint of its files
+        (``analysis_is_stale``). Each table is written as
+        ``<table>.parquet``, and the script as ``script.py``.
+
+        Args:
+            name: The name of the analysis: a folder of ``derivatives/``
+                that is not a derivative of preprocessed data.
+            tables: The outputs, frames by name; a name is letters,
+                digits, ``_`` and ``-``.
+            source: The derivative that was analysed; None for the
+                default derivative. The analysis is taken to have read
+                every recording of it, as the scripts of the workbench
+                do.
+            recipe: The arguments of the calls that made the tables, in
+                a form that JSON holds, or None.
+            script: A script that makes the tables again, or None.
+            overwrite: Whether to replace an analysis of that name.
+
+        Returns:
+            The folder of the analysis.
+
+        Raises:
+            ValueError: The name is not one that a folder of derivatives/
+                can have, names a derivative of preprocessed data or the
+                source itself, or a table is not a DataFrame or has a
+                name that is not allowed.
+            FileExistsError: An analysis of that name exists and
+                ``overwrite`` is False.
+            FileNotFoundError: The source holds no recording.
+        """
+        if name is None:
+            raise ValueError("An analysis needs a name.")
+        name = self._derivative_name(name)
+        source = self._derivative_name(source)
+        if name == source:
+            raise ValueError(f"An analysis cannot be saved into its source {source!r}.")
+        if name in self.derivatives():
+            raise ValueError(
+                f"derivatives/{name} holds preprocessed data: give the analysis another name."
+            )
+        for table, frame in tables.items():
+            if not isinstance(table, str) or not _TABLE_RE.fullmatch(table):
+                raise ValueError(
+                    f"The name of a table is letters, digits, '_' and '-', not {table!r}."
+                )
+            if not isinstance(frame, pd.DataFrame):
+                raise ValueError(f"The table {table!r} is not a DataFrame.")
+        folder = self.root / "derivatives" / name
+        if name in self.analyses() and not overwrite:
+            raise FileExistsError(
+                f"The analysis {name!r} exists; give overwrite=True to replace it."
+            )
+        recordings = self.preprocessed(source)
+        if not recordings:
+            raise FileNotFoundError(
+                f"No preprocessed recording in {self.root / 'derivatives' / source}."
+            )
+        stored = []
+        for rec in recordings:
+            stored.append(
+                {
+                    "id": {level: getattr(rec, level) for level in RecordingId.LEVELS},
+                    "sha256": self._fingerprint(rec, source),
+                    "config": self._load_meta(rec, source).get("config"),
+                }
+            )
+        # what an earlier analysis of the name wrote goes
+        if folder.is_dir():
+            for fn in folder.glob("*.parquet"):
+                fn.unlink()
+            for fn in (folder / _SCRIPT_FILE, folder / _ANALYSIS_FILE, folder / _DESCRIPTION_FILE):
+                if fn.exists():
+                    fn.unlink()
+        folder.mkdir(parents=True, exist_ok=True)
+        self._describe(
+            name,
+            {
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": __version__,
+                     "Description": "Dataset.save_analysis"}
+                ],
+                "SourceDatasets": [{"URL": "bids:source:"}],
+                "DatasetLinks": {"source": f"../{source}"},
+            },
+        )
+        for table, frame in tables.items():
+            frame.to_parquet(folder / f"{table}.parquet", engine="pyarrow")
+        if script is not None:
+            with open(folder / _SCRIPT_FILE, "w", newline="\n") as file:
+                file.write(script)
+        record = {
+            "format_version": _ANALYSIS_FORMAT,
+            "behapy_version": __version__,
+            "source": source,
+            "recipe": recipe,
+            "tables": sorted(tables),
+            "recordings": stored,
+        }
+        # analysis.json last: a folder without it is no analysis
+        with open(folder / _ANALYSIS_FILE, "w", newline="\n") as file:
+            json.dump(record, file, indent=4)
+        return folder
+
+    def _analysis_record(self, name: str) -> dict:
+        if name not in self.analyses():
+            raise FileNotFoundError(
+                f"No analysis {name!r} in {self.root / 'derivatives'}; the analyses "
+                f"are {self.analyses()}."
+            )
+        with open(self.root / "derivatives" / name / _ANALYSIS_FILE) as file:
+            record = json.load(file)
+        if record.get("format_version") != _ANALYSIS_FORMAT:
+            raise ValueError(
+                f"The analysis {name!r} is of format {record.get('format_version')!r}, "
+                f"which this version of behapy does not read."
+            )
+        return record
+
+    def load_analysis(self, name: str) -> Analysis:
+        """Load an analysis that ``save_analysis`` saved.
+
+        Raises:
+            FileNotFoundError: The project has no analysis of that name.
+            ValueError: Its ``analysis.json`` is of a format that this
+                version does not read.
+        """
+        record = self._analysis_record(name)
+        folder = self.root / "derivatives" / name
+        script_fn = folder / _SCRIPT_FILE
+        script = None
+        if script_fn.exists():
+            with open(script_fn) as file:
+                script = file.read()
+        recordings = [RecordingId(**r["id"]) for r in record["recordings"]]
+        return Analysis(
+            name=name,
+            source=record["source"],
+            tables={
+                table: pd.read_parquet(folder / f"{table}.parquet")
+                for table in record["tables"]
+            },
+            recipe=record["recipe"],
+            script=script,
+            recordings=recordings,
+            fingerprints={
+                rec: r["sha256"] for rec, r in zip(recordings, record["recordings"])
+            },
+            configs={rec: r["config"] for rec, r in zip(recordings, record["recordings"])},
+            behapy_version=record["behapy_version"],
+        )
+
+    def analysis_is_stale(self, name: str) -> list[RecordingId]:
+        """The recordings whose data changed since an analysis was saved.
+
+        Returns:
+            Sorted: the recordings of the source whose stored files or
+            events file differ from those the analysis read, those it
+            read that the source no longer holds, and those the source
+            holds now that it did not read. Empty when the analysis is
+            up to date.
+
+        Raises:
+            FileNotFoundError, ValueError: As ``load_analysis``.
+        """
+        record = self._analysis_record(name)
+        source = record["source"]
+        saved = {RecordingId(**r["id"]): r["sha256"] for r in record["recordings"]}
+        now = set(self.preprocessed(source))
+        changed = {rec for rec in saved if rec not in now}
+        changed |= {rec for rec in now if rec not in saved}
+        changed |= {
+            rec for rec in now & set(saved) if self._fingerprint(rec, source) != saved[rec]
+        }
+        return sorted(changed)

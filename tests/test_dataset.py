@@ -224,6 +224,7 @@ class PathTests(unittest.TestCase):
                         dataset.overrides_path(REC),
                         dataset.preprocessed_path(REC, "dff"),
                         dataset.preprocessed_path(REC, "dff", "json"),
+                        Path(root) / "derivatives" / "dff" / "dataset_description.json",
                     )
                 ),
             )
@@ -710,6 +711,7 @@ class PreprocessTests(unittest.TestCase):
                 self.assertEqual(
                     sorted(set(stored) - set(before)),
                     [
+                        "derivatives/dff/dataset_description.json",
                         f"derivatives/dff/sub-s1/ses-a/fp/{STEM}.json",
                         f"derivatives/dff/sub-s1/ses-a/fp/{STEM}.parquet",
                     ],
@@ -1393,6 +1395,192 @@ class OldFormatTests(unittest.TestCase):
                     sorted(call.args[0] for call in spy.call_args_list),
                     sorted(fresh.preprocessed_path(rec, "dff", "json") for rec in recs),
                 )
+
+
+class AnalysisTests(unittest.TestCase):
+    """An analysis of a derivative saved in the project, and the
+    description of a derivative."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.root, True)
+        self.dataset = _project(self.root)
+        _write_events(self.root, REC)
+        self.dataset.preprocess(REC, "dff")
+        self.tables = {
+            "erts": pd.DataFrame({"value": [0.5, 1.5, float("nan")]}, index=[1, 2, 3]),
+            "n_events": pd.DataFrame({"n": [3]}, index=pd.Index(["lp"], name="event_id")),
+        }
+
+    def _description(self, name):
+        with open(Path(self.root) / "derivatives" / name / "dataset_description.json") as f:
+            return json.load(f)
+
+    def test_preprocess_describes_the_derivative(self):
+        self.assertEqual(
+            self._description("dff"),
+            {
+                "Name": "dff",
+                "BIDSVersion": "1.10.0",
+                "DatasetType": "derivative",
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": behapy.__version__,
+                     "Description": "Dataset.preprocess"}
+                ],
+                "SourceDatasets": [{"URL": "bids:raw:"}],
+                "DatasetLinks": {"raw": "../../rawdata"},
+            },
+        )
+        # a description that is there is kept as it is
+        fn = Path(self.root) / "derivatives" / "dff" / "dataset_description.json"
+        fn.write_text('{"Name": "mine"}')
+        self.dataset.preprocess(REC, "dff", overwrite=True)
+        self.assertEqual(fn.read_text(), '{"Name": "mine"}')
+
+    def test_what_is_saved_is_loaded(self):
+        script = "print('the tables')\n"
+        recipe = {"type": "ErtRecipe", "window": [-1.0, 2.0], "inf": None}
+        folder = self.dataset.save_analysis(
+            "ana", self.tables, source="dff", recipe=recipe, script=script
+        )
+        self.assertEqual(folder, Path(self.root) / "derivatives" / "ana")
+        self.assertEqual(
+            sorted(fn.name for fn in folder.iterdir()),
+            ["analysis.json", "dataset_description.json", "erts.parquet",
+             "n_events.parquet", "script.py"],
+        )
+        self.assertEqual(
+            self._description("ana"),
+            {
+                "Name": "ana",
+                "BIDSVersion": "1.10.0",
+                "DatasetType": "derivative",
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": behapy.__version__,
+                     "Description": "Dataset.save_analysis"}
+                ],
+                "SourceDatasets": [{"URL": "bids:source:"}],
+                "DatasetLinks": {"source": "../dff"},
+            },
+        )
+        self.assertEqual(self.dataset.analyses(), ["ana"])
+        self.assertEqual(self.dataset.derivatives(), ["dff"])
+        analysis = self.dataset.load_analysis("ana")
+        self.assertEqual(analysis.name, "ana")
+        self.assertEqual(analysis.source, "dff")
+        self.assertEqual(sorted(analysis.tables), ["erts", "n_events"])
+        for name, frame in self.tables.items():
+            pd.testing.assert_frame_equal(analysis.tables[name], frame, check_exact=True)
+        self.assertEqual(analysis.recipe, recipe)
+        self.assertEqual(analysis.script, script)
+        self.assertEqual(analysis.recordings, [REC])
+        self.assertEqual(
+            analysis.configs, {REC: self.dataset.load_preprocessed(REC, "dff").config}
+        )
+        self.assertEqual(list(analysis.fingerprints), [REC])
+        self.assertRegex(analysis.fingerprints[REC], "^[0-9a-f]{64}$")
+        self.assertEqual(analysis.behapy_version, behapy.__version__)
+        self.assertIn("'ana' of 'dff'", repr(analysis))
+        # without a recipe and a script, and with the default derivative
+        self.dataset.save_config(self.dataset.load_config().with_overrides(
+            {"default_derivative": "dff"}
+        ))
+        folder = self.dataset.save_analysis("bare", {"erts": self.tables["erts"]})
+        self.assertFalse((folder / "script.py").exists())
+        bare = self.dataset.load_analysis("bare")
+        self.assertEqual((bare.source, bare.recipe, bare.script), ("dff", None, None))
+        self.assertEqual(self.dataset.analyses(), ["ana", "bare"])
+
+    def test_what_is_refused_writes_nothing(self):
+        self.dataset.save_analysis("ana", self.tables, source="dff")
+        before = _files(self.root)
+        for name, tables, source, error in (
+            (None, self.tables, "dff", ValueError),
+            ("dff", self.tables, "dff", ValueError),
+            ("preprocess", self.tables, "dff", ValueError),
+            ("a/b", self.tables, "dff", ValueError),
+            ("..", self.tables, "dff", ValueError),
+            ("other", {"x y": self.tables["erts"]}, "dff", ValueError),
+            ("other", {"_x": self.tables["erts"]}, "dff", ValueError),
+            ("other", {"erts": self.tables["erts"]["value"]}, "dff", ValueError),
+            ("other", self.tables, "none", FileNotFoundError),
+            # without a name of the source and no default derivative
+            ("other", self.tables, None, ValueError),
+            ("ana", self.tables, "dff", FileExistsError),
+        ):
+            with self.subTest(name=name, source=source), self.assertRaises(error):
+                self.dataset.save_analysis(name, tables, source=source)
+            self.assertEqual(_files(self.root), before)
+        # a derivative of preprocessed data that is another one
+        (Path(self.root) / "derivatives" / "dff2" / "sub-s1" / "ses-a" / "fp").mkdir(parents=True)
+        self.dataset.preprocess(REC, "dff2")
+        before = _files(self.root)
+        with self.assertRaisesRegex(ValueError, "holds preprocessed data"):
+            self.dataset.save_analysis("dff2", self.tables, source="dff")
+        self.assertEqual(_files(self.root), before)
+        # preprocessing into an analysis is refused
+        with self.assertRaisesRegex(ValueError, "holds an analysis"):
+            self.dataset.preprocess(REC, "ana")
+        self.assertEqual(_files(self.root), before)
+
+    def test_overwrite_replaces_the_analysis(self):
+        self.dataset.save_analysis("ana", self.tables, source="dff", script="x = 1\n")
+        self.dataset.save_analysis(
+            "ana", {"other": self.tables["erts"]}, source="dff", overwrite=True
+        )
+        folder = Path(self.root) / "derivatives" / "ana"
+        self.assertEqual(
+            sorted(fn.name for fn in folder.iterdir()),
+            ["analysis.json", "dataset_description.json", "other.parquet"],
+        )
+        self.assertEqual(sorted(self.dataset.load_analysis("ana").tables), ["other"])
+
+    def test_what_does_not_load(self):
+        self.assertEqual(Dataset(Path(self.root) / "elsewhere").analyses(), [])
+        with self.assertRaisesRegex(FileNotFoundError, "No analysis 'ana'"):
+            self.dataset.load_analysis("ana")
+        with self.assertRaises(FileNotFoundError):
+            self.dataset.analysis_is_stale("ana")
+        folder = self.dataset.save_analysis("ana", self.tables, source="dff")
+        record = json.loads((folder / "analysis.json").read_text())
+        record["format_version"] = 2
+        (folder / "analysis.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "of format 2"):
+            self.dataset.load_analysis("ana")
+        with self.assertRaisesRegex(ValueError, "of format 2"):
+            self.dataset.analysis_is_stale("ana")
+        # a folder without analysis.json is no analysis
+        (folder / "analysis.json").unlink()
+        self.assertEqual(self.dataset.analyses(), [])
+
+    def test_what_makes_an_analysis_stale(self):
+        rec2 = RecordingId("s2", "a", "t", "1", "L")
+        self.dataset.save_analysis("ana", self.tables, source="dff")
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [])
+        # the events of the run
+        events_fn = self.dataset.events_path(REC)
+        events = events_fn.read_bytes()
+        _write_events(self.root, REC, onsets=(10.0, 20.5))
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [REC])
+        events_fn.write_bytes(events)
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [])
+        # the recording preprocessed again with the same inputs, then others
+        self.dataset.preprocess(REC, "dff", overwrite=True)
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [])
+        self.dataset.save_rejections(REC, IntervalTree.from_tuples([(60.0, 63.0)]))
+        self.dataset.preprocess(REC, "dff", overwrite=True)
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [REC])
+        # a recording added to the source, and one taken out
+        self.dataset.save_analysis("ana", self.tables, source="dff", overwrite=True)
+        _write_parquet(self.root, rec2, _frame(seed=1))
+        self.dataset.save_rejections(rec2, IntervalTree())
+        self.dataset.preprocess(rec2, "dff")
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [rec2])
+        self.dataset.save_analysis("ana", self.tables, source="dff", overwrite=True)
+        self.assertEqual(self.dataset.load_analysis("ana").recordings, [REC, rec2])
+        self.dataset.preprocessed_path(REC, "dff").unlink()
+        self.dataset.preprocessed_path(REC, "dff", "json").unlink()
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [REC])
 
 
 def _five_in_a_row(tree):

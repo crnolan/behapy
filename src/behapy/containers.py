@@ -8,6 +8,9 @@
 - ``Derivative``: one derivative of a project, as ``Dataset.derivative``
   returns it: the table of its recordings, their events, and the dF/F of
   all recordings of a signal.
+- ``Analysis``: an analysis of a derivative saved in the project, as
+  ``Dataset.load_analysis`` returns it: its recipe, its tables, the
+  script that makes them, and what it was made from.
 
 Nothing here is kept in ``DataFrame.attrs``: the sampling rate, the
 types and references of the channels and the fit records are fields.
@@ -24,7 +27,7 @@ import pandas as pd
 if TYPE_CHECKING:
     from .dataset import Dataset, RecordingId
 
-__all__ = ["Raw", "Preprocessed", "Derivative", "OldFormatError", "QUANTITIES"]
+__all__ = ["Raw", "Preprocessed", "Derivative", "Analysis", "OldFormatError", "QUANTITIES"]
 
 # The quantities that a preprocessed recording can hold for a signal, in
 # the order of its columns. A method writes those it produces.
@@ -356,4 +359,46 @@ class Derivative:
         return (
             f"Derivative({self.name!r} of {self.dataset!r}: {n} recordings, "
             f"signals {self.signals})"
+        )
+
+
+@dataclass(eq=False)
+class Analysis:
+    """An analysis of a derivative, saved in the project.
+
+    ``Dataset.save_analysis`` writes it to ``derivatives/<name>/`` and
+    ``Dataset.load_analysis`` reads it back.
+
+    Args:
+        name: The name of the analysis, the name of its folder.
+        source: The name of the derivative it analysed.
+        tables: Its outputs, frames by name.
+        recipe: The arguments of the calls that made it, in a form JSON
+            holds (the recipes of ``behapy.workbench`` give theirs with
+            ``recipe_to_dict``), or None.
+        script: A Python script that makes the tables again, or None.
+        recordings: The recordings of the source that it read, sorted.
+        fingerprints: The SHA-256 of the stored files of each of those
+            recordings and of its events file, by recording, when it was
+            saved: ``Dataset.analysis_is_stale`` compares them with the
+            files as they are.
+        configs: The config each of those recordings was preprocessed
+            with (``Preprocessed.config``), by recording.
+        behapy_version: The version of behapy that saved it.
+    """
+
+    name: str
+    source: str
+    tables: dict
+    recipe: dict | None
+    script: str | None
+    recordings: list
+    fingerprints: dict
+    configs: dict
+    behapy_version: str
+
+    def __repr__(self):
+        return (
+            f"Analysis({self.name!r} of {self.source!r}: tables {sorted(self.tables)}, "
+            f"{len(self.recordings)} recordings)"
         )
