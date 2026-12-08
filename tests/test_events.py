@@ -691,6 +691,26 @@ class TestExtractErts(unittest.TestCase):
         self.assertEqual(self.data.attrs, {})
         self.assertEqual(list(self.events.index.names), ["subject", "session", "onset", "event_id"])
 
+    def test_a_series_is_a_frame_of_one_column(self):
+        # as Derivative.dff gives the samples of one signal, and as
+        # build_templates takes them
+        self.assertEqual(list(self.data.columns), ["y"])
+        series = self.data["y"]
+        for window in (self.ONE, self.PER_TYPE):
+            with self.subTest(window=window):
+                erts = E.extract_erts(series, self.events, window, fs=FS)
+                pd.testing.assert_frame_equal(
+                    erts, E.extract_erts(self.data, self.events, window, fs=FS)
+                )
+        # one recording without recording levels, and the series is not changed
+        one = _ramp()["y"]
+        before = one.copy()
+        pd.testing.assert_frame_equal(
+            E.extract_erts(one, self.events_1, self.ONE, fs=FS),
+            E.extract_erts(_ramp(), self.events_1, self.ONE, fs=FS),
+        )
+        pd.testing.assert_series_equal(one, before)
+
     def test_the_sampling_rate_is_an_argument_and_attrs_are_not_read(self):
         one = _ramp()
         typed = self.events_1
