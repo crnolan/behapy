@@ -372,7 +372,9 @@ class Analysis:
     Args:
         name: The name of the analysis, the name of its folder.
         source: The name of the derivative it analysed.
-        tables: Its outputs, frames by name.
+        tables: Its outputs, frames by name; empty when it was loaded
+            without them.
+        table_names: The names of its tables, sorted.
         recipe: The arguments of the calls that made it, in a form JSON
             holds (the recipes of ``behapy.workbench`` give theirs with
             ``recipe_to_dict``), or None.
@@ -390,6 +392,7 @@ class Analysis:
     name: str
     source: str
     tables: dict
+    table_names: list
     recipe: dict | None
     script: str | None
     recordings: list
@@ -399,6 +402,6 @@ class Analysis:
 
     def __repr__(self):
         return (
-            f"Analysis({self.name!r} of {self.source!r}: tables {sorted(self.tables)}, "
+            f"Analysis({self.name!r} of {self.source!r}: tables {self.table_names}, "
             f"{len(self.recordings)} recordings)"
         )

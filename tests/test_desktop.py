@@ -1,20 +1,25 @@
-"""The desktop app: the preprocessing window, under the offscreen platform.
+"""The desktop app: its windows, under the offscreen platform.
 
-Smoke tests of the window driven as a person drives it (real mouse
-events for the gestures on the trace, typed fields), each checked
-against the files that ``Dataset`` reads back; the parity of the preview
-with what ``Dataset.preprocess`` stores; the trace view's drawing from
-its min/max pyramid; and the rules of the layer. They need PySide6,
-pyqtgraph and pytest-qt, and are skipped without them.
+Smoke tests of the preprocessing window driven as a person drives it
+(real mouse events for the gestures on the trace, typed fields), each
+checked against the files that ``Dataset`` reads back; the parity of the
+preview with what ``Dataset.preprocess`` stores; the trace view's
+drawing from its min/max pyramid; the event extraction window, whose
+runs, saved analyses and exports are checked against the recipes of the
+workbench to the last bit; and the rules of the layer. They need
+PySide6, pyqtgraph and pytest-qt, and are skipped without them.
 """
 
 import ast
+import json
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -30,18 +35,39 @@ import behapy  # noqa: E402
 from behapy import fp  # noqa: E402
 from behapy.dataset import PreprocessStatus  # noqa: E402
 from behapy.desktop import main  # noqa: E402
+from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
+from behapy.desktop.app import MainWindow  # noqa: E402
+from behapy.desktop.recipe_forms import (  # noqa: E402
+    STEP_FORMS,
+    StepDialog,
+    describe_step,
+)
 from behapy.desktop.trace import PyramidCurve, TraceView  # noqa: E402
 from behapy.desktop.window import PreprocessWindow  # noqa: E402
-from behapy.workbench import JobPool, JobState, Mode  # noqa: E402
+from behapy.workbench import (  # noqa: E402
+    FindEvents,
+    JobPool,
+    JobState,
+    Mode,
+    TemplateRecipe,
+    preprocess_recordings,
+    recipe_from_dict,
+    recipe_to_dict,
+)
 from behapy.workbench.panels import joint_marks  # noqa: E402
+from behapy.workbench.summaries import ert_matrix, event_counts  # noqa: E402
 
 from test_workbench import (  # noqa: E402
+    EVENTS,
     FILE_CALLS,
     FILE_MODULES,
+    RECIPES,
     REC,
     REC2,
+    STEPS,
     _core_names_used,
     _defined,
+    _files,
     _project,
 )
 
@@ -463,6 +489,280 @@ def test_the_batch(window, tmp_path):
 
 
 # ----------------------------------------------------------------------
+# Event extraction
+
+
+@pytest.fixture(scope="module")
+def analysis_pool():
+    with JobPool(1) as pool:
+        yield pool
+
+
+@pytest.fixture
+def analysis(qtbot, analysis_pool):
+    """A function that opens the event extraction window on a project."""
+
+    def make(root):
+        w = AnalysisWindow(root, pool=analysis_pool)
+        qtbot.addWidget(w)
+        w.resize(1400, 900)
+        w.show()
+        qtbot.waitExposed(w)
+        return w
+
+    return make
+
+
+def _preprocessed(root, recordings=(REC, REC2), overrides=None):
+    """A project whose recordings are preprocessed into ``d``; returns
+    the Derivative."""
+    dataset = _project(root, recordings)
+    for rec, values in (overrides or {}).items():
+        dataset.save_overrides(rec, values)
+    logging.disable(logging.WARNING)
+    try:
+        preprocess_recordings(dataset, name="d")
+    finally:
+        logging.disable(logging.NOTSET)
+    return dataset.derivative("d")
+
+
+def _run(w: AnalysisWindow, kind: str):
+    assert w.run(kind), w.state.text()
+    job = w.job[0]
+    w.wait_for(job, 240)
+    return job
+
+
+def test_the_forms_give_the_recipes_back(analysis, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    steps = [*STEPS, *RECIPES["events_in_bins"].steps]
+    for step in steps:
+        form = STEP_FORMS[type(step).__name__](step)
+        assert form.value() == step
+    for name, recipe in RECIPES.items():
+        if not hasattr(recipe, "signal"):
+            continue
+        w.steps = list(recipe.events.steps)
+        w.quantity_box.setCurrentText(recipe.quantity)
+        kind = "templates" if isinstance(recipe, TemplateRecipe) else "erts"
+        (w.template_form if kind == "templates" else w.ert_form).set_recipe(recipe)
+        assert w.recipe(kind) == recipe, name
+
+
+def test_the_data_and_the_events(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    assert w.derivative_box.currentText() == "d"
+    assert w.signal_box.currentText() == "sig"
+    pd.testing.assert_frame_equal(w.recordings_model.frame(), pre.recordings)
+    assert "2 recordings of 'sig' at 10 Hz" in w.data_message.text()
+    # steps made in their dialog; one the step refuses keeps it open
+    dialog = StepDialog("FindEvents", None, ["mag", "pel"])
+    dialog.form.reference.setText("mag")
+    dialog.form.source.setText("pel")
+    dialog.accept()
+    assert dialog.result() != QtWidgets.QDialog.DialogCode.Accepted
+    assert "concatenate_as or bins" in dialog.error.text()
+    dialog.form.concatenate_as.setText("REWmag")
+    dialog.form.add_inverse_as.setText("NOREWmag")
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert dialog.step == STEPS[1]
+    dialog = StepDialog("SelectTypes", None, ["pel", "mag"])
+    assert dialog.form.types.text() == "mag, pel"
+    for step in STEPS:
+        w.add_step(step)
+    assert [w.step_list.item(i).text() for i in range(w.step_list.count())] == [
+        describe_step(s) for s in STEPS
+    ]
+    pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
+    # the dialog of a step names the types that the step is given
+    before = type(EVENTS)(STEPS[:3]).run(pre)
+    assert w._types_before(3) == sorted(set(before.index.get_level_values("event_id")))
+    w.move_step(3, -1)
+    assert w.steps == [STEPS[0], STEPS[1], STEPS[3], STEPS[2]]
+    w.remove_step(2)
+    assert w.steps == list(STEPS[:3])
+    # a step that fails shows why, and the counts before it
+    w.add_step(FindEvents("mag", "pel", bins=(5.0, 1.0), labels=("a",)))
+    assert "Step 4 fails" in w.events_message.text()
+    assert "monotonically" in w.events_message.text()
+    pd.testing.assert_frame_equal(
+        w.counts_model.frame(), event_counts(type(EVENTS)(STEPS[:3]).run(pre))
+    )
+    w.remove_step(3)
+    assert "Step" not in w.events_message.text()
+
+
+def test_recordings_of_different_methods(analysis, tmp_path):
+    pre = _preprocessed(
+        tmp_path, overrides={REC2: {"normalisation": {"isosbestic": "debleach"}}}
+    )
+    w = analysis(tmp_path)
+    assert set(pre.recordings["method"]) == {"sequential", "debleach"}
+    with pytest.raises(ValueError) as caught:
+        pre.dff("sig")
+    assert str(caught.value) in w.data_message.text()
+    assert "Tick the box" in w.data_message.text()
+    assert not w.run("erts")
+    assert w.job is None
+    w.mixed.setChecked(True)
+    assert "normalised with debleach, sequential" in w.data_message.text()
+    assert w.recipe("erts").mixed_methods == "allow"
+
+
+def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    dataset = pre.dataset
+    w = analysis(tmp_path)
+    recipe = RECIPES["erts_per_type"]
+    for step in STEPS:
+        w.add_step(step)
+    w.ert_form.window.setText("REWmag: -1, 2; pel: -0.5, 1.5")
+    w.ert_form.method.setCurrentIndex(w.ert_form.method.findData("baseline"))
+    w.ert_form.baseline_window.setText("REWmag: -1, 0; pel: -0.5, 0")
+    assert w.recipe("erts") == recipe
+    job = _run(w, "erts")
+    assert job.state is JobState.DONE
+    expected = recipe.run(pre)
+    pd.testing.assert_frame_equal(w.shown["tables"]["erts"], expected, check_exact=True)
+    assert w.progress.value() == 1
+    assert w.script.toPlainText() == recipe.to_script(pre)
+    view = w.ert_view
+    assert sorted(view.mean_curves) == ["REWmag", "pel"]
+    view.event_type.setCurrentText("pel")
+    assert view.image.image.shape == ert_matrix(expected, "pel", 10.0).shape
+    assert len(view.recording_curves) == 2
+    # saved: the tables, the recipe and the script, read back
+    assert w.name.text() == "erts-sig"
+    assert w.save_analysis("ana")
+    w.wait_for_analyses()
+    analysis_ = dataset.load_analysis("ana")
+    pd.testing.assert_frame_equal(analysis_.tables["erts"], expected, check_exact=True)
+    assert recipe_from_dict(analysis_.recipe) == recipe
+    assert analysis_.script == recipe.to_script(pre, analysis="ana")
+    frame = w.analyses_model.frame()
+    assert list(frame["analysis"]) == ["ana"]
+    assert list(frame["state"]) == ["up to date"]
+    assert not w.save_analysis("ana")
+    assert "exists" in w.save_state.text()
+    w.overwrite.setChecked(True)
+    assert w.save_analysis("ana")
+    # the events of a run change: the analysis is stale, and says which
+    _events = dataset.events_path(REC)
+    _events.write_text(_events.read_text().replace("pel", "mag", 1))
+    w.refresh_analyses(wait=True)
+    state = w.analyses_model.frame()["state"].iloc[0]
+    assert state.startswith("stale: 1 changed") and REC.stem in state
+    # a new window opens it again: the forms hold its recipe
+    other = analysis(tmp_path)
+    assert other.open_analysis("ana")
+    assert other.recipe("erts") == recipe
+    pd.testing.assert_frame_equal(other.shown["tables"]["erts"], expected, check_exact=True)
+    assert "the saved analysis 'ana'" in other.shown_label.text()
+    assert sorted(other.ert_view.mean_curves) == ["REWmag", "pel"]
+    assert not other.save_button.isEnabled()
+    assert other.export_button.isEnabled()
+
+
+def test_the_templates_and_the_export(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    recipe = RECIPES["shrink"]
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
+    form.penalty.setText("30, inf")
+    form.block_s.setValue(60.0)
+    form.event_types.setText("REWmag, pel")
+    assert w.recipe("templates") == recipe
+    job = _run(w, "templates")
+    assert job.state is JobState.DONE
+    expected = recipe.tables(recipe.run(pre))
+    assert sorted(w.shown["tables"]) == sorted(expected)
+    for name, frame in expected.items():
+        pd.testing.assert_frame_equal(w.shown["tables"][name], frame, check_exact=True)
+    view = w.template_view
+    assert [view.event_type.itemText(i) for i in range(view.event_type.count())] == ["REWmag", "pel"]
+    assert view.unit.count() == 2
+    assert len(view.curves) == 2
+    n_rew = (expected["scales"].index.get_level_values("event_id") == "REWmag").sum()
+    assert len(view.scales.frame()) == n_rew
+    assert view.fit_tree.topLevelItemCount() == 1
+    # the export: the tables, the recipe and a script that writes them there
+    before = _files(tmp_path)
+    w.format.setCurrentText("csv")
+    out = tmp_path.parent / f"{tmp_path.name}-export"
+    written = w.export(out)
+    assert _files(tmp_path) == before
+    assert sorted(fn.name for fn in written) == sorted(
+        [f"{name}.csv" for name in expected] + ["recipe.json", "script.py"]
+    )
+    assert json.loads((out / "recipe.json").read_text()) == recipe_to_dict(recipe)
+    assert (out / "script.py").read_text() == recipe.to_script(pre, str(out))
+    got = pd.read_csv(out / "intercepts.csv", index_col=list(range(5)))
+    np.testing.assert_array_equal(got["intercept"].to_numpy(), expected["intercepts"]["intercept"].to_numpy())
+    w.format.setCurrentText("parquet")
+    w.export(out)
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(out / "scales.parquet"), expected["scales"], check_exact=True
+    )
+
+
+def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    form = w.template_form
+    form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
+    form.basis.setCurrentIndex(1)
+    form.min_events.setValue(1)
+    job = _run(w, "templates")
+    assert job.state is JobState.FAILED
+    assert "failed: NotImplementedError" in w.state.text()
+    assert w.shown is None
+    # a value that the form refuses is shown, and nothing runs
+    w.ert_form.window.setText("-1")
+    assert not w.run("erts")
+    assert "start and the end" in w.state.text()
+    w.ert_form.window.setText("-1, 2")
+    assert w.run("erts")
+    job = w.job[0]
+    w.cancel()
+    assert job.state is JobState.CANCELLED
+    assert "cancelled" in w.state.text()
+    assert w.run_erts_button.isEnabled()
+    job = _run(w, "erts")
+    assert job.state is JobState.DONE
+
+
+def test_the_main_window_keeps_the_tabs_on_one_project(qtbot, pools, analysis_pool, tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _preprocessed(first)
+    _project(second, (REC,))
+    w = MainWindow(first, preview_pool=pools[0], batch_pool=pools[1], analysis_pool=analysis_pool)
+    qtbot.addWidget(w)
+    w.show()
+    assert w.analysis.root == w.preprocess.session.dataset.root == first
+    assert w.analysis.derivative_box.currentText() == "d"
+    w.analysis.open_project(second)
+    assert w.preprocess.session.dataset.root == second
+    assert w.analysis.derivative is None
+    assert "no derivative" in w.analysis.data_message.text()
+    # a derivative preprocessed in the first tab is there in the second
+    w.preprocess.derivative.setCurrentText("e")
+    w.preprocess.start_batch()
+    w.preprocess.wait_for(w.preprocess.batch_job, 120)
+    w.tabs.setCurrentWidget(w.analysis)
+    assert w.analysis.derivative_box.currentText() == "e"
+    assert w.analysis.derivative is not None
+    w.close()
+
+
+# ----------------------------------------------------------------------
 # The rules of the layer
 
 
@@ -477,12 +777,19 @@ def test_only_public_names_of_the_core_and_the_workbench():
         name: _core_names_used(tree, f"behapy.desktop.{name[:-3]}", own, layer="behapy.desktop")
         for name, tree in trees.items()
     }
-    assert set(found) == {"__init__.py", "__main__.py", "forms.py", "trace.py", "widgets.py", "window.py"}
+    assert set(found) == {
+        "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
+        "recipe_forms.py", "trace.py", "views.py", "widgets.py", "window.py",
+    }
     assert {k: v for k, v in found.items() if v} == {}
 
 
 def test_no_file_but_through_the_dataset():
+    # export.py writes into a folder that the person chooses, outside
+    # the project; it is the one module that writes files itself
     for name, tree in _trees().items():
+        if name == "export.py":
+            continue
         imported = {
             alias.name.split(".")[0]
             for node in ast.walk(tree) if isinstance(node, ast.Import)

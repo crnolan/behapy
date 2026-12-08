@@ -105,7 +105,12 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         preview_pool, batch_pool: The ``JobPool`` that normalises the
             previews and the one that preprocesses batches; None makes
             one of a worker each, which the window closes when it closes.
+
+    Signals:
+        projectOpened(str): A project was opened; its root.
     """
+
+    projectOpened = QtCore.Signal(str)
 
     def __init__(self, root=None, *, preview_pool: JobPool | None = None,
                  batch_pool: JobPool | None = None):
@@ -376,6 +381,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self._show_recording()
         self.refresh_status()
         logger.info(f"Opened the project {self.session.dataset.root}.")
+        self.projectOpened.emit(str(self.session.dataset.root))
 
     def derivative_name(self) -> str | None:
         """The derivative named in the box, or None."""

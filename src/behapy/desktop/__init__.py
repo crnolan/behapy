@@ -1,10 +1,13 @@
 """The desktop app of behapy: a Qt window on the workbench.
 
-``python -m behapy.desktop [root]`` opens the preprocessing window
-(``PreprocessWindow``) on a project folder. It needs PySide6 and
-pyqtgraph. The app is a client of ``behapy.workbench`` and of the public
-API of behapy: it reads and writes every file through ``Dataset``, and
-the long calls run in worker processes.
+``python -m behapy.desktop [root]`` opens the app on a project folder:
+the preprocessing window (``PreprocessWindow``) and the event extraction
+window (``AnalysisWindow``) as two tabs of one window (``MainWindow``).
+It needs PySide6 and pyqtgraph. The app is a client of
+``behapy.workbench`` and of the public API of behapy: it reads and
+writes every file of the project through ``Dataset`` (an export writes
+into a folder the person chooses), and the long calls run in worker
+processes.
 """
 
 from __future__ import annotations
@@ -13,18 +16,23 @@ import argparse
 import logging
 import sys
 
-__all__ = ["PreprocessWindow", "TraceView", "main"]
+__all__ = ["AnalysisWindow", "MainWindow", "PreprocessWindow", "TraceView", "main"]
+
+# the windows import Qt, which ``main`` reports missing with the
+# command that installs it, so they are imported when first asked for
+_LAZY = {
+    "AnalysisWindow": "analysis",
+    "MainWindow": "app",
+    "PreprocessWindow": "window",
+    "TraceView": "trace",
+}
 
 
 def __getattr__(name):
-    # the window and the trace view import Qt, which ``main`` reports
-    # missing with the command that installs it
-    if name == "PreprocessWindow":
-        from .window import PreprocessWindow
-        return PreprocessWindow
-    if name == "TraceView":
-        from .trace import TraceView
-        return TraceView
+    if name in _LAZY:
+        import importlib
+
+        return getattr(importlib.import_module(f".{_LAZY[name]}", __name__), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -38,7 +46,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    """Open the preprocessing window; returns the exit status."""
+    """Open the app; returns the exit status."""
     args = _parser().parse_args(argv)
     try:
         import pyqtgraph as pg
@@ -50,13 +58,13 @@ def main(argv=None) -> int:
             file=sys.stderr,
         )
         return 1
-    from .window import PreprocessWindow
+    from .app import MainWindow
 
     logging.getLogger("behapy").setLevel(logging.INFO)
     logging.captureWarnings(True)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     app.setApplicationName("behapy")
     pg.setConfigOptions(antialias=False)
-    window = PreprocessWindow(args.root)
+    window = MainWindow(args.root)
     window.show()
     return app.exec()

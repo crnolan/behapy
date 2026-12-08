@@ -1,0 +1,905 @@
+"""The event extraction window.
+
+It runs the recipes of ``behapy.workbench`` on a derivative of the
+project: the data (a derivative, a signal, ``dff`` or ``z``, and whether
+recordings normalised with different methods may be analysed together),
+the events recipe (its steps, with the events of each type per
+recording after them), the event-related traces (``extract_erts``) and
+the templates with the scales of the events (``two_level_fit``). A run
+takes place in a worker process (``JobPool``), with progress and cancel.
+A result is shown in its views, saved as an analysis of the project
+(``derivatives/<name>/``, through ``Dataset.save_analysis``) or exported
+to a folder with its recipe and the script that makes it again. The
+saved analyses are listed, each marked when the recordings it read have
+changed since, and one can be opened again.
+"""
+
+from __future__ import annotations
+
+import logging
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pandas as pd
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from behapy.dataset import Dataset
+from behapy.workbench import (
+    PROGRESS,
+    ErtRecipe,
+    EventsRecipe,
+    JobPool,
+    JobState,
+    TemplateRecipe,
+    recipe_from_dict,
+    recipe_to_dict,
+)
+from behapy.workbench.recipes import QUANTITIES
+from behapy.workbench.summaries import event_counts
+
+from . import export as _export
+from .recipe_forms import ErtForm, StepDialog, TemplateForm, describe_step
+from .views import ErtView, TemplateView
+from .widgets import FrameModel, LogPane, QtLogHandler
+
+__all__ = ["AnalysisWindow"]
+
+logger = logging.getLogger(__name__)
+
+_ERROR_STYLE = "color: #c00000"
+_STEP_NAMES = {
+    "Relabel": "Rename by a recording level…",
+    "FindEvents": "Find events…",
+    "SelectTypes": "Keep some types…",
+}
+_KINDS = {"erts": ErtRecipe, "templates": TemplateRecipe}
+POLL_MS = 100
+
+
+def _fs_of(erts: pd.DataFrame) -> float | None:
+    """The sampling rate of traces of ``extract_erts``, from their time
+    and offset; None when they have fewer than two samples of an event."""
+    if len(erts) < 2:
+        return None
+    index = erts.index
+    times = index.get_level_values("time")
+    offsets = index.get_level_values("offset").to_numpy()
+    seconds = (times - times[0]).total_seconds().to_numpy()
+    steps = offsets - offsets[0]
+    usable = steps != 0
+    if not usable.any():
+        return None
+    k = int(np.flatnonzero(usable)[0])
+    return float(steps[k] / seconds[k])
+
+
+def _analysis_rows(dataset) -> pd.DataFrame:
+    """A row per saved analysis: its source, the type of its recipe, its
+    tables, and whether it is up to date."""
+    rows = []
+    for name in dataset.analyses() if dataset is not None else ():
+        try:
+            analysis = dataset.load_analysis(name, tables=False)
+            stale = dataset.analysis_is_stale(name)
+        except Exception as e:  # an analysis that does not read is listed
+            rows.append({"analysis": name, "source": "", "kind": "", "tables": "",
+                         "state": f"cannot be read: {e}"})
+            continue
+        state = "up to date"
+        if stale:
+            state = f"stale: {len(stale)} changed: " + "; ".join(r.stem for r in stale)
+        rows.append({
+            "analysis": name,
+            "source": analysis.source,
+            "kind": (analysis.recipe or {}).get("type", ""),
+            "tables": ", ".join(analysis.table_names),
+            "state": state,
+        })
+    return pd.DataFrame(rows, columns=["analysis", "source", "kind", "tables", "state"])
+
+
+def _fit_info(fit) -> dict:
+    """What a ``TemplateFit`` holds besides its tables."""
+    info = {
+        "pooling": repr(fit.pooling),
+        "event types": list(fit.event_types),
+        "window (s)": list(fit.window),
+        "sampling rate (Hz)": fit.fs,
+    }
+    if fit.rss is not None:
+        info["rss per group"] = {" ".join(map(str, k)) or "all": v for k, v in fit.rss.items()}
+    if fit.n_obs is not None:
+        info["samples per group"] = {" ".join(map(str, k)) or "all": v for k, v in fit.n_obs.items()}
+    if fit.penalties is not None:
+        info["penalties (events)"] = fit.penalties
+    if fit.cv_error is not None:
+        info["cross-validation error"] = fit.cv_error
+    return info
+
+
+class AnalysisWindow(QtWidgets.QMainWindow):
+    """The event extraction window of the desktop app.
+
+    Args:
+        root: The project folder to open, or None.
+        pool: The ``JobPool`` that runs the recipes; None makes one of a
+            worker, which the window closes when it closes.
+
+    Signals:
+        projectOpened(str): A project was opened; its root.
+    """
+
+    projectOpened = QtCore.Signal(str)
+
+    def __init__(self, root=None, *, pool: JobPool | None = None):
+        super().__init__()
+        self.setWindowTitle("behapy: event extraction")
+        self.dataset: Dataset | None = None
+        self.derivative = None
+        self.steps: list = []
+        self._own_pool = pool is None
+        self.pool = JobPool(1) if pool is None else pool
+        self.job = None
+        # what the views show: recipe, tables, the result of a run (None
+        # for a saved analysis), the derivative, and the saved name
+        self.shown: dict | None = None
+        self._log_seen: dict = {}
+        self._suggested = None
+        # the list of the saved analyses is made in a thread
+        self._threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-analyses")
+        self._listing = None
+        self._list_again = False
+        self._build()
+        self.log_handler = QtLogHandler(logging.INFO)
+        self.log_handler.emitter.record.connect(self.log.add)
+        logging.getLogger("behapy").addHandler(self.log_handler)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(POLL_MS)
+        self.resize(1500, 950)
+        if root is not None:
+            self.open_project(root)
+
+    # ------------------------------------------------------------------
+    # Building
+
+    def _build(self) -> None:
+        toolbar = self.addToolBar("Main")
+        toolbar.setObjectName("analysis toolbar")
+        self.open_action = toolbar.addAction("Open project…", self._choose_project)
+        toolbar.addAction("Read the project again", self.refresh)
+
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._data_tab(), "Data")
+        self.tabs.addTab(self._events_tab(), "Events")
+        self.ert_form = ErtForm()
+        self.tabs.addTab(self._run_tab(self.ert_form, "erts", "Run the traces"), "Event-related traces")
+        self.template_form = TemplateForm()
+        self.tabs.addTab(self._run_tab(self.template_form, "templates", "Run the templates"), "Templates")
+        self.tabs.addTab(self._saved_tab(), "Saved analyses")
+
+        # the right side: the run, the views, saving and export
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setTextVisible(False)
+        self.cancel_button = QtWidgets.QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.cancel)
+        self.cancel_button.setEnabled(False)
+        self.state = QtWidgets.QLabel("")
+        self.state.setWordWrap(True)
+        self.ert_view = ErtView()
+        self.template_view = TemplateView()
+        self.script = QtWidgets.QPlainTextEdit()
+        self.script.setReadOnly(True)
+        self.script.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.results = QtWidgets.QTabWidget()
+        self.results.addTab(self.ert_view, "Traces")
+        self.results.addTab(self.template_view, "Templates")
+        self.results.addTab(self.script, "Script")
+        self.shown_label = QtWidgets.QLabel("Nothing is shown yet.")
+        self.shown_label.setWordWrap(True)
+        self.name = QtWidgets.QLineEdit()
+        self.name.setPlaceholderText("name of the analysis")
+        self.name.setToolTip("Saved as derivatives/<name>/ of the project")
+        self.overwrite = QtWidgets.QCheckBox("Replace an analysis of that name")
+        self.save_button = QtWidgets.QPushButton("Save as an analysis")
+        self.save_button.clicked.connect(lambda: self.save_analysis())
+        self.format = QtWidgets.QComboBox()
+        self.format.addItems(_export.FORMATS)
+        self.format.setToolTip("The format of the exported tables")
+        self.export_button = QtWidgets.QPushButton("Export…")
+        self.export_button.setToolTip(
+            "Write the tables, the recipe (recipe.json) and the script that makes "
+            "them (script.py) into a folder"
+        )
+        self.export_button.clicked.connect(lambda: self.export())
+        self.save_state = QtWidgets.QLabel("")
+        self.save_state.setWordWrap(True)
+
+        right = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(right)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.progress, 1)
+        row.addWidget(self.cancel_button)
+        layout.addLayout(row)
+        layout.addWidget(self.state)
+        layout.addWidget(self.shown_label)
+        layout.addWidget(self.results, 1)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.name, 1)
+        row.addWidget(self.overwrite)
+        row.addWidget(self.save_button)
+        row.addSpacing(20)
+        row.addWidget(self.format)
+        row.addWidget(self.export_button)
+        layout.addLayout(row)
+        layout.addWidget(self.save_state)
+
+        main = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        main.addWidget(self.tabs)
+        main.addWidget(right)
+        main.setStretchFactor(1, 1)
+        main.setSizes([520, 980])
+        self.setCentralWidget(main)
+
+        self.log = LogPane()
+        dock = QtWidgets.QDockWidget("Log", self)
+        dock.setObjectName("analysis log")
+        dock.setWidget(self.log)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        self._update_actions()
+
+    def _data_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        self.project_label = QtWidgets.QLabel("No project is open.")
+        self.project_label.setWordWrap(True)
+        layout.addWidget(self.project_label)
+        form = QtWidgets.QFormLayout()
+        self.derivative_box = QtWidgets.QComboBox()
+        self.derivative_box.setToolTip("The derivative of preprocessed recordings to analyse")
+        self.derivative_box.currentIndexChanged.connect(lambda _: self.choose_derivative())
+        self.signal_box = QtWidgets.QComboBox()
+        self.signal_box.currentIndexChanged.connect(lambda _: self.check_data())
+        self.quantity_box = QtWidgets.QComboBox()
+        self.quantity_box.addItems(QUANTITIES)
+        self.quantity_box.setToolTip("dF/F, or its z-score per recording")
+        self.mixed = QtWidgets.QCheckBox("Analyse recordings normalised with different methods together")
+        self.mixed.toggled.connect(lambda _: self.check_data())
+        form.addRow("Derivative", self.derivative_box)
+        form.addRow("Signal", self.signal_box)
+        form.addRow("Quantity", self.quantity_box)
+        form.addRow("", self.mixed)
+        layout.addLayout(form)
+        self.data_message = QtWidgets.QLabel("")
+        self.data_message.setWordWrap(True)
+        layout.addWidget(self.data_message)
+        self.recordings_model = FrameModel()
+        table = QtWidgets.QTableView()
+        table.setModel(self.recordings_model)
+        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        self.recordings_table = table
+        layout.addWidget(table, 1)
+        return tab
+
+    def _events_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.addWidget(QtWidgets.QLabel(
+            "The events of the derivative go through these steps in order."
+        ))
+        self.step_list = QtWidgets.QListWidget()
+        self.step_list.setToolTip("Double-click a step to edit it")
+        self.step_list.itemDoubleClicked.connect(lambda _: self.edit_step())
+        layout.addWidget(self.step_list, 1)
+        row = QtWidgets.QHBoxLayout()
+        add = QtWidgets.QToolButton()
+        add.setText("Add a step")
+        add.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QtWidgets.QMenu(add)
+        for kind, text in _STEP_NAMES.items():
+            menu.addAction(text, lambda kind=kind: self.edit_step(kind=kind))
+        add.setMenu(menu)
+        row.addWidget(add)
+        for text, slot in (
+            ("Edit", lambda: self.edit_step()),
+            ("Remove", lambda: self.remove_step(self.step_list.currentRow())),
+            ("Up", lambda: self.move_step(self.step_list.currentRow(), -1)),
+            ("Down", lambda: self.move_step(self.step_list.currentRow(), 1)),
+        ):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.events_message = QtWidgets.QLabel("")
+        self.events_message.setWordWrap(True)
+        layout.addWidget(self.events_message)
+        layout.addWidget(QtWidgets.QLabel("Events per recording and type, after the steps:"))
+        self.counts_model = FrameModel()
+        table = QtWidgets.QTableView()
+        table.setModel(self.counts_model)
+        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        self.counts_table = table
+        layout.addWidget(table, 1)
+        return tab
+
+    def _run_tab(self, form, kind: str, text: str) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.addWidget(form)
+        button = QtWidgets.QPushButton(text)
+        button.clicked.connect(lambda: self.run(kind))
+        setattr(self, f"run_{kind}_button", button)
+        layout.addWidget(button)
+        layout.addStretch(1)
+        return tab
+
+    def _saved_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.addWidget(QtWidgets.QLabel(
+            "The analyses saved in the project. One is stale when the recordings "
+            "it read have changed since it was saved."
+        ))
+        self.analyses_model = FrameModel()
+        table = QtWidgets.QTableView()
+        table.setModel(self.analyses_model)
+        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        table.doubleClicked.connect(lambda index: self.open_analysis(self._analysis_at(index.row())))
+        self.analyses_table = table
+        layout.addWidget(table, 1)
+        row = QtWidgets.QHBoxLayout()
+        button = QtWidgets.QPushButton("Open")
+        button.setToolTip("Show its tables, and put its recipe into the forms")
+        button.clicked.connect(
+            lambda: self.open_analysis(self._analysis_at(self.analyses_table.currentIndex().row()))
+        )
+        row.addWidget(button)
+        button = QtWidgets.QPushButton("Check again")
+        button.clicked.connect(self.refresh_analyses)
+        row.addWidget(button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.analyses_message = QtWidgets.QLabel("")
+        self.analyses_message.setWordWrap(True)
+        layout.addWidget(self.analyses_message)
+        return tab
+
+    # ------------------------------------------------------------------
+    # The project and the data
+
+    def _choose_project(self) -> None:
+        root = QtWidgets.QFileDialog.getExistingDirectory(self, "Open a behapy project")
+        if root:
+            self.open_project(root)
+
+    def open_project(self, root) -> None:
+        """Open a project folder: its derivatives and its analyses."""
+        self.cancel()
+        self.dataset = Dataset(root)
+        self.project_label.setText(str(self.dataset.root))
+        self.setWindowTitle(f"behapy: event extraction {self.dataset.root}")
+        self.steps = []
+        self._show(None)
+        self.refresh()
+        logger.info(f"Opened the project {self.dataset.root} for event extraction.")
+        self.projectOpened.emit(str(self.dataset.root))
+
+    @property
+    def root(self):
+        return None if self.dataset is None else self.dataset.root
+
+    def refresh(self) -> None:
+        """Read the derivatives and the analyses of the project again."""
+        if self.dataset is None:
+            return
+        current = self.derivative_box.currentText()
+        names = self.dataset.derivatives()
+        default = None
+        try:
+            default = self.dataset.default_derivative
+        except ValueError:
+            pass
+        self.derivative_box.blockSignals(True)
+        self.derivative_box.clear()
+        self.derivative_box.addItems(names)
+        for choice in (current, default):
+            if choice in names:
+                self.derivative_box.setCurrentText(choice)
+                break
+        self.derivative_box.blockSignals(False)
+        self.choose_derivative()
+        self.refresh_analyses()
+
+    def choose_derivative(self, name: str | None = None) -> None:
+        """Read a derivative: its recordings, signals and events."""
+        if name is not None:
+            self.derivative_box.setCurrentText(name)
+            return
+        self.derivative = None
+        name = self.derivative_box.currentText()
+        signal = self.signal_box.currentText()
+        self.signal_box.blockSignals(True)
+        self.signal_box.clear()
+        if self.dataset is not None and name:
+            try:
+                self.derivative = self.dataset.derivative(name)
+            except Exception as e:  # what does not load is shown, not raised
+                self._data_error(f"The derivative {name!r} does not load: {e}")
+        if self.derivative is not None:
+            self.signal_box.addItems(self.derivative.signals)
+            if signal in self.derivative.signals:
+                self.signal_box.setCurrentText(signal)
+            self.recordings_model.set_frame(self.derivative.recordings)
+            self.recordings_table.resizeColumnsToContents()
+        else:
+            self.recordings_model.set_frame(None)
+            if self.dataset is not None and not name:
+                self._data_error("The project has no derivative of preprocessed recordings.")
+        self.signal_box.blockSignals(False)
+        self.check_data()
+        self.update_events()
+
+    def _data_error(self, text: str) -> None:
+        self.data_message.setStyleSheet(_ERROR_STYLE)
+        self.data_message.setText(text)
+
+    def mixed_methods(self) -> str:
+        return "allow" if self.mixed.isChecked() else "raise"
+
+    def check_data(self) -> bool:
+        """Say whether the signal can be analysed as it is chosen: the
+        error of ``Derivative.dff`` for recordings normalised with
+        different methods, and of ``Derivative.fs`` for different
+        sampling rates."""
+        self._update_actions()
+        if self.derivative is None:
+            return False
+        signal = self.signal_box.currentText()
+        if not signal:
+            self._data_error("The derivative has no signal.")
+            return False
+        rows = self.derivative.recordings.xs(signal, level="signal")
+        problems = []
+        methods = sorted(set(rows["method"]))
+        if len(methods) > 1 and self.mixed_methods() == "raise":
+            try:
+                # it checks the methods before it reads any recording
+                self.derivative.dff(signal, mixed_methods="raise")
+            except ValueError as e:
+                problems.append(
+                    f"{e} Tick the box above to analyse them together."
+                )
+        try:
+            fs = self.derivative.fs(signal)
+        except ValueError as e:
+            problems.append(str(e))
+            fs = None
+        if problems:
+            self._data_error(" ".join(problems))
+            return False
+        self.data_message.setStyleSheet("")
+        self.data_message.setText(
+            f"{len(rows)} recordings of {signal!r} at {fs:g} Hz, normalised with "
+            f"{', '.join(methods)}."
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # The events recipe
+
+    def events_recipe(self) -> EventsRecipe:
+        return EventsRecipe(self.steps)
+
+    def _types_before(self, index: int) -> list:
+        if self.derivative is None:
+            return []
+        try:
+            events = EventsRecipe(self.steps[:index]).run(self.derivative)
+        except Exception:
+            return []
+        return sorted(set(events.index.get_level_values("event_id")))
+
+    def update_events(self) -> None:
+        """Show the steps, and the events per recording and type after them."""
+        current = self.step_list.currentRow()
+        self.step_list.clear()
+        for step in self.steps:
+            self.step_list.addItem(describe_step(step))
+        if 0 <= current < len(self.steps):
+            self.step_list.setCurrentRow(current)
+        if self.derivative is None:
+            self.counts_model.set_frame(None)
+            self.events_message.setText("")
+            return
+        events = self.derivative.events
+        for n, step in enumerate(self.steps, start=1):
+            try:
+                events = step.apply(events)
+            except Exception as e:  # the message of find_events is shown
+                self.events_message.setStyleSheet(_ERROR_STYLE)
+                self.events_message.setText(
+                    f"Step {n} fails: {type(e).__name__}: {e} The counts are those "
+                    f"before it."
+                )
+                break
+        else:
+            self.events_message.setStyleSheet("")
+            self.events_message.setText(
+                f"{len(events)} events of {events.index.get_level_values('event_id').nunique()} "
+                "types."
+            )
+        self.counts_model.set_frame(event_counts(events))
+        self.counts_table.resizeColumnsToContents()
+
+    def add_step(self, step, index: int | None = None) -> None:
+        self.steps.insert(len(self.steps) if index is None else index, step)
+        self.update_events()
+
+    def replace_step(self, index: int, step) -> None:
+        self.steps[index] = step
+        self.update_events()
+
+    def remove_step(self, index: int) -> None:
+        if 0 <= index < len(self.steps):
+            del self.steps[index]
+            self.update_events()
+
+    def move_step(self, index: int, by: int) -> None:
+        to = index + by
+        if 0 <= index < len(self.steps) and 0 <= to < len(self.steps):
+            self.steps.insert(to, self.steps.pop(index))
+            self.update_events()
+            self.step_list.setCurrentRow(to)
+
+    def edit_step(self, *, kind: str | None = None) -> None:
+        """A dialog for a new step of ``kind``, or for the selected step."""
+        index = self.step_list.currentRow()
+        if kind is None:
+            if not 0 <= index < len(self.steps):
+                return
+            step = self.steps[index]
+            kind = type(step).__name__
+            before = index
+        else:
+            step = None
+            before = len(self.steps)
+        dialog = StepDialog(kind, step, self._types_before(before), self)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            if step is None:
+                self.add_step(dialog.step)
+            else:
+                self.replace_step(index, dialog.step)
+
+    # ------------------------------------------------------------------
+    # Runs
+
+    def recipe(self, kind: str):
+        """The recipe of ``kind`` (``"erts"`` or ``"templates"``) as the
+        forms have it.
+
+        Raises:
+            ValueError, TypeError: What the forms or the recipe refuse.
+        """
+        form = self.ert_form if kind == "erts" else self.template_form
+        signal = self.signal_box.currentText()
+        if not signal:
+            raise ValueError("Choose a derivative and a signal under Data.")
+        return _KINDS[kind](
+            signal,
+            **form.values(),
+            quantity=self.quantity_box.currentText(),
+            mixed_methods=self.mixed_methods(),
+            events=self.events_recipe(),
+        )
+
+    def _message(self, text: str, error: bool = False) -> None:
+        self.state.setStyleSheet(_ERROR_STYLE if error else "")
+        self.state.setText(text)
+
+    def run(self, kind: str) -> bool:
+        """Run the recipe of ``kind`` on the derivative in a worker."""
+        if self.derivative is None or (self.job is not None and not self.job[0].finished):
+            return False
+        try:
+            recipe = self.recipe(kind)
+        except (ValueError, TypeError) as e:
+            self._message(str(e), error=True)
+            return False
+        if not self.check_data():
+            self._message(self.data_message.text(), error=True)
+            return False
+        derivative = self.derivative
+        job = self.pool.submit(recipe.run, derivative, progress=PROGRESS)
+        job.label = f"{recipe.title} in {derivative.name}"
+        self.job = (job, recipe, derivative)
+        self.progress.setRange(0, 0)
+        self._message(f"{recipe.title}: starting in a worker process…")
+        self._update_actions()
+        return True
+
+    def cancel(self) -> None:
+        """Stop the run, if any."""
+        if self.job is not None and not self.job[0].finished:
+            self.pool.cancel(self.job[0])
+            self._message("The run was cancelled.", error=True)
+        self.job = None
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self._update_actions()
+
+    def _job_changed(self, job, recipe, derivative) -> None:
+        if job.progress:
+            done, total, item = job.progress
+            self.progress.setRange(0, max(total, 1))
+            self.progress.setValue(done)
+            self._message(f"{recipe.title}: {done} of {total}, {item}")
+        if not job.finished:
+            return
+        self.job = None
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1 if job.state is JobState.DONE else 0)
+        if job.state is JobState.FAILED:
+            self._message(f"{recipe.title} failed: {job.error}", error=True)
+        elif job.state is JobState.DONE:
+            self._message(f"{recipe.title}: done.")
+            self._show({
+                "recipe": recipe,
+                "tables": recipe.tables(job.result),
+                "result": job.result,
+                "derivative": derivative,
+                "analysis": None,
+                "fs": derivative.fs(recipe.signal),
+                "info": _fit_info(job.result.fit) if isinstance(recipe, TemplateRecipe) else None,
+            })
+        self._update_actions()
+
+    def _show(self, shown: dict | None) -> None:
+        """Show a result in the views, or nothing."""
+        self.shown = shown
+        self.save_state.setText("")
+        if shown is None:
+            self.ert_view.clear()
+            self.template_view.clear()
+            self.script.setPlainText("")
+            self.shown_label.setText("Nothing is shown yet.")
+            self._update_actions()
+            return
+        recipe = shown["recipe"]
+        tables = shown["tables"]
+        if isinstance(recipe, ErtRecipe) or (recipe is None and "erts" in tables):
+            fs = shown.get("fs") or _fs_of(tables["erts"])
+            if fs is not None:
+                self.ert_view.set_erts(tables["erts"], fs)
+            self.results.setCurrentWidget(self.ert_view)
+        elif isinstance(recipe, TemplateRecipe) or "templates" in tables:
+            self.template_view.set_tables(tables, shown.get("info"))
+            self.results.setCurrentWidget(self.template_view)
+        script = shown.get("script")
+        if script is None and recipe is not None and shown["derivative"] is not None:
+            script = recipe.to_script(shown["derivative"])
+        self.script.setPlainText(script or "")
+        if shown["analysis"] is None:
+            self.shown_label.setText(
+                f"{recipe.title}, run on {shown['derivative'].name}; not saved."
+            )
+            # a name is suggested, unless one was typed
+            suggestion = f"{'erts' if isinstance(recipe, ErtRecipe) else 'templates'}-{recipe.signal}"
+            if self.name.text() in ("", self._suggested):
+                self.name.setText(suggestion)
+            self._suggested = suggestion
+        else:
+            title = recipe.title if recipe is not None else "Tables"
+            self.shown_label.setText(f"{title}: the saved analysis {shown['analysis']!r}.")
+        self._update_actions()
+
+    # ------------------------------------------------------------------
+    # Saving, export and the saved analyses
+
+    def _save_message(self, text: str, error: bool = False) -> None:
+        self.save_state.setStyleSheet(_ERROR_STYLE if error else "")
+        self.save_state.setText(text)
+
+    def save_analysis(self, name: str | None = None) -> bool:
+        """Save the result of the last run as an analysis of the project."""
+        shown = self.shown
+        if shown is None or shown["result"] is None:
+            self._save_message("Run the traces or the templates first.", error=True)
+            return False
+        name = (name if name is not None else self.name.text()).strip()
+        if not name:
+            self._save_message("Name the analysis.", error=True)
+            return False
+        try:
+            folder = shown["recipe"].save_analysis(
+                shown["derivative"], shown["result"], name, overwrite=self.overwrite.isChecked()
+            )
+        except FileExistsError:
+            self._save_message(
+                f"The analysis {name!r} exists: tick 'Replace' to replace it.", error=True
+            )
+            return False
+        except (ValueError, FileNotFoundError) as e:
+            self._save_message(str(e), error=True)
+            return False
+        logger.info(f"Saved the analysis {name} in {folder}.")
+        shown["analysis"] = name
+        self._show(shown)
+        self.refresh_analyses()
+        self._save_message(f"Saved as {folder}.")
+        return True
+
+    def export(self, folder=None) -> list:
+        """Write the tables shown, their recipe and a script that writes
+        them into ``folder``; None asks for the folder."""
+        shown = self.shown
+        if shown is None:
+            return []
+        if folder is None:
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export into a folder")
+            if not folder:
+                return []
+        recipe = shown["recipe"]
+        script = None
+        if recipe is not None and shown["derivative"] is not None:
+            try:
+                script = recipe.to_script(shown["derivative"], folder)
+            except ValueError as e:
+                self._save_message(f"No script is exported: {e}", error=True)
+        written = _export.export(
+            folder,
+            shown["tables"],
+            recipe=None if recipe is None else recipe_to_dict(recipe),
+            script=script,
+            fmt=self.format.currentText(),
+        )
+        self._save_message(f"Exported {len(written)} files into {folder}.")
+        return written
+
+    def _analysis_at(self, row: int):
+        frame = self.analyses_model.frame()
+        if row < 0 or row >= len(frame):
+            return None
+        return frame.iloc[row]["analysis"]
+
+    def refresh_analyses(self, *, wait: bool = False) -> None:
+        """List the saved analyses, each with whether it is stale.
+
+        Whether an analysis is stale is found by reading every file of
+        the recordings it read, so the list is made in a thread and
+        shown when it is ready; ``wait`` makes it here and now.
+        """
+        if self.dataset is None:
+            self._show_analyses(_analysis_rows(None))
+            return
+        if wait:
+            # a list made earlier is shown first, not after this one
+            self.wait_for_analyses()
+            self._show_analyses(_analysis_rows(self.dataset))
+            return
+        if self._listing is not None and not self._listing.done():
+            self._list_again = True
+            return
+        self._list_again = False
+        self.analyses_message.setText("Checking the saved analyses…")
+        self._listing = self._threads.submit(_analysis_rows, self.dataset)
+
+    def _show_analyses(self, frame: pd.DataFrame) -> None:
+        self.analyses_model.set_frame(frame)
+        self.analyses_table.resizeColumnsToContents()
+        self.analyses_message.setText(f"{len(frame)} analyses." if len(frame) else "No analysis is saved.")
+
+    def wait_for_analyses(self, timeout: float = 60.0) -> None:
+        """Wait until the list of the saved analyses is shown (for scripts
+        and tests)."""
+        while self._listing is not None:
+            self._listing.result(timeout)
+            self.poll()
+
+    def open_analysis(self, name) -> bool:
+        """Show a saved analysis, and put its recipe into the forms."""
+        if self.dataset is None or name is None:
+            return False
+        try:
+            analysis = self.dataset.load_analysis(name)
+        except (FileNotFoundError, ValueError) as e:
+            self.analyses_message.setText(str(e))
+            return False
+        recipe = None
+        if analysis.recipe is not None:
+            try:
+                recipe = recipe_from_dict(analysis.recipe)
+            except ValueError as e:
+                self.analyses_message.setText(f"Its recipe does not read: {e}")
+        derivative = None
+        if analysis.source in self.dataset.derivatives():
+            self.choose_derivative(analysis.source)
+            derivative = self.derivative
+        if isinstance(recipe, (ErtRecipe, TemplateRecipe)):
+            self.signal_box.setCurrentText(recipe.signal)
+            self.quantity_box.setCurrentText(recipe.quantity)
+            self.mixed.setChecked(recipe.mixed_methods == "allow")
+            self.steps = list(recipe.events.steps)
+            self.update_events()
+            form = self.ert_form if isinstance(recipe, ErtRecipe) else self.template_form
+            form.set_recipe(recipe)
+        fs = None
+        if derivative is not None and recipe is not None and hasattr(recipe, "signal"):
+            try:
+                fs = derivative.fs(recipe.signal)
+            except (KeyError, ValueError):
+                fs = None
+        self._show({
+            "recipe": recipe,
+            "tables": analysis.tables,
+            "result": None,
+            "derivative": derivative,
+            "analysis": name,
+            "fs": fs,
+            "info": {"saved with behapy": analysis.behapy_version, "source": analysis.source},
+            "script": analysis.script,
+        })
+        self.name.setText(name)
+        return True
+
+    # ------------------------------------------------------------------
+    # The workers
+
+    def _update_actions(self) -> None:
+        running = self.job is not None and not self.job[0].finished
+        ready = self.derivative is not None
+        for kind in _KINDS:
+            button = getattr(self, f"run_{kind}_button", None)
+            if button is not None:
+                button.setEnabled(ready and not running)
+        self.cancel_button.setEnabled(running)
+        shown = getattr(self, "shown", None)
+        self.save_button.setEnabled(shown is not None and shown["result"] is not None)
+        self.export_button.setEnabled(shown is not None)
+
+    def poll(self) -> list:
+        """Read what the worker sent: progress, log records and results;
+        and show the list of the saved analyses once it is made."""
+        if self._listing is not None and self._listing.done():
+            listing, self._listing = self._listing, None
+            try:
+                self._show_analyses(listing.result())
+            except Exception as e:  # the folder went away, for one
+                self.analyses_message.setText(f"The analyses cannot be listed: {e}")
+            if self._list_again:
+                self.refresh_analyses()
+        changed = self.pool.poll(0)
+        for job in changed:
+            seen = self._log_seen.get(job.id, 0)
+            for entry in job.logs[seen:]:
+                self.log.add(entry.level, entry.logger, entry.message, entry.created, job.label)
+            self._log_seen[job.id] = len(job.logs)
+            if self.job is not None and job is self.job[0]:
+                self._job_changed(*self.job)
+        return changed
+
+    def wait_for(self, job, timeout: float = 120.0) -> None:
+        """Poll until ``job`` has finished (for scripts and tests)."""
+        deadline = QtCore.QDeadlineTimer(int(timeout * 1000))
+        while not job.finished:
+            if deadline.hasExpired():
+                raise TimeoutError(f"{job.label} has not finished.")
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.AllEvents, 50)
+            self.poll()
+        self.poll()
+
+    def closeEvent(self, event) -> None:
+        self.timer.stop()
+        logging.getLogger("behapy").removeHandler(self.log_handler)
+        if self._own_pool:
+            self.pool.close()
+        self._threads.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)
+

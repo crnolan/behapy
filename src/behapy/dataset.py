@@ -1657,8 +1657,13 @@ class Dataset:
             )
         return record
 
-    def load_analysis(self, name: str) -> Analysis:
+    def load_analysis(self, name: str, *, tables: bool = True) -> Analysis:
         """Load an analysis that ``save_analysis`` saved.
+
+        Args:
+            name: The name of the analysis.
+            tables: Whether to read its tables; without them
+                ``Analysis.tables`` is empty and the rest is read.
 
         Raises:
             FileNotFoundError: The project has no analysis of that name.
@@ -1679,7 +1684,8 @@ class Dataset:
             tables={
                 table: pd.read_parquet(folder / f"{table}.parquet")
                 for table in record["tables"]
-            },
+            } if tables else {},
+            table_names=sorted(record["tables"]),
             recipe=record["recipe"],
             script=script,
             recordings=recordings,
