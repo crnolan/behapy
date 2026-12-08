@@ -328,6 +328,35 @@ preprocess again under a new derivative name.
 - `RecordingEditor.refresh_trace()` makes the trace again when the
   downsampling factor of the project has changed.
 
+### The desktop app (preprocessing)
+
+- `python -m behapy.desktop [root]` opens the preprocessing window, a Qt
+  (PySide6) window on the workbench that needs PySide6 and pyqtgraph.
+  It does what the dashboard does, on the same files: the table of the
+  recordings with what each has for preprocessing (rejections file and
+  intervals, settings, a problem with its config, and the method of each
+  signal stored in the chosen derivative); the raw trace of the open
+  recording, one plot per channel, downsampled as the dashboard draws it
+  or at the full rate; the three modes of the dashboard on the trace
+  (Shift and a drag rejects, sets the reference window or adds a fixed
+  step; a double click keeps an interval or removes a step), saved at
+  once, with undo and redo; the config of the project in a form made
+  from `CONFIG_FIELDS`, saved as it changes, with a value the config
+  refuses shown and not saved; the reference window and fixed steps of
+  the recording, typed or drawn, with what its settings file holds and
+  the config it gets; a preview, made in a worker process, of what
+  `preprocess` would store, in the panels of the dashboard linked to the
+  trace's time axis, with the marks of a joint fit and its whole fit
+  record in a tree; and preprocessing of the selected recordings, or of
+  all, into a derivative in a worker, with progress, cancel and the
+  counts at the end. The log of the window holds the warnings of its
+  jobs.
+- The trace is drawn from a min/max pyramid of each channel, one (max,
+  min) pair per bin of half a pixel to a pixel, aligned to the data, so
+  that a recording of millions of samples pans and zooms smoothly and
+  does not alias; every sample is drawn once the view holds fewer than
+  twice its pixels.
+
 ### Known defects that stay
 
 `find_events`: it returns a new event twice when two source
