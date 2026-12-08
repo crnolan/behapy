@@ -131,6 +131,7 @@ def block_statistics(
     chunk_size: Optional[int] = 1 << 16,
     n_folds: Optional[int] = None,
     basis: Optional[np.ndarray] = None,
+    progress=None,
 ) -> BlockStatistics:
     """``template_statistics`` per time block of every recording.
 
@@ -149,6 +150,8 @@ def block_statistics(
         block_s: block length in seconds. Block k of a recording holds its samples from
             ``k * block_s`` to ``(k + 1) * block_s`` after the recording's first sample.
         n_folds: if given, the number of folds to accumulate into.
+        progress: optional ``progress(done, total, key)``, called after each recording of
+            each block (or fold): ``done`` of ``total`` counts recordings times blocks.
 
     Returns:
         BlockStatistics.
@@ -163,11 +166,15 @@ def block_statistics(
         v = blk == k
         if base is not None:
             v &= base
+        # the recordings of block k count after those of the blocks before
+        step = None if progress is None else (
+            lambda done, total, key, k=k: progress(k * total + done, K * total, key)
+        )
         parts.append(
             template_statistics(
                 data, events, window, event_scales=event_scales,
                 valid=pd.Series(v, index=data.index), event_types=event_types, chunk_size=chunk_size,
-                basis=basis,
+                basis=basis, progress=step,
             )
         )
     A = np.stack([p.A for p in parts])

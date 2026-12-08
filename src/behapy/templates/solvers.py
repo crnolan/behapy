@@ -148,6 +148,21 @@ def _iter_recordings(data, events, valid=None, event_scales=None):
         logger.warning(f"{len(missing)} recordings have events but no data; their events are skipped")
 
 
+def _with_progress(items, total: int, progress):
+    """``items``, with ``progress(done, total, key)`` called once each is handled.
+
+    ``key`` is the first element of an item, the key of a recording. The
+    call comes when the loop asks for the next item, so after the body
+    of the loop for that item, also when the body ends with ``continue``.
+    """
+    if progress is None:
+        yield from items
+        return
+    for done, item in enumerate(items, start=1):
+        yield item
+        progress(done, total, item[0])
+
+
 def _grid(time: pd.Index, fs: float) -> np.ndarray:
     """Sample number of each data row on the recording's regular grid (first row = 0)."""
     t_ns = np.asarray(time.asi8 if hasattr(time, "asi8") else pd.to_timedelta(time).asi8, dtype=np.int64)
@@ -333,6 +348,7 @@ def template_statistics(
     event_types: Optional[Iterable] = None,
     basis: Optional[np.ndarray] = None,
     chunk_size: Optional[int] = 1 << 16,
+    progress=None,
 ) -> TemplateStatistics:
     """Accumulate the level-1 normal-equation statistics of every recording.
 
@@ -353,6 +369,8 @@ def template_statistics(
             ``.project(basis)`` on FIR statistics, with q^2 instead of p^2 memory).
         chunk_size: samples per accumulation chunk (None: whole recording at once). Memory per
             chunk is O(events in chunk x offsets) for the sparse design plus ``chunk_size`` floats.
+        progress: optional ``progress(done, total, key)``, called after each recording with
+            the number of recordings done, their number and the key of the recording.
 
     Returns:
         TemplateStatistics.
@@ -388,7 +406,8 @@ def template_statistics(
     R = len(_recording_rows(data.index, n_id)) if n_id else 1
     As = np.zeros((R, q, q))
     bs = np.zeros((R, q))
-    for r_i, (key, d, ev, va, sc) in enumerate(_iter_recordings(data, events, valid, event_scales)):
+    recordings = _with_progress(_iter_recordings(data, events, valid, event_scales), R, progress)
+    for r_i, (key, d, ev, va, sc) in enumerate(recordings):
         time, g, y, ok = _recording_signal(d, va, fs)
         n_grid = y.size
         if ev is None or len(ev) == 0:
@@ -695,6 +714,7 @@ def fit_event_scales(
     rcond: Optional[float] = None,
     return_intercepts: bool = False,
     max_dense_elements: int = 1 << 22,
+    progress=None,
 ):
     """Level 2: one scale per event on its type's template, plus one intercept per cluster.
 
@@ -715,6 +735,7 @@ def fit_event_scales(
         max_dense_elements: clusters whose dense block (samples x (events + 1)) is larger are
             solved from sparse normal equations instead (memory (events + 1)^2 per cluster).
             Same solution up to the conditioning of the normal equations.
+        progress: as ``template_statistics``.
 
     Returns:
         DataFrame with the index of ``events`` and columns event_id, scale, cluster,
@@ -728,7 +749,8 @@ def fit_event_scales(
     fs = float(data.attrs["fs"])
     id_names = _id_names(data)
     parts, icpt_parts = [], {}
-    for key, d, ev, va, _ in _iter_recordings(data, events, valid):
+    total = len(_recording_rows(data.index, len(id_names))) if id_names else 1
+    for key, d, ev, va, _ in _with_progress(_iter_recordings(data, events, valid), total, progress):
         if ev is None or len(ev) == 0:
             continue
         time, g, y, ok = _recording_signal(d, va, fs)

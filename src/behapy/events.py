@@ -13,6 +13,16 @@ from .fp.io import index_seconds
 logger = logging.getLogger(__name__)
 
 
+def _checked_progress(progress):
+    """``progress`` if it is None or can be called; TypeError otherwise."""
+    if progress is not None and not callable(progress):
+        raise TypeError(
+            "progress must be None or a function called as progress(done, total, "
+            f"recording), not {progress!r}"
+        )
+    return progress
+
+
 def check_events(events: pd.DataFrame, event_id: bool = True) -> None:
     """Raise unless ``events`` has the form of an events frame.
 
@@ -514,6 +524,7 @@ def extract_erts(
     method: Literal["baseline", "z"] | None = None,
     baseline_window: Tuple[float, float] | Dict[str, Tuple[float, float]] | None = None,
     *,
+    progress=None,
     fs: float,
 ) -> pd.DataFrame:
     """Event-related traces of one recording or of several.
@@ -539,6 +550,12 @@ def extract_erts(
         baseline_window: ``(start, end)`` in seconds, or one pair per
             event type when ``window`` is a dict. It is needed with
             ``method``.
+        progress: None, or a function called as ``progress(done,
+            total, recording)`` after each recording: ``done`` recordings
+            of ``total``, and ``recording`` the tuple of the values of its
+            recording levels (``()`` for data without any). An exception
+            that it raises ends the call. None shows a ``tqdm`` bar for
+            several recordings.
         fs: The sampling rate of ``data`` in Hz, the same for every
             recording. It has no default, and ``data.attrs`` is not
             read.
@@ -564,6 +581,7 @@ def extract_erts(
             first such recording.
     """
     fs = _checked_fs(fs)
+    progress = _checked_progress(progress)
     if isinstance(data, pd.Series):
         data = data.to_frame()
     if "time" not in data.index.names:
@@ -590,8 +608,12 @@ def extract_erts(
     if not id_names:
         # One recording without recording levels
         if data.empty or events.empty:
-            return _empty_erts(data, *_levels(events))
-        return traces(data, events)
+            erts = _empty_erts(data, *_levels(events))
+        else:
+            erts = traces(data, events)
+        if progress is not None:
+            progress(1, 1, ())
+        return erts
     if data.empty:
         return _empty_erts(data, *_levels(data, id_names), *_levels(events, event_names))
     # Several recordings: the traces of each, one below the other
@@ -603,9 +625,12 @@ def extract_erts(
     no_events = events.iloc[:0].droplevel(id_names)
     ert_dfs = {}
     groups = data.groupby(level=by, sort=True)
-    for key, d in (pbar := tqdm(groups, total=groups.ngroups)):
+    total = groups.ngroups
+    pbar = tqdm(groups, total=total) if progress is None else None
+    for done, (key, d) in enumerate(groups if pbar is None else pbar, start=1):
         key = key if isinstance(key, tuple) else (key,)
-        pbar.set_description(f"Extracting ERTs for session {key}")
+        if pbar is not None:
+            pbar.set_description(f"Extracting ERTs for session {key}")
         d = d.droplevel(id_names)
         try:
             # a recording without events has no rows
@@ -618,4 +643,6 @@ def extract_erts(
                 f"extract_erts failed for the recording {recording}: "
                 f"{type(error).__name__}: {error}"
             ) from error
+        if progress is not None:
+            progress(done, total, key)
     return pd.concat(ert_dfs, axis=0, names=id_names).sort_index()

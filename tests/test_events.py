@@ -1,4 +1,6 @@
+import contextlib
 import inspect
+import io
 import os
 import unittest
 import warnings
@@ -710,6 +712,40 @@ class TestExtractErts(unittest.TestCase):
             E.extract_erts(_ramp(), self.events_1, self.ONE, fs=FS),
         )
         pd.testing.assert_series_equal(one, before)
+
+    def test_progress(self):
+        calls = []
+
+        def progress(done, total, recording):
+            calls.append((done, total, recording))
+
+        plain = E.extract_erts(self.data, self.events, self.ONE, fs=FS)
+        # a call per recording, and no tqdm bar
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            erts = E.extract_erts(self.data, self.events, self.ONE, progress=progress, fs=FS)
+        self.assertEqual(calls, [(1, 2, ("s1", "1")), (2, 2, ("s2", "1"))])
+        self.assertEqual(stderr.getvalue(), "")
+        pd.testing.assert_frame_equal(erts, plain)
+        # without it, the bar
+        with contextlib.redirect_stderr(stderr):
+            E.extract_erts(self.data, self.events, self.ONE, fs=FS)
+        self.assertIn("Extracting ERTs", stderr.getvalue())
+        # one recording without recording levels
+        calls.clear()
+        E.extract_erts(_ramp(), self.events_1, self.ONE, progress=progress, fs=FS)
+        self.assertEqual(calls, [(1, 1, ())])
+        # an exception that it raises ends the call as it is
+        class Stop(Exception):
+            pass
+
+        def stop(done, total, recording):
+            raise Stop
+
+        with self.assertRaises(Stop):
+            E.extract_erts(self.data, self.events, self.PER_TYPE, progress=stop, fs=FS)
+        with self.assertRaisesRegex(TypeError, "progress"):
+            E.extract_erts(self.data, self.events, self.ONE, progress=True, fs=FS)
 
     def test_the_sampling_rate_is_an_argument_and_attrs_are_not_read(self):
         one = _ramp()
