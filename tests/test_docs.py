@@ -24,7 +24,7 @@ MOVING = "## Moving to 0.9.0 from earlier versions"
 CLASSES = (
     "Dataset", "RecordingId", "PreprocessStatus", "Raw", "Preprocessed", "Derivative",
     "OldFormatError", "PreprocessConfig", "JointSettings", "DetrendSettings", "Method",
-    "MethodResult", "Group", "Shrink", "TemplateFit", "TwoLevelFit",
+    "MethodResult", "Group", "Shrink", "TemplateFit", "TwoLevelFit", "ConfigField",
 )
 
 

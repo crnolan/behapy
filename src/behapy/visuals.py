@@ -14,7 +14,7 @@ The dashboard sets what preprocessing takes from a person:
 - the settings of the project (``etc/preprocess.json``), one widget for
   every key of ``behapy.config.PreprocessConfig`` but
   ``default_derivative``.
-- the settings of a recording (``Dataset.save_overrides``): the
+- the settings of a recording (``Dataset.update_overrides``): the
   seconds rejected at its start, its reference window and its fixed
   steps.
 
@@ -355,97 +355,15 @@ def normalised_layout(pre: Preprocessed | None, time: hv.Dimension = TIME) -> hv
 # ----------------------------------------------------------------------
 # The settings of the project
 
-# The widget of each key of the config: its name, and for each the
-# section of the config (None for a key of the config itself), the key
-# and the kind of its value. The defaults are those of PreprocessConfig,
-# and the kinds those that behapy.config checks.
-_METHODS_WITHOUT_CONTROL = [
-    name for name, method in fp.METHODS.items() if not method.needs_control
-]
+# The widget of each key of the config (behapy.config.CONFIG_FIELDS): a
+# key outside a section or of the section normalisation by the key, a
+# key of the other sections as <section>_<key>.
+def _widget_name(f: _config.ConfigField) -> str:
+    return f.key if f.section in (None, "normalisation") else f"{f.section}_{f.key}"
 
 
-def _setting_kinds() -> dict:
-    kinds = {
-        "downsample_factor": (None, "downsample_factor", "whole"),
-        "reject_start_s": (None, "reject_start_s", "seconds"),
-    }
-    for key in PreprocessConfig().normalisation:
-        kinds[key] = ("normalisation", key, "method")
-    for section, section_kinds in _config._KINDS.items():
-        for key, kind in section_kinds.items():
-            kinds[f"{section}_{key}"] = (section, key, kind)
-    return kinds
+_FIELDS = {_widget_name(f): f for f in _config.CONFIG_FIELDS}
 
-
-# What a widget is called and what its tooltip says. A key without an
-# entry is shown by its name.
-_LABELS = {
-    (None, "downsample_factor"): (
-        "Downsample factor",
-        "The raw recording is downsampled by this whole factor first.",
-    ),
-    (None, "reject_start_s"): (
-        "Reject at the start (s)",
-        "Seconds from the first sample of each recording that are rejected "
-        "with its rejected intervals, for a fall at light-on that is faster "
-        "than the bleaching fit; 0: none. A recording can have a value of "
-        "its own (the card of the recording).",
-    ),
-    ("normalisation", "raw"): ("Raw method", "Method for a signal without a reference channel."),
-    ("normalisation", "isosbestic"): ("Isosbestic method", "Method for a signal with an isosbestic control."),
-    ("normalisation", "control"): ("Control method", "Method for a signal with a control channel."),
-    ("normalisation", "ratiometric"): ("Ratiometric method", "Method for a signal with a ratiometric channel."),
-    ("detrend", "hp_numtaps"): ("High-pass filter taps (n)", "Length of the high-pass filter in samples (odd)."),
-    ("detrend", "hp_cutoff"): ("High-pass cutoff (Hz)", "Cutoff frequency of the high-pass filter."),
-    ("detrend", "lp_numtaps"): ("Low-pass filter taps (n)", "Length of the low-pass filter in samples."),
-    ("detrend", "lp_cutoff"): ("Low-pass cutoff (Hz)", "Cutoff frequency of the low-pass filter."),
-    ("detrend", "scale"): (
-        "Scale by the low-pass filtered channel",
-        "On: dF/F is the high-pass filtered channel divided by the low-pass "
-        "filtered channel sample by sample. Off: by its mean.",
-    ),
-    ("joint", "inverted_sensor"): ("Inverted sensor", "Whether fluorescence falls with the measured quantity."),
-    ("joint", "control_ranges"): (
-        "Control coefficient range edges (Hz)",
-        "Edge frequencies of the ranges in which the control coefficient is "
-        "fitted. The coefficient is 1 below the first edge and is fitted in "
-        "each range above it. The defaults come from dLight recordings with "
-        "a 405 nm control; check the saved coefficients for other preparations.",
-    ),
-    ("joint", "control_min_samples"): (
-        "Minimum independent samples per range",
-        "A range with fewer independent samples (2 x bandwidth x valid "
-        "duration) is merged with the range above it, so short recordings "
-        "get fewer coefficients.",
-    ),
-    ("joint", "control_max_coefficient"): (
-        "Maximum control coefficient",
-        "Upper limit for the fitted control coefficients; empty for no limit. "
-        "Larger coefficients can mean that the control follows the sensor signal.",
-    ),
-    ("joint", "reference_window"): (
-        "Reference window (s)",
-        "[start, end] of the period that sets the zero of dF/F, for every "
-        "recording; empty: chosen for each recording. A recording can have "
-        "a window of its own (the card of the recording).",
-    ),
-    ("joint", "fixed_steps"): (
-        "Fixed steps (s)",
-        "Times of known instrument changes, for every recording. A recording "
-        "can have steps of its own (the card of the recording).",
-    ),
-    ("joint", "gap_step_s"): (
-        "Free step at rejected intervals of at least (s)",
-        "Rejected intervals at least this long get a free step; empty: none do.",
-    ),
-    ("joint", "min_step"): (
-        "Minimum step (fraction of the level)",
-        "Detected steps smaller than this fraction of the level are pruned; "
-        "empty or 0: none are.",
-    ),
-    ("joint", "n_starts"): ("Starts of each stage", "1: the usual start only."),
-    ("joint", "seed"): ("Seed", "Seed of the generator that draws the random starts."),
-}
 
 # The kinds whose value is a list in the config and in the widget; an
 # empty widget is null in the config for a window.
@@ -466,11 +384,10 @@ def _to_config(kind: str, value):
     return value
 
 
-def _setting_parameter(section, key, kind, default):
-    label, doc = _LABELS.get((section, key), (key, None))
+def _setting_parameter(f: _config.ConfigField):
+    kind, default, label, doc = f.kind, f.default, f.label, f.help
     if kind == "method":
-        objects = _METHODS_WITHOUT_CONTROL if key == "raw" else list(fp.METHODS)
-        return param.Selector(default=default, objects=objects, label=label, doc=doc)
+        return param.Selector(default=default, objects=list(f.choices), label=label, doc=doc)
     if kind == "bool":
         return param.Boolean(default=default, label=label, doc=doc)
     if kind == "whole":
@@ -524,7 +441,7 @@ class PreprocessConfigPanel(param.Parameterized):
     error = param.String(default="", doc="Why the last change was not saved")
 
     # widget name -> (section, key, kind); the parameters are added below
-    _SETTINGS = _setting_kinds()
+    _SETTINGS = {name: (f.section, f.key, f.kind) for name, f in _FIELDS.items()}
 
     def __init__(self, **params):
         super().__init__(**params)
@@ -614,12 +531,8 @@ class PreprocessConfigPanel(param.Parameterized):
 
 
 def _add_setting_parameters():
-    defaults = PreprocessConfig().to_dict()
-    for name, (section, key, kind) in PreprocessConfigPanel._SETTINGS.items():
-        default = defaults[key] if section is None else defaults[section][key]
-        PreprocessConfigPanel.param.add_parameter(
-            name, _setting_parameter(section, key, kind, default)
-        )
+    for name, f in _FIELDS.items():
+        PreprocessConfigPanel.param.add_parameter(name, _setting_parameter(f))
 
 
 _add_setting_parameters()
@@ -650,7 +563,7 @@ class RecordingSettings(param.Parameterized):
     ``reject_start_s`` under its own key, the window and the steps under
     the key ``joint``. They apply to the recording in place of those of
     the project, the window and the steps to its joint fit. A change is
-    written with ``Dataset.save_overrides``, merged into what the file
+    written with ``Dataset.update_overrides``, merged into what the file
     holds, so that its other keys stay; a setting that is emptied is
     removed from the file, and the file goes when nothing is left. A file
     that does not load is shown in ``message``, and nothing is written to
@@ -742,7 +655,7 @@ class RecordingSettings(param.Parameterized):
             self.save()
 
     def save(self) -> bool:
-        """Write the three settings into the file of the recording.
+        """Write the four settings into the file of the recording.
 
         Returns:
             Whether the file was written (or removed). Not when no
@@ -755,31 +668,23 @@ class RecordingSettings(param.Parameterized):
         if (self.reference_start is None) != (self.reference_end is None):
             self.message = "Set both ends of the reference window, or neither."
             return False
-        try:
-            current = self._dataset.load_overrides(self._rec)
-        except ValueError as e:
-            self.message = f"{e} Nothing was written."
-            return False
-        joint = {
-            key: value
-            for key, value in current.get("joint", {}).items()
-            if key not in ("reference_window", "fixed_steps")
-        }
+        # an empty setting is removed: the recording takes that of the project
+        joint, remove = {}, []
         if self.window is not None:
             joint["reference_window"] = self.window
+        else:
+            remove.append("joint.reference_window")
         if self.fixed_steps:
             joint["fixed_steps"] = sorted(self.fixed_steps)
-        new = {
-            key: value
-            for key, value in current.items()
-            if key not in ("reject_start_s", "joint")
-        }
+        else:
+            remove.append("joint.fixed_steps")
+        changes = {"joint": joint}
         if self.reject_start_s is not None:
-            new["reject_start_s"] = self.reject_start_s
-        if joint:
-            new["joint"] = joint
+            changes["reject_start_s"] = self.reject_start_s
+        else:
+            remove.append("reject_start_s")
         try:
-            self._dataset.save_overrides(self._rec, new)
+            self._dataset.update_overrides(self._rec, changes, remove=remove)
         except ValueError as e:
             self.message = f"{e} Nothing was written."
             return False
@@ -909,13 +814,12 @@ class PreprocessDashboard(pn.viewable.Viewer):
     def recording_config(self) -> PreprocessConfig:
         """The config that ``Dataset.preprocess`` would use for the recording.
 
-        It is the config of the project (the panel) with the settings of
-        the recording in it. Raises ValueError when the settings file of
-        the recording does not load.
+        It is ``Dataset.effective_config``: the config of the project
+        (which the panel saves as it changes) with the settings of the
+        recording in it. Raises ValueError when the settings file of the
+        recording does not load.
         """
-        config = self.preprocess_config.config
-        overrides = self.dataset.load_overrides(self.recording)
-        return config.with_overrides(overrides) if overrides else config
+        return self.dataset.effective_config(self.recording)
 
     def _downsample_factor(self) -> int:
         try:
@@ -1165,6 +1069,9 @@ class PreprocessDashboard(pn.viewable.Viewer):
     def update_normalised(self) -> Preprocessed | None:
         """Normalise the selected recording as ``Dataset.preprocess`` would.
 
+        It is ``Dataset.normalise`` with the intervals of the dashboard,
+        which are those of the rejections file (``save_intervals``).
+
         Returns:
             The ``Preprocessed``, also kept as ``normalised``; None when
             no recording is selected.
@@ -1175,14 +1082,11 @@ class PreprocessDashboard(pn.viewable.Viewer):
         """
         if self.recording is None:
             return None
-        config = self.recording_config()
-        raw = fp.downsample(self._loaded_raw, config.downsample_factor)
-        if raw.fs != self.raw_recording.fs:
-            self.raw_recording = raw
+        self.normalised = self.dataset.normalise(self.recording, intervals=self.intervals)
+        if self.normalised.fs != self.raw_recording.fs:
+            # the recording has a downsampling factor of its own now
+            self.raw_recording = fp.downsample(self._loaded_raw, self._downsample_factor())
             self.trace_version += 1
-        self.normalised = fp.normalise(
-            fp.reject(raw, self.intervals, start_s=config.reject_start_s), config
-        )
         self.recording_settings.show_fit(self.normalised)
         return self.normalised
 
