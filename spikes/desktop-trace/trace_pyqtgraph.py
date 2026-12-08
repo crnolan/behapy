@@ -7,7 +7,8 @@ click on an interval to remove it. The status bar shows the frame cost
 and memory.
 
     python trace_pyqtgraph.py              # stock pyqtgraph: peak downsampling + clip to view
-    python trace_pyqtgraph.py --pyramid    # a precomputed min/max pyramid instead
+    python trace_pyqtgraph.py --pyramid    # a precomputed min/max pyramid, drawn in bins of a pixel
+    python trace_pyqtgraph.py --pyramid --no-rebin   # the pyramid block by block (aliases)
     python trace_pyqtgraph.py --bench --out results/pyqtgraph.json
 """
 
@@ -58,12 +59,24 @@ class TraceViewBox(pg.ViewBox):
 
 
 class PyramidCurve:
-    """One channel drawn from a precomputed min/max pyramid, at most two blocks per pixel."""
+    """One channel drawn from a precomputed min/max pyramid.
+
+    The levels have blocks of 8, 64, 512, ... samples. With ``rebin`` (the
+    default) the view is drawn as one (max, min) pair per bin, each bin
+    between half a pixel and a pixel wide: the bins are whole numbers of
+    blocks of the coarsest level whose blocks are no wider than a pixel,
+    and they are aligned to the data, not to the screen, so they do not
+    shimmer as the view pans. Without it (``--no-rebin``, the first
+    version) the level is drawn block by block, and just after a switch to
+    a coarser level a block is up to 4 pixels wide: the trace then turns
+    from a filled band into a zigzag (the "pyramid aliasing").
+    """
 
     FACTOR = 8
 
-    def __init__(self, y: np.ndarray, fs: float, pen) -> None:
+    def __init__(self, y: np.ndarray, fs: float, pen, rebin: bool = True) -> None:
         self.y, self.fs, self.n = y, fs, len(y)
+        self.rebin = rebin
         self.levels = []
         block = self.FACTOR
         m = self.n // block * block
@@ -78,25 +91,41 @@ class PyramidCurve:
             self.levels.append((block, lo, hi))
         self.item = pg.PlotCurveItem(pen=pen, skipFiniteCheck=True)
 
-    def update(self, x0: float, x1: float, pixels: int) -> None:
+    def envelope(self, x0: float, x1: float, pixels: int) -> tuple[np.ndarray, np.ndarray]:
+        """The points to draw for the view x0 to x1 s, ``pixels`` wide."""
         i0 = max(0, int(np.floor(x0 * self.fs)) - 1)
         i1 = min(self.n, int(np.ceil(x1 * self.fs)) + 2)
         count = i1 - i0
         if count <= 1:
-            self.item.setData([], [])
-            return
+            return np.zeros(0), np.zeros(0)
         if count <= 2 * pixels:
-            self.item.setData(np.arange(i0, i1) / self.fs, self.y[i0:i1], skipFiniteCheck=True)
-            return
-        for block, lo, hi in self.levels:
-            if count / block <= 2 * pixels:
-                break
-        b0 = i0 // block
-        b1 = min(len(lo), -(-i1 // block))
-        x = np.repeat((np.arange(b0, b1) * block + block / 2) / self.fs, 2)
-        y = np.empty(2 * (b1 - b0))
-        y[0::2] = hi[b0:b1]
-        y[1::2] = lo[b0:b1]
+            return np.arange(i0, i1) / self.fs, self.y[i0:i1]
+        if not self.rebin:
+            for block, lo, hi in self.levels:
+                if count / block <= 2 * pixels:
+                    break
+            k = 1
+        else:
+            per_pixel = count / pixels
+            block, lo, hi = 1, self.y, self.y
+            for b, l, h in self.levels:
+                if b > per_pixel:
+                    break
+                block, lo, hi = b, l, h
+            k = max(1, int(per_pixel // block))  # blocks per bin
+        size = k * block
+        b0 = i0 // size * k
+        b1 = min(len(lo) // k * k, -(-i1 // size) * k)
+        nb = max(0, (b1 - b0) // k)
+        b1 = b0 + nb * k
+        x = np.repeat(((b0 + k * np.arange(nb)) * block + size / 2) / self.fs, 2)
+        y = np.empty(2 * nb)
+        y[0::2] = hi[b0:b1].reshape(nb, k).max(axis=1)
+        y[1::2] = lo[b0:b1].reshape(nb, k).min(axis=1)
+        return x, y
+
+    def update(self, x0: float, x1: float, pixels: int) -> None:
+        x, y = self.envelope(x0, x1, pixels)
         self.item.setData(x, y, skipFiniteCheck=True)
 
 
@@ -203,7 +232,7 @@ class TraceWindow(QtWidgets.QMainWindow):
             for k in group:
                 pen = pg.mkPen(C.COLOURS[k % len(C.COLOURS)], width=1)
                 if args.pyramid:
-                    curve = PyramidCurve(channels[k], self.fs, pen)
+                    curve = PyramidCurve(channels[k], self.fs, pen, rebin=not args.no_rebin)
                     plot.addItem(curve.item)
                     pyramids.append(curve)
                 else:
@@ -327,6 +356,8 @@ class TraceWindow(QtWidgets.QMainWindow):
 def main() -> None:
     parser = C.parse_args(__doc__.splitlines()[0])
     parser.add_argument("--pyramid", action="store_true", help="draw from a precomputed min/max pyramid")
+    parser.add_argument("--no-rebin", action="store_true",
+                        help="with --pyramid: draw the level block by block (the first version, which aliases)")
     parser.add_argument("--region-items", action="store_true",
                         help="one LinearRegionItem per interval instead of one item for all")
     args = parser.parse_args()
@@ -335,7 +366,8 @@ def main() -> None:
     channels = C.make_channels(int(args.samples), args.fs, args.channels)
     result = {
         "toolkit": f"pyqtgraph {pg.__version__}",
-        "variant": ("min/max pyramid" if args.pyramid else "stock: peak downsampling, clip to view")
+        "variant": (("min/max pyramid, block by block" if args.no_rebin else "min/max pyramid, bins of a pixel")
+                    if args.pyramid else "stock: peak downsampling, clip to view")
         + (", a LinearRegionItem per interval" if args.region_items else ""),
         "args": vars(args),
         "memory": {"data_only": C.memory()},
@@ -357,7 +389,7 @@ def main() -> None:
         "plot_width_px": int(win.plots[0].getViewBox().width()),
     })
     if args.bench:
-        tag = ("pyqtgraph-pyramid" if args.pyramid else "pyqtgraph") + ("-regions" if args.region_items else "")
+        tag = (("pyqtgraph-pyramid" + ("-blocks" if args.no_rebin else "")) if args.pyramid else "pyqtgraph")             + ("-regions" if args.region_items else "")
         QtCore.QTimer.singleShot(200, lambda: C.run_bench(win, args, result, tag))
     else:
         print(f"first frame after {result['first_frame_s']:.2f} s; memory {result['memory']}")

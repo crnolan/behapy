@@ -10,8 +10,9 @@ import sys
 from pathlib import Path
 
 ORDER = [
-    "pyqtgraph", "pyqtgraph-pyramid", "pyqtgraph-regions", "vispy", "vispy-no-lod", "vispy-naive",
-    "pyqtgraph-overlay", "pyqtgraph-pyramid-overlay", "vispy-overlay",
+    "pyqtgraph", "pyqtgraph-pyramid", "pyqtgraph-pyramid-blocks", "pyqtgraph-regions",
+    "vispy", "vispy-no-lod", "vispy-naive",
+    "pyqtgraph-overlay", "pyqtgraph-pyramid-overlay", "pyqtgraph-pyramid-blocks-overlay", "vispy-overlay",
     "pyqtgraph-baseline", "vispy-baseline",
 ]
 SEQUENCES = ["overview_pan", "zoom", "minutes_pan", "seconds_pan", "deep_pan"]

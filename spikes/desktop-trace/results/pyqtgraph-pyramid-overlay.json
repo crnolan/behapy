@@ -1,6 +1,6 @@
 {
   "toolkit": "pyqtgraph 0.14.0",
-  "variant": "min/max pyramid",
+  "variant": "min/max pyramid, bins of a pixel",
   "args": {
     "samples": 10000000.0,
     "channels": 3,
@@ -11,28 +11,29 @@
     "out": "results/pyqtgraph-pyramid-overlay.json",
     "size": "1600x900",
     "pyramid": true,
+    "no_rebin": false,
     "region_items": false
   },
   "memory": {
     "data_only": {
-      "rss_mb": 322.5,
-      "private_mb": 1027.0,
-      "peak_rss_mb": 551.3
+      "rss_mb": 322.7,
+      "private_mb": 1027.4,
+      "peak_rss_mb": 551.6
     },
     "first_frame": {
-      "rss_mb": 423.8,
-      "private_mb": 1111.2,
-      "peak_rss_mb": 551.3
+      "rss_mb": 423.3,
+      "private_mb": 1110.8,
+      "peak_rss_mb": 551.6
     },
     "after_bench": {
-      "rss_mb": 427.9,
-      "private_mb": 1112.9,
-      "peak_rss_mb": 551.3
+      "rss_mb": 427.2,
+      "private_mb": 1112.3,
+      "peak_rss_mb": 551.6
     },
-    "max_rss_during_bench_mb": 427.9
+    "max_rss_during_bench_mb": 427.2
   },
-  "gpu_mb_before": 3786.0,
-  "first_frame_s": 0.568,
+  "gpu_mb_before": 4115.0,
+  "first_frame_s": 0.586,
   "environment": {
     "python": "3.14.10",
     "platform": "Windows-11-10.0.26300-SP0",
@@ -49,79 +50,79 @@
     "overview_pan": {
       "label": "pan, 80 % of the recording in view",
       "n": 60,
-      "median_ms": 11.45,
-      "p95_ms": 11.81,
-      "max_ms": 12.16,
-      "fps_at_median": 87.3
+      "median_ms": 11.58,
+      "p95_ms": 12.02,
+      "max_ms": 12.73,
+      "fps_at_median": 86.4
     },
     "zoom": {
       "label": "zoom from the whole recording to 1 s and back",
       "n": 120,
-      "median_ms": 7.15,
-      "p95_ms": 11.22,
-      "max_ms": 20.38,
-      "fps_at_median": 139.8
+      "median_ms": 8.88,
+      "p95_ms": 11.98,
+      "max_ms": 20.65,
+      "fps_at_median": 112.6
     },
     "minutes_pan": {
       "label": "pan, 10 min in view",
       "n": 60,
-      "median_ms": 8.26,
-      "p95_ms": 8.56,
-      "max_ms": 9.33,
-      "fps_at_median": 121.1
+      "median_ms": 10.1,
+      "p95_ms": 11.03,
+      "max_ms": 11.52,
+      "fps_at_median": 99.0
     },
     "seconds_pan": {
       "label": "pan, 10 s in view",
       "n": 60,
-      "median_ms": 6.51,
-      "p95_ms": 7.14,
-      "max_ms": 7.48,
-      "fps_at_median": 153.5
+      "median_ms": 7.62,
+      "p95_ms": 10.71,
+      "max_ms": 10.92,
+      "fps_at_median": 131.3
     },
     "deep_pan": {
       "label": "pan, 50 ms in view near the end",
       "n": 60,
-      "median_ms": 5.08,
-      "p95_ms": 5.83,
-      "max_ms": 6.68,
-      "fps_at_median": 196.9
+      "median_ms": 5.24,
+      "p95_ms": 5.85,
+      "max_ms": 6.85,
+      "fps_at_median": 190.8
     }
   },
   "edits": {
     "add_interval": {
       "label": "Shift + drag adds one interval (20 times)",
       "n": 20,
-      "median_ms": 4.42,
-      "p95_ms": 5.65,
-      "max_ms": 5.7,
-      "fps_at_median": 226.3
+      "median_ms": 4.85,
+      "p95_ms": 6.24,
+      "max_ms": 6.59,
+      "fps_at_median": 206.1
     },
     "remove_interval": {
       "label": "double click removes one (20 times)",
       "n": 20,
-      "median_ms": 3.9,
-      "p95_ms": 5.85,
-      "max_ms": 6.21,
-      "fps_at_median": 256.4
+      "median_ms": 4.47,
+      "p95_ms": 6.33,
+      "max_ms": 6.99,
+      "fps_at_median": 223.9
     },
     "pan_200_intervals": {
       "label": "overview pan with 200 intervals drawn",
       "n": 60,
-      "median_ms": 14.23,
-      "p95_ms": 14.75,
-      "max_ms": 15.0,
-      "fps_at_median": 70.3
+      "median_ms": 14.62,
+      "p95_ms": 15.81,
+      "max_ms": 16.33,
+      "fps_at_median": 68.4
     }
   },
-  "set_200_intervals_ms": 7.3,
+  "set_200_intervals_ms": 8.2,
   "paint": {
     "paint_event": {
       "n": 484,
-      "median_ms": 5.7,
-      "p95_ms": 12.55,
-      "max_ms": 19.24,
-      "fps_at_median": 175.6
+      "median_ms": 7.04,
+      "p95_ms": 13.07,
+      "max_ms": 19.55,
+      "fps_at_median": 142.1
     }
   },
-  "gpu_mb_delta": 5.0
+  "gpu_mb_delta": 117.0
 }

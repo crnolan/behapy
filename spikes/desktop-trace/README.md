@@ -39,7 +39,9 @@ python trace_vispy.py --naive         # VisPy's own Line visual with float32 tim
 Other options: `--overlay` (all channels in one plot, as the
 dashboard draws them), `--intervals N` (rejected intervals at the start,
 default 20), `--samples`, `--channels`, `--fs`, `--size`,
-`--region-items` (pyqtgraph: one `LinearRegionItem` per interval) and
+`--region-items` (pyqtgraph: one `LinearRegionItem` per interval),
+`--no-rebin` (pyqtgraph: the pyramid drawn block by block, the first
+version, which aliases; see below) and
 `--no-lod` (VisPy: draw every sample in view).
 
 `--bench` steps through a scripted sequence of views, prints the frame
@@ -55,6 +57,8 @@ the wait for the screen.
   frame timing and memory, shared by both windows.
 - `trace_pyqtgraph.py`, `trace_vispy.py`: the two windows.
 - `summarise_results.py`: the tables below, from `results/`.
+- `envelope_check.py`: measures the aliasing of each way of drawing
+  against drawing every sample, without a window.
 - `results/`: the JSON of the runs reported below, and the three
   windows 50 ms wide near the end of the recording
   (`deep-zoom-*.png`).
@@ -77,13 +81,15 @@ intervals drawn.
 | run | overview pan | zoom | 10 min pan | 10 s pan | 50 ms pan | add interval | remove interval | 200 intervals |
 |---|---|---|---|---|---|---|---|---|
 | pyqtgraph, stock | 48.7 (52) | 20.9 (44) | 25.7 (26) | 12.2 (13) | 8.6 (9) | 13.3 (16) | 12.1 (16) | 52.2 (54) |
-| pyqtgraph, pyramid | 14.0 (15) | 10.3 (14) | 10.8 (12) | 9.6 (11) | 8.5 (10) | 4.8 (8) | 4.4 (7) | 17.7 (18) |
+| pyqtgraph, pyramid in bins of a pixel | 13.7 (15) | 11.5 (15) | 12.9 (14) | 10.4 (11) | 8.1 (9) | 5.1 (7) | 4.8 (6) | 16.9 (17) |
+| pyqtgraph, pyramid block by block (first version) | 14.0 (15) | 10.3 (14) | 10.8 (12) | 9.6 (11) | 8.5 (10) | 4.8 (8) | 4.4 (7) | 17.7 (18) |
 | pyqtgraph, stock, `LinearRegionItem` per interval | 58.3 (61) | 27.2 (52) | 31.9 (33) | 18.1 (19) | 14.8 (16) | 49.0 (78) | 46.0 (75) | 120.2 (123) |
 | VisPy, pyramid | 18.6 (22) | 20.0 (24) | 21.8 (25) | 19.9 (27) | 16.6 (19) | 20.2 (22) | 20.7 (23) | 20.1 (24) |
 | VisPy, every sample (`--no-lod`) | 65.1 (69) | 20.4 (53) | 21.5 (26) | 19.9 (25) | 17.6 (20) | 22.4 (28) | 22.1 (29) | 65.9 (70) |
 | VisPy, own Line visual (`--naive`) | 55.6 (61) | 21.1 (47) | 21.5 (31) | 20.4 (32) | 28.5 (34) | 26.9 (30) | 28.7 (31) | 48.2 (53) |
 | one plot (`--overlay`): pyqtgraph, stock | 46.9 (48) | 19.0 (43) | 24.4 (25) | 8.7 (9) | 5.4 (9) | 13.7 (17) | 12.8 (17) | 49.4 (50) |
-| one plot: pyqtgraph, pyramid | 11.4 (12) | 7.2 (11) | 8.3 (9) | 6.5 (7) | 5.1 (6) | 4.4 (6) | 3.9 (6) | 14.2 (15) |
+| one plot: pyqtgraph, pyramid in bins of a pixel | 11.6 (12) | 8.9 (12) | 10.1 (11) | 7.6 (11) | 5.2 (6) | 4.8 (6) | 4.5 (6) | 14.6 (16) |
+| one plot: pyqtgraph, pyramid block by block | 11.4 (12) | 7.2 (11) | 8.3 (9) | 6.5 (7) | 5.1 (6) | 4.4 (6) | 3.9 (6) | 14.2 (15) |
 | one plot: VisPy, pyramid | 11.6 (13) | 11.1 (13) | 12.4 (14) | 12.0 (13) | 10.2 (11) | 8.2 (8) | 8.4 (10) | 11.7 (12) |
 
 Memory of the process (working set, MiB). The three channels are 240 MiB
@@ -93,7 +99,7 @@ window with 10,000 samples, so it is the cost of the toolkit itself.
 | run | data only | added by the plot | most during the bench | first frame after (s) |
 |---|---|---|---|---|
 | pyqtgraph, stock | 322 | 115 | 443 | 0.75 |
-| pyqtgraph, pyramid | 322 | 102 | 429 | 0.62 |
+| pyqtgraph, pyramid | 322 | 102 | 429 | 0.68 |
 | VisPy, pyramid | 314 | 358 | 688 | 3.02 |
 | VisPy, every sample | 314 | 295 | 611 | 2.72 |
 | VisPy, own Line visual | 314 | 601 | 922 | 3.15 |
@@ -120,11 +126,11 @@ the view, and a double click removes it.
    works out the minima and maxima of every sample in view on each frame:
    49 ms (20 frames a second) with 80 % of the recording in view, 26 ms
    with 10 minutes. Zoomed in it is fast (9 to 12 ms).
-2. **A min/max pyramid fixes it, in about 50 lines.** Computed once (8, 64,
-   512, ... samples per block, about 70 MiB for the three channels), the
-   level with at most two blocks per pixel is drawn: every view then takes
-   9 to 14 ms, inside the 60 Hz frame and close to 120 Hz, and memory is
-   lower than stock (stock pyqtgraph needs a float64 time array).
+2. **A min/max pyramid fixes it, in about 60 lines.** Computed once (8, 64,
+   512, ... samples per block, about 70 MiB for the three channels), and
+   drawn in bins of a pixel (next section): every view then takes 8 to
+   13 ms, inside the 60 Hz frame and close to 120 Hz, and memory is lower
+   than stock (stock pyqtgraph needs a float64 time array).
 3. **Intervals need one item per plot, not one item each.** A
    `LinearRegionItem` per interval costs pyqtgraph two `InfiniteLine`s whose
    bounds are worked out on every frame: with 200 intervals a frame takes
@@ -172,14 +178,45 @@ the view, and a double click removes it.
    `PlotDataItem` before it is added to a plot; setting it on the
    `PlotItem` works.
 
-## Recommendation
+## Pyramid aliasing
+
+The first version of the pyramid drew the finest level with at most two
+blocks per pixel, block by block. Just after the view zooms out past a
+level, that level's blocks are up to 4 pixels wide (the levels are 8
+times apart), and the line from one block's minimum to the next block's
+maximum turns the filled band of the trace into a comb
+(`results/aliasing-blocks.png`, at 1025 samples per pixel). Chris saw it
+in the trial window.
+
+The fix draws one (max, min) pair per bin, each bin a whole number of
+blocks of the coarsest level whose blocks are no wider than a pixel, so
+that a bin is between half a pixel and a pixel wide
+(`results/aliasing-fixed.png`). The bins are aligned to the data, not to
+the screen, so they do not shimmer as the view pans. It costs about 1 ms
+a frame more (table above), and `envelope_check.py` measures it: for 300
+zoom levels from 3 to 5,900 samples per pixel, how much of each pixel
+column's ink differs from drawing every sample, allowing a shift of one
+column.
+
+| drawing | zoom levels where more than 5 % of columns are off by more than 1 px | worst zoom level |
+|---|---|---|
+| stock pyqtgraph (peak downsampling) | 0 % | none |
+| pyramid, block by block (first version) | 18 % | 36 % of columns off, at 1025 samples per pixel |
+| pyramid in bins of a pixel | 0 % | none |
+
+The VisPy window still draws its pyramid block by block; it would need
+the same fix.
+
+## Recommendation (accepted by Chris, 8 December 2026)
 
 pyqtgraph (option B of the plan), with the raw-trace view drawing from a
-min/max pyramid and all intervals of a plot in one item. On this machine
+min/max pyramid in bins of a pixel, and all intervals of a plot in one
+item. On this machine
 it is smooth at every zoom with three channels of 10 million samples,
 adds under a third of the memory VisPy adds, starts in under a second,
-and needs about 80 lines beyond stock pyqtgraph (`trace_pyqtgraph.py` is
-368 lines, `trace_vispy.py` 512 for the same window). VisPy (option G) is
+and needs about 90 lines beyond stock pyqtgraph (`trace_pyqtgraph.py` is
+400 lines with both pyramid versions, `trace_vispy.py` 512 for the same
+window). VisPy (option G) is
 slower here in every sequence with three plots, because its per-frame
 Python cost is higher than pyqtgraph's whole frame once pyqtgraph has the
 pyramid; and it needs the same pyramid anyway. Keep the `TraceView`
