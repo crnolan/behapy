@@ -743,8 +743,9 @@ class Dataset:
 
         The file is ``<stem>_rejected-intervals.csv`` in
         ``derivatives/preprocess/sub-<subject>/ses-<session>/``, with the
-        columns ``start_time`` and ``end_time``. An existing file is
-        replaced.
+        columns ``start_time`` and ``end_time`` and one row per interval,
+        sorted, so that the same intervals give the same file. An
+        existing file is replaced.
 
         Args:
             rec: The recording.
@@ -759,7 +760,7 @@ class Dataset:
         fn = self.rejections_path(rec)
         intervals.merge_overlaps()
         df = pd.DataFrame.from_records(
-            [(b[0], b[1]) for b in list(intervals)], columns=["start_time", "end_time"]
+            [(b[0], b[1]) for b in sorted(intervals)], columns=["start_time", "end_time"]
         )
         fn.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(fn, index=False, lineterminator="\n")
