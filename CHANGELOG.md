@@ -345,6 +345,14 @@ preprocess again under a new derivative name.
   `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
   writes a script that gives the same tables to the last bit.
+- `behapy.workbench.panels` says what a preview of a normalised
+  recording draws, for the dashboard and the desktop app alike: the
+  panels and their curves (`panel_curves`), the panels a method fills
+  (`panels_for`), the marks of a joint fit (`joint_marks`, moved from
+  `behapy.visuals`, which still has the name) and how each kind of mark
+  is drawn and named (`MARK_STYLES`). The dashboard draws from it.
+- `RecordingEditor.refresh_trace()` makes the trace again when the
+  downsampling factor of the project has changed.
 
 ### Known defects that stay
 
