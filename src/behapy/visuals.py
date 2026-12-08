@@ -44,6 +44,13 @@ from . import fp
 from .config import PreprocessConfig
 from .containers import Preprocessed, Raw
 from .dataset import Dataset, RecordingId
+from .workbench import panels as _panels
+from .workbench.panels import (
+    FIT_MARKS,
+    MARK_STYLES,
+    TRACE_MARKS,
+    joint_marks,
+)
 
 hv.extension("bokeh")
 pn.extension("tabulator", loading_spinner="dots")
@@ -81,33 +88,12 @@ TRACE_F = hv.Dimension("trace_F", label="trace F")
 _AXIS_LABELS = {"xlabel": TIME.label, "ylabel": "F"}
 
 # The panels of a normalised recording, top to bottom: the dimension of
-# its axis, and the quantities that it draws. A panel without a curve is
-# left out.
-PANELS = (
-    (hv.Dimension("F", label="F"),
-     ("raw", "baseline", "control_raw", "control_baseline", "lowpass")),
-    (hv.Dimension("highpass", label="High-pass F"), ("highpass",)),
-    (hv.Dimension("control_ratio", label="Control ratio"), ("control_ratio",)),
-    (hv.Dimension("dff", label="dF/F"), ("dff",)),
-    (hv.Dimension("z", label="z"), ("z",)),
+# its axis, and the quantities that it draws (behapy.workbench.panels,
+# which the desktop app draws from too). A panel without a curve is left
+# out.
+PANELS = tuple(
+    (hv.Dimension(p.name, label=p.label), p.quantities) for p in _panels.PANELS
 )
-# The panels that show what a joint fit found: that of the raw signal and
-# that of dF/F.
-_MARKED_PANELS = ("F", "dff")
-
-# How a quantity is named in a legend, and the quantities drawn dashed.
-_QUANTITY_LABELS = {
-    "raw": "raw",
-    "baseline": "baseline",
-    "control_raw": "raw",
-    "control_baseline": "baseline",
-    "lowpass": "low-pass",
-    "highpass": "high-pass",
-    "control_ratio": "control ratio",
-    "dff": "dF/F",
-    "z": "z",
-}
-_DASHED = ("baseline", "control_baseline", "lowpass")
 
 
 def raw_curve(raw: Raw, channel: str, time: hv.Dimension = TIME) -> hv.Curve:
@@ -126,82 +112,29 @@ def quantity_curve(
 ) -> hv.Curve | None:
     """The curve of one quantity of one signal; None if the signal has none.
 
-    ``z`` is ``Preprocessed.z``; every other quantity is a stored column.
-    The quantities of the control (``control_raw``,
-    ``control_baseline``) are named and coloured by the control channel.
+    It draws ``behapy.workbench.panels.quantity_curve``: ``z`` is
+    ``Preprocessed.z``; every other quantity is a stored column. The
+    quantities of the control (``control_raw``, ``control_baseline``) are
+    named and coloured by the control channel.
     """
-    if quantity == "z":
-        series = pre.z(signal)
-    else:
-        frame = pre[signal]
-        if quantity not in frame:
-            return None
-        series = frame[quantity]
-    channel = signal
-    label = f"{signal} {_QUANTITY_LABELS[quantity]}"
-    if quantity.startswith("control_") and quantity != "control_ratio":
-        channel = pre.references.get(signal) or signal
-        label = f"{channel} {_QUANTITY_LABELS[quantity]} (control of {signal})"
+    curve = _panels.quantity_curve(pre, signal, quantity)
+    if curve is None:
+        return None
     return hv.Curve(
-        (fp.index_seconds(series.index), series.to_numpy()),
+        (curve.time, curve.values),
         kdims=[time],
         vdims=[vdim],
-        label=label,
+        label=curve.label,
     ).opts(
-        color=channel_color(channel),
-        line_dash="dashed" if quantity in _DASHED else "solid",
+        color=channel_color(curve.channel),
+        line_dash="dashed" if curve.dashed else "solid",
     )
 
 
-def joint_marks(fit: dict) -> dict | None:
-    """What the dashboard draws of the fit record of a signal.
+# joint_marks, MARK_STYLES, TRACE_MARKS and FIT_MARKS are those of
+# behapy.workbench.panels: the marks, how each kind is drawn and what the
+# legends call it.
 
-    Args:
-        fit: The fit record of one signal (``Preprocessed.fits[signal]``).
-
-    Returns:
-        None when the method is not ``joint``. Otherwise a dict:
-        ``reference``, ``(start, end)`` in s of the reference segment of
-        the fit (``diagnostics.reference``), or None; ``transitions``,
-        the ``(start, end)`` of each detected transition; ``gap_steps``
-        and ``instrument_steps``, the time of each step
-        (``diagnostics.steps``).
-    """
-    if fit.get("method") != "joint":
-        return None
-    diagnostics = fit.get("diagnostics") or {}
-    steps = diagnostics.get("steps") or {}
-    reference = diagnostics.get("reference") or {}
-    start, end = reference.get("start"), reference.get("end")
-    return {
-        "reference": (start, end) if start is not None and end is not None else None,
-        "transitions": [(t["start"], t["end"]) for t in steps.get("transitions", [])],
-        "gap_steps": [s["time"] for s in steps.get("gap_steps", [])],
-        "instrument_steps": [s["time"] for s in steps.get("instrument_steps", [])],
-    }
-
-
-# How each kind of mark is drawn, by the group of its element, and what
-# the legends call it. The trace draws the first three; the plots of a
-# joint fit draw the other four.
-MARK_STYLES = {
-    "Rejected": {"line": False, "color": "pink", "alpha": 0.6,
-                 "label": "rejected interval"},
-    "Window": {"line": False, "color": "green", "alpha": 0.15,
-               "label": "reference window set for this recording"},
-    "Steps": {"line": True, "color": "red", "dash": "dashed",
-              "label": "fixed step set for this recording"},
-    "Reference": {"line": False, "color": "green", "alpha": 0.15,
-                  "label": "reference segment: its level is dF/F = 0"},
-    "Transitions": {"line": False, "color": "orange", "alpha": 0.3,
-                    "label": "transition: a change of the sensor level that the fit found"},
-    "Instrument_steps": {"line": True, "color": "red", "dash": "dotted",
-                         "label": "fixed step that the fit used"},
-    "Gap_steps": {"line": True, "color": "gray", "dash": "dotted",
-                  "label": "free step that the fit gave a rejected gap"},
-}
-TRACE_MARKS = ("Rejected", "Window", "Steps")
-FIT_MARKS = ("Reference", "Transitions", "Instrument_steps", "Gap_steps")
 
 _DASH_ARRAYS = {"dashed": "4,2", "dotted": "1.5,2"}
 
@@ -285,13 +218,8 @@ _CURVE_OPTS = opts.Curve(
 )
 
 # The quantities that each method stores besides raw, control_raw and dff
-# (behapy.fp.normalise); a test checks them against what it stores.
-METHOD_QUANTITIES = {
-    "joint": ("baseline", "control_baseline", "control_ratio"),
-    "sequential": ("baseline", "control_baseline"),
-    "debleach": ("baseline",),
-    "detrend": ("highpass", "lowpass"),
-}
+# (behapy.fp.normalise)
+METHOD_QUANTITIES = _panels.METHOD_QUANTITIES
 
 
 def empty_layout(methods=None, xlim=None, time: hv.Dimension = TIME) -> hv.Layout:
@@ -303,14 +231,9 @@ def empty_layout(methods=None, xlim=None, time: hv.Dimension = TIME) -> hv.Layou
         xlim: The time axis, ``(start, end)`` in s; None: unset.
         time: The dimension of the time axis.
     """
-    if methods is None or any(m not in METHOD_QUANTITIES for m in methods):
-        quantities = {q for _, panel in PANELS for q in panel}
-    else:
-        quantities = {"raw", "dff", "z"}.union(*(METHOD_QUANTITIES[m] for m in methods))
     plots = [
-        hv.Overlay([hv.Curve([], time, vdim)]).opts(_CURVE_OPTS)
-        for vdim, panel in PANELS
-        if quantities.intersection(panel)
+        hv.Overlay([hv.Curve([], time, hv.Dimension(p.name, label=p.label))]).opts(_CURVE_OPTS)
+        for p in _panels.panels_for(methods)
     ]
     if xlim is not None:
         plots = [plot.opts(opts.Curve(xlim=xlim)) for plot in plots]
@@ -336,7 +259,7 @@ def normalised_layout(pre: Preprocessed | None, time: hv.Dimension = TIME) -> hv
                     elements.append(curve)
         if not elements:
             continue
-        if vdim.name in _MARKED_PANELS:
+        if vdim.name in _panels.MARKED_PANELS:
             for signal in pre.signals:
                 marks = joint_marks(pre.fits.get(signal, {}))
                 if marks is not None:

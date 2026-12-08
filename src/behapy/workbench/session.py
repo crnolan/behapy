@@ -292,11 +292,20 @@ class RecordingEditor:
         except ValueError:
             return self.dataset.load_config().downsample_factor
 
-    def _refresh_trace(self) -> None:
+    def refresh_trace(self) -> bool:
+        """Make ``trace`` again if the downsampling factor of the
+        recording's config has changed, as after a change of the config
+        of the project.
+
+        Returns:
+            Whether ``trace`` was made again.
+        """
         factor = self._downsample_factor()
-        if factor != self._factor:
-            self._factor = factor
-            self.trace = fp.downsample(self.raw, factor)
+        if factor == self._factor:
+            return False
+        self._factor = factor
+        self.trace = fp.downsample(self.raw, factor)
+        return True
 
     @property
     def intervals(self) -> IntervalTree:
@@ -568,7 +577,7 @@ class RecordingEditor:
         if self.marks != before:
             self._undo.append(before)
             self._redo.clear()
-        self._refresh_trace()
+        self.refresh_trace()
         return self.settings
 
     # -- the preview
@@ -585,7 +594,7 @@ class RecordingEditor:
             ValueError: As ``Dataset.normalise``.
         """
         pre = self.dataset.normalise(self.recording, intervals=self.intervals)
-        self._refresh_trace()
+        self.refresh_trace()
         return pre
 
 

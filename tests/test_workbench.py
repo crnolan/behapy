@@ -49,6 +49,7 @@ from behapy.workbench import (
     TemplateRecipe,
     preprocess_recordings,
 )
+from behapy.workbench import panels
 from behapy.workbench import session as session_module
 
 SRC = Path(behapy.__file__).parent
@@ -377,6 +378,15 @@ class EditorTests(_TempRoot):
         editor.update_settings({"joint": {"fixed_steps": [12.0]}})
         self.assertTrue(editor.undo())
         self.assertEqual(self.dataset.load_overrides(REC), {"downsample_factor": 2})
+
+    def test_a_change_of_the_project_factor_is_taken_by_refresh_trace(self):
+        editor = self.editor
+        self.assertFalse(editor.refresh_trace())
+        config = self.dataset.load_config()
+        self.dataset.save_config(config.with_overrides({"downsample_factor": 3}))
+        self.assertTrue(editor.refresh_trace())
+        self.assertEqual(editor.trace.fs, FS / 3)
+        self.assertFalse(editor.refresh_trace())
 
     def test_event_bounds(self):
         editor = self.editor
@@ -798,6 +808,70 @@ class RecipeTests(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------
+# What a preview draws
+
+
+class PanelsTests(_TempRoot):
+    def test_the_panels_of_each_method(self):
+        self.assertEqual(panels.panels_for(None), panels.PANELS)
+        self.assertEqual(panels.panels_for(["nope"]), panels.PANELS)
+        names = lambda methods: [p.name for p in panels.panels_for(methods)]
+        self.assertEqual(names(["sequential"]), ["F", "dff", "z"])
+        self.assertEqual(names(["joint"]), ["F", "control_ratio", "dff", "z"])
+        self.assertEqual(names(["detrend"]), ["F", "highpass", "dff", "z"])
+        self.assertEqual(names(["debleach", "joint"]), ["F", "control_ratio", "dff", "z"])
+
+    def test_the_curves_of_a_preview(self):
+        dataset = _project(self.root)
+        pre = dataset.normalise(REC)
+        found = panels.panel_curves(pre)
+        self.assertEqual([p.name for p, _ in found], [p.name for p in panels.panels_for(["sequential"])])
+        (f_panel, f_curves), (_, dff_curves), (_, z_curves) = found
+        self.assertEqual(
+            [(c.quantity, c.channel, c.label, c.dashed) for c in f_curves],
+            [
+                ("raw", "sig", "sig raw", False),
+                ("baseline", "sig", "sig baseline", True),
+                ("control_raw", "ctl", "ctl raw (control of sig)", False),
+                ("control_baseline", "ctl", "ctl baseline (control of sig)", True),
+            ],
+        )
+        (dff,) = dff_curves
+        np.testing.assert_array_equal(dff.values, pre["sig"]["dff"].to_numpy())
+        np.testing.assert_array_equal(dff.time, fp.index_seconds(pre.data.index))
+        (z,) = z_curves
+        np.testing.assert_array_equal(z.values, pre.z("sig").to_numpy())
+        self.assertIsNone(panels.joint_marks(pre.fits["sig"]))
+
+    def test_the_marks_of_a_joint_fit(self):
+        fit = {
+            "method": "joint",
+            "diagnostics": {
+                "reference": {"start": 10.0, "end": 130.0},
+                "steps": {
+                    "transitions": [{"start": 50.0, "end": 52.0}],
+                    "gap_steps": [{"time": 70.0}],
+                    "instrument_steps": [{"time": 90.0}, {"time": 95.0}],
+                },
+            },
+        }
+        self.assertEqual(
+            panels.joint_marks(fit),
+            {
+                "reference": (10.0, 130.0),
+                "transitions": [(50.0, 52.0)],
+                "gap_steps": [70.0],
+                "instrument_steps": [90.0, 95.0],
+            },
+        )
+        self.assertEqual(
+            panels.joint_marks({"method": "joint", "diagnostics": {}}),
+            {"reference": None, "transitions": [], "gap_steps": [], "instrument_steps": []},
+        )
+        self.assertEqual(set(panels.MARK_STYLES), set(panels.TRACE_MARKS + panels.FIT_MARKS))
+
+
+# ----------------------------------------------------------------------
 # The rules of the layer
 
 
@@ -819,10 +893,11 @@ def _defined(trees) -> set:
     return {n for n in names if _private(n)}
 
 
-def _core_names_used(tree, package: str, own: set) -> list:
+def _core_names_used(tree, package: str, own: set, layer: str = "behapy.workbench") -> list:
     """Uses of names of the core that are not public: imports of private
     modules or names, names missing from a module's ``__all__``, and
-    private attributes that the workbench does not define."""
+    private attributes that the layer does not define. The modules of
+    ``layer`` itself are not checked."""
     import importlib
     import importlib.util
 
@@ -833,7 +908,7 @@ def _core_names_used(tree, package: str, own: set) -> list:
             if node.level:
                 parts = package.split(".")[: -node.level]
                 module = ".".join(parts + ([module] if module else []))
-            if not module.startswith("behapy") or module.startswith("behapy.workbench"):
+            if not module.startswith("behapy") or module.startswith(layer):
                 continue
             if any(_private(part) for part in module.split(".")):
                 found.append(module)
@@ -900,7 +975,9 @@ class LayerTests(unittest.TestCase):
             name: _core_names_used(tree, f"behapy.workbench.{name[:-3]}", own)
             for name, tree in self.trees.items()
         }
-        self.assertEqual(set(found), {"__init__.py", "jobs.py", "recipes.py", "session.py"})
+        self.assertEqual(
+            set(found), {"__init__.py", "jobs.py", "panels.py", "recipes.py", "session.py"}
+        )
         self.assertEqual({k: v for k, v in found.items() if v}, {})
 
     def test_no_file_but_through_the_dataset(self):
