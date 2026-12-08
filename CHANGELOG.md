@@ -91,7 +91,8 @@ preprocess again under a new derivative name.
   `<table>.parquet`, the script that makes them as `script.py`, and
   `analysis.json`, which holds the recipe and, for each recording of the
   source, the config it was preprocessed with and a SHA-256 of its files
-  and its events file. `load_analysis(name)` returns an `Analysis`,
+  and its events file. `load_analysis(name)` returns an `Analysis`
+  (`tables=False` reads all but the tables),
   `analyses()` lists them, and `analysis_is_stale(name)` gives the
   recordings whose data changed since, or that were added or taken out.
   `derivatives()` does not list an analysis, and `preprocess` refuses
@@ -360,11 +361,16 @@ preprocess again under a new derivative name.
   `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
   writes a script that gives the same tables to the last bit.
-  `save(derivative, result, name)` saves the tables as an analysis of
-  the project with the recipe and a script that finds the project from
+  `save_analysis(derivative, result, name)` saves the tables as an
+  analysis of the project with the recipe and a script that finds the project from
   its own path, so that it still runs when the project moves.
   `recipe_to_dict` and `recipe_from_dict` give a recipe as JSON holds
   it, and back, without loss.
+- `behapy.workbench.summaries` makes what the views of event extraction
+  draw, as frames: the events per recording and type, the mean and
+  standard error of the traces per type, the traces of one type one row
+  per event, the mean trace per recording, and the templates of one type
+  one row per recording or group.
 - `behapy.workbench.panels` says what a preview of a normalised
   recording draws, for the dashboard and the desktop app alike: the
   panels and their curves (`panel_curves`), the panels a method fills
@@ -376,9 +382,11 @@ preprocess again under a new derivative name.
 
 ### The desktop app (preprocessing)
 
-- `python -m behapy.desktop [root]` opens the preprocessing window, a Qt
-  (PySide6) window on the workbench that needs PySide6 and pyqtgraph.
-  It does what the dashboard does, on the same files: the table of the
+- `python -m behapy.desktop [root]` opens the desktop app, a Qt
+  (PySide6) window on the workbench that needs PySide6 and pyqtgraph,
+  with a tab for preprocessing and one for event extraction on the same
+  project. The preprocessing tab does what the dashboard does, on the
+  same files: the table of the
   recordings with what each has for preprocessing (rejections file and
   intervals, settings, a problem with its config, and the method of each
   signal stored in the chosen derivative); the raw trace of the open
@@ -402,6 +410,27 @@ preprocess again under a new derivative name.
   that a recording of millions of samples pans and zooms smoothly and
   does not alias; every sample is drawn once the view holds fewer than
   twice its pixels.
+
+### The desktop app (event extraction)
+
+- The event extraction tab runs the recipes of the workbench on a
+  derivative: the data (the derivative, the signal, dF/F or z, and the
+  error of `Derivative.dff` when the recordings were normalised with
+  different methods, with the choice to analyse them together); the
+  events recipe, its steps made in forms and the events per recording
+  and type after them (a step that fails says why); the event-related
+  traces, shown as the mean and standard error per type, as a heat map
+  of the traces of one type, or as the mean per recording; and the
+  templates with the scales of the events, shown per type with the
+  template of each recording or group, the events placed and skipped,
+  the scales and their distribution, and what the fit used. A run takes
+  place in a worker process, with progress and cancel.
+- A result is saved as an analysis of the project (`derivatives/<name>/`)
+  or exported into a folder as parquet or CSV with `recipe.json` and a
+  script that writes the tables there again. The saved analyses are
+  listed, each marked stale with the recordings that changed since, and
+  one can be opened again: its tables in the views and its recipe in the
+  forms.
 
 ### Known defects that stay
 

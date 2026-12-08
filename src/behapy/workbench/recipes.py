@@ -19,8 +19,9 @@ last bit.
 
 ``tables(result)`` gives the outputs of a recipe as frames by name: the
 script writes each to ``<name>.parquet`` in its output folder.
-``save(derivative, result, name)`` saves them as an analysis of the
-project (``Dataset.save_analysis``), with the recipe and its script.
+``save_analysis(derivative, result, name)`` saves them as an
+analysis of the project (``Dataset.save_analysis``), with the recipe
+and its script.
 
 ``recipe_to_dict`` and ``recipe_from_dict`` give a recipe as a value
 that JSON holds, and back: the form in which an analysis keeps it.
@@ -346,7 +347,8 @@ class _Script:
                 ``tables`` as ``<name>.parquet``, or None for a script
                 that writes nothing.
             analysis: The name of an analysis, for the script that
-                ``save`` keeps as ``derivatives/<analysis>/script.py``:
+                ``save_analysis`` keeps as
+                ``derivatives/<analysis>/script.py``:
                 it finds the project from its own path, two folders up,
                 and writes the tables beside itself, so that it still
                 runs when the project is moved. Not with ``output``.
@@ -387,7 +389,8 @@ class _Script:
                 lines.append(f'{expression}.to_parquet(OUTPUT / "{name}.parquet")')
         return "\n".join(lines) + "\n"
 
-    def save(self, derivative: Derivative, result, name: str, *, overwrite: bool = False):
+    def save_analysis(self, derivative: Derivative, result, name: str, *,
+                      overwrite: bool = False):
         """Save a result of ``run`` as an analysis of the project.
 
         ``Dataset.save_analysis`` writes ``derivatives/<name>/``: the

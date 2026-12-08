@@ -1469,6 +1469,10 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(analysis.name, "ana")
         self.assertEqual(analysis.source, "dff")
         self.assertEqual(sorted(analysis.tables), ["erts", "n_events"])
+        self.assertEqual(analysis.table_names, ["erts", "n_events"])
+        bare_record = self.dataset.load_analysis("ana", tables=False)
+        self.assertEqual((bare_record.tables, bare_record.table_names), ({}, ["erts", "n_events"]))
+        self.assertEqual(bare_record.recipe, recipe)
         for name, frame in self.tables.items():
             pd.testing.assert_frame_equal(analysis.tables[name], frame, check_exact=True)
         self.assertEqual(analysis.recipe, recipe)

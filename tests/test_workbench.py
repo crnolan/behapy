@@ -51,7 +51,7 @@ from behapy.workbench import (
     recipe_from_dict,
     recipe_to_dict,
 )
-from behapy.workbench import panels
+from behapy.workbench import panels, summaries
 from behapy.workbench import session as session_module
 
 SRC = Path(behapy.__file__).parent
@@ -831,7 +831,7 @@ class RecipeTests(unittest.TestCase):
         for name in ("events", "erts_per_type", "group_bspline"):
             recipe = RECIPES[name]
             result = recipe.run(self.pre)
-            folder = recipe.save(self.pre, result, f"saved_{name}")
+            folder = recipe.save_analysis(self.pre, result, f"saved_{name}")
             self.addCleanup(__import__("shutil").rmtree, folder, True)
             saved[name] = recipe.tables(result)
             analysis = dataset.load_analysis(f"saved_{name}")
@@ -843,9 +843,9 @@ class RecipeTests(unittest.TestCase):
                 pd.testing.assert_frame_equal(analysis.tables[table], frame, check_exact=True)
             self.assertEqual(dataset.analysis_is_stale(f"saved_{name}"), [])
             with self.assertRaises(FileExistsError):
-                recipe.save(self.pre, result, f"saved_{name}")
+                recipe.save_analysis(self.pre, result, f"saved_{name}")
         with self.assertRaisesRegex(ValueError, "whole derivative"):
-            RECIPES["erts"].save(
+            RECIPES["erts"].save_analysis(
                 dataset.derivative("d", subject="s1"), None, "saved_part"
             )
         self.assertNotIn("saved_part", dataset.analyses())
@@ -916,6 +916,92 @@ class RecipeTests(unittest.TestCase):
 
 # ----------------------------------------------------------------------
 # What a preview draws
+
+
+class SummariesTests(unittest.TestCase):
+    """What the views of event extraction draw, against pandas by hand."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp()
+        dataset = _project(cls.root, (REC, REC2))
+        logging.disable(logging.WARNING)
+        try:
+            preprocess_recordings(dataset, name="d")
+        finally:
+            logging.disable(logging.NOTSET)
+        cls.pre = dataset.derivative("d")
+        cls.events = EVENTS.run(cls.pre)
+        cls.erts = RECIPES["erts_per_type"].run(cls.pre)
+
+    @classmethod
+    def tearDownClass(cls):
+        __import__("shutil").rmtree(cls.root, True)
+
+    def test_event_counts(self):
+        counts = summaries.event_counts(self.events)
+        self.assertEqual(counts.index.names, list(RecordingId.LEVELS))
+        self.assertEqual(list(counts.columns), sorted(set(self.events.index.get_level_values("event_id"))))
+        self.assertEqual(int(counts.to_numpy().sum()), len(self.events))
+        rec = astuple(REC2)
+        n = (self.events.xs(rec, level=list(RecordingId.LEVELS)).index.get_level_values("event_id") == "pel").sum()
+        self.assertEqual(counts.loc[rec, "pel"], n)
+        empty = summaries.event_counts(self.events.iloc[:0])
+        self.assertEqual((len(empty), len(empty.columns)), (0, 0))
+
+    def test_the_summary_of_the_traces(self):
+        summary = summaries.ert_summary(self.erts, FS)
+        self.assertEqual(summary.index.names, ["event_id", "offset_s"])
+        values = self.erts["dff"]
+        of_pel = values[values.index.get_level_values("event_id") == "pel"]
+        at = of_pel[of_pel.index.get_level_values("offset") == -3].to_numpy()
+        # a rejected sample is NaN, and is not counted
+        self.assertTrue(np.isnan(at).any())
+        at = at[~np.isnan(at)]
+        row = summary.loc[("pel", -0.3)]
+        self.assertEqual(row["n"], len(at))
+        self.assertAlmostEqual(row["mean"], at.mean(), places=15)
+        self.assertAlmostEqual(row["sem"], at.std(ddof=1) / np.sqrt(len(at)), places=15)
+        self.assertEqual(sorted(set(summary.index.get_level_values("event_id"))), ["REWmag", "pel"])
+        # the windows of the types differ
+        self.assertEqual(summary.loc["pel"].index.min(), -0.5)
+        self.assertEqual(summary.loc["REWmag"].index.min(), -1.0)
+
+    def test_the_traces_of_one_type(self):
+        matrix = summaries.ert_matrix(self.erts, "pel", FS)
+        n_events = (self.events.index.get_level_values("event_id") == "pel").sum()
+        self.assertEqual(len(matrix), n_events)
+        self.assertEqual(matrix.columns.name, "offset_s")
+        self.assertEqual(matrix.columns[0], -0.5)
+        values = self.erts["dff"]
+        first = values[values.index.get_level_values("event_id") == "pel"].iloc[: matrix.shape[1]]
+        np.testing.assert_array_equal(matrix.iloc[0].to_numpy(), first.to_numpy())
+        means = summaries.ert_recording_means(self.erts, "pel", FS)
+        self.assertEqual([tuple(k) for k in means.index], [astuple(REC), astuple(REC2)])
+        by_hand = matrix.groupby(level=list(RecordingId.LEVELS)).mean()
+        np.testing.assert_allclose(means.to_numpy(), by_hand.to_numpy(), rtol=0, atol=1e-15)
+        with self.assertRaises(KeyError):
+            summaries.ert_matrix(self.erts, "mag", FS)
+
+    def test_events_at_one_onset_are_two_rows(self):
+        values = self.erts["dff"]
+        doubled = pd.concat([self.erts, self.erts.iloc[:31]]).sort_index()
+        first = values.index[0]
+        matrix = summaries.ert_matrix(doubled, first[6], FS)
+        single = summaries.ert_matrix(self.erts, first[6], FS)
+        self.assertEqual(len(matrix), len(single) + 1)
+
+    def test_the_curves_of_templates(self):
+        for name, rows in (("all_cosine", ["all"]), ("group_bspline", ["s1", "s2"])):
+            recipe = RECIPES[name]
+            fit = recipe.run(self.pre)
+            for templates in (fit.fit.templates, recipe.tables(fit)["templates"]):
+                curves = summaries.template_curves(templates, "pel")
+                self.assertEqual(list(curves.index), rows)
+                self.assertEqual(curves.columns.name, "offset_s")
+                self.assertEqual(curves.columns[0], -1.0)
+        with self.assertRaises(KeyError):
+            summaries.template_curves(fit.fit.templates, "mag")
 
 
 class PanelsTests(_TempRoot):
@@ -1083,7 +1169,8 @@ class LayerTests(unittest.TestCase):
             for name, tree in self.trees.items()
         }
         self.assertEqual(
-            set(found), {"__init__.py", "jobs.py", "panels.py", "recipes.py", "session.py"}
+            set(found),
+            {"__init__.py", "jobs.py", "panels.py", "recipes.py", "session.py", "summaries.py"},
         )
         self.assertEqual({k: v for k, v in found.items() if v}, {})
 
