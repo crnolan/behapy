@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from intervaltree import IntervalTree
+from intervaltree import Interval, IntervalTree
 
 from behapy import fp
 from behapy.containers import Raw
@@ -342,6 +342,19 @@ class LoadRejectionsTests(unittest.TestCase):
                 sorted((i.begin, i.end) for i in dataset.load_rejections(REC)),
                 [(5.0, 20.0), (100.0, 103.0)],
             )
+            # the rows are sorted, so that the same intervals give the same
+            # file however the tree was made
+            starts = range(0, 60, 2)
+            backwards = IntervalTree()
+            for start in reversed(starts):
+                backwards.add(Interval(float(start), start + 0.5))
+            in_order = IntervalTree.from_tuples((float(s), s + 0.5) for s in starts)
+            for tree in (backwards, in_order):
+                dataset.save_rejections(REC, tree)
+                self.assertEqual(
+                    fn.read_text(),
+                    HEADER + "".join(f"{float(s)},{s + 0.5}\n" for s in starts),
+                )
             # an empty tree replaces it with a file that holds the header
             # only: the recording has a file, and nothing is rejected
             dataset.save_rejections(REC, IntervalTree())

@@ -72,7 +72,8 @@ preprocess again under a new derivative name.
   intervals means that nothing is rejected: `Dataset.save_rejections`
   with an empty `IntervalTree` writes one, and a file without content
   loads as a tree without intervals. The dashboard writes the file the
-  first time it opens a recording.
+  first time it opens a recording. `save_rejections` writes the
+  intervals sorted, so that the same intervals give the same file.
 - `behapy.config.preprocess_config_path` gives the path of the config.
 - `Dataset.normalise(rec)` returns what `preprocess` would store for a
   recording, equal to the last bit, and stores nothing; it takes rejected
