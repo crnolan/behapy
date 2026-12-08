@@ -820,6 +820,89 @@ class Dataset:
         with open(fn, "w", newline="\n") as file:
             json.dump(overrides, file, indent=4)
 
+    def update_overrides(
+        self, rec: RecordingId, changes: dict | None = None, *, remove=()
+    ) -> dict:
+        """Change some settings of one recording and keep the others.
+
+        The settings file is read (``load_overrides``); the keys of
+        ``changes`` replace those of the file, key by key within a
+        section, so that the other keys of the section stay; the keys
+        named in ``remove`` are taken out, so that the recording gets the
+        values of the project for them again; and the result is written
+        with ``save_overrides``. A section left without keys is dropped,
+        and the file is removed when nothing is left. The dashboard
+        writes the reference window and the fixed steps of a recording
+        this way.
+
+        Args:
+            rec: The recording.
+            changes: A partial config in the dict form, for example
+                ``{"joint": {"reference_window": [300, 900]}}``; None for
+                none.
+            remove: The names of the keys to take out: ``"section.key"``
+                for a key of a section (``"joint.fixed_steps"``), the key
+                for a key outside one (``"downsample_factor"``), or the
+                name of a section for all of its keys (``"joint"``). One
+                name can be given as a string. A key that the file does
+                not hold is passed over.
+
+        Returns:
+            The settings that the file holds now, as ``load_overrides``
+            returns them: ``{}`` when it was removed.
+
+        Raises:
+            ValueError: If the settings file does not load, ``changes``
+                holds a key or value that the file cannot hold,
+                ``remove`` names a key that the config does not have, or
+                a key is both changed and removed. Nothing is written
+                then.
+        """
+        if isinstance(remove, str):
+            remove = (remove,)
+        remove = list(remove)
+        known = {f.name for f in _config.CONFIG_FIELDS}
+        sections = {f.section for f in _config.CONFIG_FIELDS} - {None}
+        unknown = [name for name in remove if name not in known | sections]
+        if unknown:
+            raise ValueError(
+                f"Cannot remove {', '.join(map(repr, unknown))}: not a key of the "
+                "settings of a recording (behapy.config.CONFIG_FIELDS lists them) "
+                f"or a section ({', '.join(sorted(sections))})."
+            )
+        changes = _check_overrides(
+            {} if changes is None else changes, "The changes to the settings of a recording"
+        )
+        changed = {
+            f"{key}.{item}" if isinstance(value, dict) else key
+            for key, value in changes.items()
+            for item in (value if isinstance(value, dict) else [None])
+        }
+        both = [
+            name
+            for name in remove
+            if name in changed or any(c.startswith(f"{name}.") for c in changed)
+        ]
+        if both:
+            raise ValueError(
+                f"{', '.join(map(repr, both))} would be both changed and removed."
+            )
+        settings = self.load_overrides(rec)
+        for key, value in changes.items():
+            if isinstance(value, dict):
+                settings[key] = {**settings.get(key, {}), **value}
+            else:
+                settings[key] = value
+        for name in remove:
+            section, _, key = name.partition(".")
+            if key:
+                settings.get(section, {}).pop(key, None)
+            else:
+                settings.pop(section, None)
+        settings = _check_overrides(settings, f"The settings of {rec}")
+        self.save_overrides(rec, settings)
+        return settings
+
     # ------------------------------------------------------------------
     # Derivatives
 
@@ -901,6 +984,119 @@ class Dataset:
             )
         return name
 
+    def effective_config(
+        self, rec: RecordingId, *, overrides: dict | None = None
+    ) -> _config.PreprocessConfig:
+        """The config that ``preprocess`` applies to one recording.
+
+        It is the config of the project with the settings of the
+        recording in them (``PreprocessConfig.with_overrides``): a key
+        that the settings hold has their value, and every other key
+        that of the project.
+
+        Args:
+            rec: The recording.
+            overrides: The settings of the recording, a partial config in
+                the dict form (see ``load_overrides``). None reads them
+                from its settings file; a dict stands for the file, for
+                example settings that are not saved yet, and ``{}`` gives
+                the config of the project.
+
+        Returns:
+            A new PreprocessConfig.
+
+        Raises:
+            ValueError: If the config of the project does not load, the
+                settings hold a key or value that the file cannot hold
+                (the message names the file when they are read from it),
+                or, when the file is read, the recording still has a
+                settings file of an earlier version
+                (``<stem>_joint-settings.json``), which ``preprocess``
+                refuses too and ``behapy convert`` rewrites.
+        """
+        return self._effective_config(rec, self.load_config(), overrides)
+
+    def _effective_config(
+        self, rec: RecordingId, config: _config.PreprocessConfig, overrides
+    ) -> _config.PreprocessConfig:
+        """``config`` with the settings of the recording in it (effective_config)."""
+        if overrides is None:
+            old_settings = self._old_settings_path(rec)
+            if old_settings.exists():
+                raise ValueError(
+                    f"{old_settings} is a settings file of an earlier version of "
+                    "behapy, and this recording is not processed while it is "
+                    "there: its settings would be left out. "
+                    f"'behapy convert {self.root} --apply' rewrites it as "
+                    f"{self.overrides_path(rec).name}."
+                )
+            overrides = self.load_overrides(rec)
+        else:
+            overrides = _check_overrides(overrides, f"The settings given for {rec}")
+        # The settings that belong to this recording replace those of the
+        # config of the project, which apply to every recording.
+        if overrides:
+            logger.info(f"Settings of this recording: {overrides}")
+            config = config.with_overrides(overrides)
+        return config
+
+    def normalise(
+        self,
+        rec: RecordingId,
+        *,
+        intervals: IntervalTree | None = None,
+        overrides: dict | None = None,
+    ) -> Preprocessed:
+        """Normalise one recording as ``preprocess`` does, and store nothing.
+
+        The raw recording is downsampled by the factor of its config
+        (``effective_config``), the samples in the rejected intervals are
+        set to NaN (``behapy.fp.reject``), and each signal channel is
+        normalised (``behapy.fp.normalise``). ``preprocess`` stores what
+        this returns, so with the same files the two are equal to the
+        last bit. It is the preview of a front end, which can pass
+        intervals and settings that are not saved yet.
+
+        Args:
+            rec: The recording.
+            intervals: The rejected intervals, in seconds on the clock of
+                the recording. None reads the rejections file. A
+                recording without one is then normalised with nothing
+                rejected, and a warning says that ``preprocess`` does not
+                process it.
+            overrides: The settings of the recording; None reads its
+                settings file. As in ``effective_config``.
+
+        Returns:
+            A ``behapy.containers.Preprocessed``, as ``load_preprocessed``
+            returns the stored recording.
+
+        Raises:
+            FileNotFoundError: The recording has no raw data.
+            ValueError: As ``effective_config``, or when a method cannot
+                normalise the recording.
+        """
+        config = self.load_config()
+        if intervals is None:
+            intervals = self.load_rejections(rec)
+            if intervals is None:
+                logger.warning(
+                    f"Recording {rec} has no rejections file: it is normalised "
+                    "with nothing rejected, and preprocess does not process it "
+                    "until the file exists."
+                )
+                intervals = IntervalTree()
+        return self._normalise(rec, config, intervals, overrides)
+
+    def _normalise(
+        self, rec: RecordingId, config: _config.PreprocessConfig, intervals, overrides
+    ) -> Preprocessed:
+        """The pipeline of ``normalise`` and ``preprocess``, from the config of the project."""
+        config = self._effective_config(rec, config, overrides)
+        raw = self.load_raw(rec)
+        raw = downsample(raw, config.downsample_factor)
+        return normalise(reject(raw, intervals), config)
+
     def preprocess(
         self, rec: RecordingId, name: str | None = None, overwrite: bool = False
     ) -> PreprocessStatus:
@@ -910,8 +1106,9 @@ class Dataset:
         intervals are set to NaN, and each signal channel is normalised
         with the method that the config gives the type of its reference
         channel. The config is that of the project with the settings of
-        the recording in it (load_overrides), for the downsampling
-        factor as for the methods and their settings. The result is
+        the recording in it (``effective_config``), for the downsampling
+        factor as for the methods and their settings. What is stored is
+        what ``normalise`` returns for the recording. It is
         written to ``derivatives/<name>/
         sub-<subject>/ses-<session>/fp/`` as a parquet file, with a
         JSON file beside it that holds what else a
@@ -998,24 +1195,7 @@ class Dataset:
             f"session {rec.session}, task {rec.task}, "
             f"run {rec.run}, label {rec.label}..."
         )
-        old_settings = self._old_settings_path(rec)
-        if old_settings.exists():
-            raise ValueError(
-                f"{old_settings} is a settings file of an earlier version of "
-                "behapy, and this recording is not processed while it is "
-                "there: its settings would be left out. "
-                f"'behapy convert {self.root} --apply' rewrites it as "
-                f"{self.overrides_path(rec).name}."
-            )
-        # The settings that belong to this recording replace those of the
-        # config of the project, which apply to every recording.
-        overrides = self.load_overrides(rec)
-        if overrides:
-            logger.info(f"Settings of this recording: {overrides}")
-            config = config.with_overrides(overrides)
-        raw = self.load_raw(rec)
-        raw = downsample(raw, config.downsample_factor)
-        pre = normalise(reject(raw, intervals), config)
+        pre = self._normalise(rec, config, intervals, None)
         meta = {
             "format_version": FORMAT_VERSION,
             "behapy_version": __version__,

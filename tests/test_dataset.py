@@ -883,6 +883,160 @@ class PreprocessTests(unittest.TestCase):
         self.assertEqual(same[2], same[3])
 
 
+class NormaliseTests(unittest.TestCase):
+    """``normalise``, the preview that stores nothing, and ``effective_config``."""
+
+    METHODS = {
+        "joint": {"downsample_factor": 1, "normalisation": {"isosbestic": "joint"},
+                  "joint": {"n_starts": 1}},
+        "sequential": SEQUENTIAL,
+        "debleach": {"downsample_factor": 1, "normalisation": {"isosbestic": "debleach"}},
+        # filters short enough for the recording downsampled by 2
+        "detrend": {"downsample_factor": 1, "normalisation": {"isosbestic": "detrend"},
+                    "detrend": {"hp_numtaps": 101, "lp_numtaps": 101}},
+    }
+    # settings of the recording: its own factor, window and step
+    SETTINGS = {"downsample_factor": 2,
+                "joint": {"reference_window": [100.0, 200.0], "fixed_steps": [250.0]}}
+
+    def setUp(self):
+        logging.disable(logging.WARNING)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def assert_same(self, previewed, stored):
+        """Equal to the last bit: the samples and every field."""
+        pd.testing.assert_frame_equal(previewed.data, stored.data, check_exact=True)
+        for field in ("fs", "fits", "types", "references", "id", "config"):
+            self.assertEqual(getattr(previewed, field), getattr(stored, field), field)
+
+    def _project(self, root, config, store=_write_parquet):
+        dataset = Dataset(root)
+        store(root, REC, _frame(duration=400.0))
+        dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0)]))
+        _write_config(root, config)
+        return dataset
+
+    def test_what_preprocess_stores_for_each_method(self):
+        for method, config in self.METHODS.items():
+            for store in (_write_parquet, _write_channels):
+                with self.subTest(method=method, store=store.__name__), \
+                        tempfile.TemporaryDirectory() as root:
+                    dataset = self._project(root, config, store)
+                    before = _files(root)
+                    previewed = dataset.normalise(REC)
+                    # nothing is written
+                    self.assertEqual(_files(root), before)
+                    self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.WRITTEN)
+                    self.assert_same(previewed, dataset.load_preprocessed(REC, "dff"))
+                    self.assertEqual(previewed.fits["sig"]["method"], method)
+                    # with a settings file
+                    dataset.save_overrides(REC, self.SETTINGS)
+                    with_settings = dataset.normalise(REC)
+                    self.assertIs(
+                        dataset.preprocess(REC, "dff", overwrite=True),
+                        PreprocessStatus.WRITTEN,
+                    )
+                    self.assert_same(with_settings, dataset.load_preprocessed(REC, "dff"))
+                    self.assertEqual(with_settings.fs, FS / 2)
+                    if method == "joint":
+                        reference = with_settings.fits["sig"]["diagnostics"]["reference"]
+                        self.assertEqual((reference["start"], reference["end"]), (100.0, 200.0))
+
+    def test_intervals_and_settings_that_are_not_saved(self):
+        intervals = IntervalTree.from_tuples([(10.0, 20.0), (15.0, 30.0)])
+        with tempfile.TemporaryDirectory() as root:
+            dataset = self._project(root, self.METHODS["joint"])
+            before = _files(root)
+            previewed = dataset.normalise(REC, intervals=intervals, overrides=self.SETTINGS)
+            self.assertEqual(_files(root), before)
+            # the tree that was given is not changed
+            self.assertEqual(len(intervals), 2)
+            # saved, preprocess stores the same
+            dataset.save_rejections(REC, intervals.copy())
+            dataset.save_overrides(REC, self.SETTINGS)
+            dataset.preprocess(REC, "dff")
+            self.assert_same(previewed, dataset.load_preprocessed(REC, "dff"))
+            # settings given stand for the file, which is not read: {} is
+            # the config of the project
+            project = dataset.normalise(REC, overrides={})
+            self.assertEqual(project.fs, FS)
+            self.assertIsNone(project.config["joint"]["reference_window"])
+            # and no intervals, nothing rejected
+            self.assertFalse(
+                dataset.normalise(REC, intervals=IntervalTree())["sig"]["dff"].isna().any()
+            )
+
+    def test_a_recording_without_a_rejections_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, rejections=False)
+            before = _files(root)
+            logging.disable(logging.NOTSET)
+            with self.assertLogs("behapy.dataset", level=logging.WARNING) as log:
+                previewed = dataset.normalise(REC)
+            self.assertIn("no rejections file", log.output[0])
+            self.assertIn("preprocess does not process it", log.output[0])
+            self.assertEqual(_files(root), before)
+            self.assertFalse(previewed["sig"]["dff"].isna().any())
+            self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.NO_REJECTIONS_FILE)
+
+    def test_effective_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root)
+            project = dataset.load_config()
+            self.assertEqual(dataset.effective_config(REC), project)
+            dataset.save_overrides(REC, self.SETTINGS)
+            expected = project.with_overrides(self.SETTINGS)
+            self.assertEqual(dataset.effective_config(REC), expected)
+            self.assertEqual(dataset.effective_config(REC).downsample_factor, 2)
+            self.assertEqual(dataset.effective_config(REC).joint.n_starts, project.joint.n_starts)
+            # what preprocess applied
+            dataset.preprocess(REC, "dff")
+            self.assertEqual(
+                dataset.load_preprocessed(REC, "dff").config,
+                json.loads(json.dumps(expected.to_dict())),
+            )
+            # settings given stand for the file
+            self.assertEqual(dataset.effective_config(REC, overrides={}), project)
+            self.assertEqual(
+                dataset.effective_config(REC, overrides={"joint": {"n_starts": 3}}).joint.n_starts,
+                3,
+            )
+            # settings that the file could not hold raise
+            for refused, named in (
+                ({"default_derivative": "x"}, "default_derivative"),
+                ({"joint": {"n_start": 3}}, "joint.n_start"),
+            ):
+                with self.assertRaisesRegex(ValueError, named):
+                    dataset.effective_config(REC, overrides=refused)
+                with self.assertRaisesRegex(ValueError, named):
+                    dataset.normalise(REC, overrides=refused)
+            # a file that does not load raises with its name
+            dataset.overrides_path(REC).write_text('{"joint": {"step": 20}}')
+            for call in (dataset.effective_config, dataset.normalise):
+                with self.assertRaisesRegex(ValueError, "joint.step") as caught:
+                    call(REC)
+                self.assertIn(str(dataset.overrides_path(REC)), str(caught.exception))
+            # and so does a project config that does not load
+            _write_config(root, {"downsample": {"factor": 1}})
+            with self.assertRaisesRegex(ValueError, "behapy convert"):
+                dataset.effective_config(REC, overrides={})
+
+    def test_a_settings_file_of_an_earlier_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root)
+            old = dataset.rejections_path(REC).with_name(f"{STEM}_joint-settings.json")
+            old.write_text('{"fixed_steps": [100.0]}')
+            # refused where the settings file is read, as preprocess refuses it
+            for call in (dataset.effective_config, dataset.normalise):
+                with self.assertRaisesRegex(ValueError, "behapy convert") as caught:
+                    call(REC)
+                self.assertIn(str(old), str(caught.exception))
+            # settings given do not read the files
+            self.assertEqual(
+                dataset.effective_config(REC, overrides={}), dataset.load_config()
+            )
+
+
 class LoadPreprocessedTests(unittest.TestCase):
     def test_a_recording_that_is_not_in_the_derivative_raises_with_the_path(self):
         with tempfile.TemporaryDirectory() as root:

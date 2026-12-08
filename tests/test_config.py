@@ -26,7 +26,9 @@ from intervaltree import IntervalTree
 import behapy
 from behapy import fp
 from behapy.config import (
+    CONFIG_FIELDS,
     REFERENCE_TYPES,
+    ConfigField,
     DetrendSettings,
     JointSettings,
     PreprocessConfig,
@@ -1180,7 +1182,7 @@ class DashboardConfigTests(unittest.TestCase):
                 fitted.append(normalise(raw, config))
                 return fitted[-1]
 
-            with mock.patch.object(self.visuals.fp, "normalise", side_effect=keep):
+            with mock.patch("behapy.dataset.normalise", side_effect=keep):
                 dashboard.on_selection_change(SimpleNamespace(new=[0]))
                 dashboard.update_normalised()
             self.assertGreaterEqual(len(fitted), 1)
@@ -1304,6 +1306,198 @@ class DashboardConfigTests(unittest.TestCase):
         )
         for name in ("isosbestic", "control", "ratiometric"):
             self.assertEqual(panel.param[name].objects, list(fp.METHODS))
+
+
+class ConfigFieldsTests(unittest.TestCase):
+    """The description of the keys of the config, for generated forms."""
+
+    def test_every_key_but_the_default_derivative_in_the_order_of_the_dict_form(self):
+        names = []
+        for key, value in DEFAULTS.items():
+            if key == "default_derivative":
+                continue
+            names += [f"{key}.{k}" for k in value] if isinstance(value, dict) else [key]
+        self.assertEqual([f.name for f in CONFIG_FIELDS], names)
+        self.assertEqual(len(CONFIG_FIELDS), 20)
+        for f in CONFIG_FIELDS:
+            with self.subTest(field=f.name):
+                self.assertIsInstance(f, ConfigField)
+                self.assertEqual(
+                    f.name, f.key if f.section is None else f"{f.section}.{f.key}"
+                )
+                self.assertTrue(f.label and f.help)
+                with self.assertRaises(dataclasses.FrozenInstanceError):
+                    f.default = 1
+
+    def test_the_defaults_are_those_of_the_config(self):
+        config = PreprocessConfig()
+        for f in CONFIG_FIELDS:
+            with self.subTest(field=f.name):
+                if f.section is None:
+                    expected = DEFAULTS[f.key]
+                    self.assertEqual(f.default, getattr(config, f.key))
+                else:
+                    expected = DEFAULTS[f.section][f.key]
+                # a tuple where the dict form has a list
+                if isinstance(expected, list):
+                    self.assertIsInstance(f.default, tuple)
+                    self.assertEqual(list(f.default), expected)
+                else:
+                    self.assertEqual(_typed(f.default), _typed(expected))
+
+    def test_the_kinds_are_what_the_config_checks(self):
+        # a value of the kind loads, and one of another kind raises with
+        # the name of the key
+        good = {
+            "method": "debleach", "bool": False, "whole": 3, "number": 0.5,
+            "number or null": None, "numbers or null": [0.1, 1.0],
+            "window": [10.0, 20.0], "times": [5.0],
+        }
+        bad = {
+            "method": "fit", "bool": 1, "whole": 1.5, "number": "1",
+            "number or null": "x", "numbers or null": 3.0,
+            "window": [20.0, 10.0], "times": 5.0,
+        }
+        self.assertEqual(
+            {f.kind for f in CONFIG_FIELDS}, set(good)
+        )
+        for f in CONFIG_FIELDS:
+            with self.subTest(field=f.name):
+                def partial(value):
+                    return {f.key: value} if f.section is None else {f.section: {f.key: value}}
+
+                check_config_dict(partial(good[f.kind]))
+                with self.assertRaisesRegex(ValueError, f.name.replace(".", r"\.")):
+                    check_config_dict(partial(bad[f.kind]))
+
+    def test_the_methods_and_whether_each_needs_a_control(self):
+        methods = {f.key: f for f in CONFIG_FIELDS if f.kind == "method"}
+        self.assertEqual(list(methods), list(REFERENCE_TYPES))
+        self.assertEqual(methods["raw"].choices, ("debleach", "detrend"))
+        self.assertEqual(
+            methods["raw"].choices,
+            tuple(m for m in fp.METHODS if not fp.METHODS[m].needs_control),
+        )
+        for key in ("isosbestic", "control", "ratiometric"):
+            self.assertEqual(methods[key].choices, tuple(fp.METHODS))
+        for f in CONFIG_FIELDS:
+            self.assertEqual(f.choices is None, f.kind != "method")
+            if f.kind == "method":
+                self.assertIn(f.default, f.choices)
+
+    def test_the_dashboard_takes_its_widgets_from_the_fields(self):
+        try:
+            from behapy import visuals
+        except ImportError as e:  # the dashboard needs panel and holoviews
+            self.skipTest(f"behapy.visuals not importable: {e}")
+        panel = visuals.PreprocessConfigPanel
+        by_name = {f.name: f for f in CONFIG_FIELDS}
+        self.assertEqual(len(panel._SETTINGS), len(CONFIG_FIELDS))
+        for widget, (section, key, kind) in panel._SETTINGS.items():
+            with self.subTest(widget=widget):
+                f = by_name[key if section is None else f"{section}.{key}"]
+                self.assertEqual(kind, f.kind)
+                self.assertEqual(panel.param[widget].label, f.label)
+                self.assertEqual(panel.param[widget].doc, f.help)
+
+
+class UpdateOverridesTests(unittest.TestCase):
+    """Changing some settings of a recording and keeping the others."""
+
+    OTHER_KEYS = {"normalisation": {"isosbestic": "sequential"}, "joint": {"n_starts": 2}}
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.root, True)
+        self.dataset = Dataset(self.root)
+        self.fn = self.dataset.overrides_path(REC)
+
+    def test_changes_are_merged_key_by_key(self):
+        dataset = self.dataset
+        dataset.save_overrides(REC, self.OTHER_KEYS)
+        changes = {"joint": {"reference_window": [100, 200]}, "downsample_factor": 4}
+        written = dataset.update_overrides(REC, changes)
+        expected = {
+            "normalisation": {"isosbestic": "sequential"},
+            "joint": {"n_starts": 2, "reference_window": [100.0, 200.0]},
+            "downsample_factor": 4,
+        }
+        self.assertEqual(written, expected)
+        self.assertEqual(dataset.load_overrides(REC), expected)
+        self.assertEqual(json.loads(self.fn.read_text()), expected)
+        # the dict that was given is not changed
+        self.assertEqual(changes["joint"], {"reference_window": [100, 200]})
+        # a key that is changed again takes its new value, and the others stay
+        dataset.update_overrides(REC, {"joint": {"n_starts": 3}})
+        self.assertEqual(dataset.load_overrides(REC)["joint"],
+                         {"n_starts": 3, "reference_window": [100.0, 200.0]})
+        # the other recording has no file
+        self.assertEqual(_files(self.root).keys(), {self.fn.relative_to(self.root).as_posix()})
+
+    def test_removed_keys_take_the_value_of_the_project(self):
+        dataset = self.dataset
+        dataset.save_overrides(
+            REC, {**self.OTHER_KEYS, "joint": {"n_starts": 2, "fixed_steps": [50.0]}}
+        )
+        # a key of a section, given as one string
+        self.assertEqual(
+            dataset.update_overrides(REC, remove="joint.fixed_steps"), self.OTHER_KEYS
+        )
+        # a key that the file does not hold is passed over
+        self.assertEqual(
+            dataset.update_overrides(REC, remove=["joint.seed", "downsample_factor"]),
+            self.OTHER_KEYS,
+        )
+        # a section left without keys goes, and so does a section removed whole
+        self.assertEqual(
+            dataset.update_overrides(REC, remove=["joint.n_starts"]),
+            {"normalisation": {"isosbestic": "sequential"}},
+        )
+        dataset.save_overrides(REC, self.OTHER_KEYS)
+        self.assertEqual(
+            dataset.update_overrides(REC, {"downsample_factor": 2}, remove=["joint"]),
+            {"normalisation": {"isosbestic": "sequential"}, "downsample_factor": 2},
+        )
+        # and the file goes when nothing is left
+        self.assertEqual(
+            dataset.update_overrides(REC, remove=["normalisation", "downsample_factor"]), {}
+        )
+        self.assertFalse(self.fn.exists())
+        self.assertEqual(dataset.update_overrides(REC, remove="joint"), {})
+        self.assertEqual(_files(self.root), {})
+
+    def test_nothing_is_written_when_a_call_is_refused(self):
+        dataset = self.dataset
+        dataset.save_overrides(REC, self.OTHER_KEYS)
+        before = _files(self.root)
+        refused = {
+            # the changes, checked as save_overrides checks them
+            "default_derivative": ({"default_derivative": "dff"}, ()),
+            "joint.n_start": ({"joint": {"n_start": 4}}, ()),
+            "joint.reference_window": ({"joint": {"reference_window": [9, 3]}}, ()),
+            # a name to remove that the config does not have
+            "'joint.n_start'": (None, ["joint.n_start"]),
+            "'default_derivative'": (None, ["default_derivative"]),
+            "'sequential'": (None, "sequential"),
+            # a key both changed and removed, also with its section
+            "'joint.n_starts'": ({"joint": {"n_starts": 4}}, ["joint.n_starts"]),
+            "'joint'": ({"joint": {"n_starts": 4}}, ["joint"]),
+        }
+        for named, (changes, remove) in refused.items():
+            with self.subTest(named=named):
+                with self.assertRaisesRegex(ValueError, named):
+                    dataset.update_overrides(REC, changes, remove=remove)
+                self.assertEqual(_files(self.root), before)
+
+    def test_a_file_that_does_not_load_is_reported_and_not_written(self):
+        self.fn.parent.mkdir(parents=True, exist_ok=True)
+        self.fn.write_text('{"joint": {"step": 20}}')
+        before = _files(self.root)
+        for changes, remove in (({"joint": {"n_starts": 1}}, ()), (None, "joint.n_starts")):
+            with self.assertRaisesRegex(ValueError, "joint.step") as caught:
+                self.dataset.update_overrides(REC, changes, remove=remove)
+            self.assertEqual(_files(self.root), before)
+        self.assertIn(str(self.fn), str(caught.exception))
 
 
 if __name__ == "__main__":

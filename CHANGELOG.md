@@ -74,6 +74,12 @@ preprocess again under a new derivative name.
   loads as a tree without intervals. The dashboard writes the file the
   first time it opens a recording.
 - `behapy.config.preprocess_config_path` gives the path of the config.
+- `Dataset.normalise(rec)` returns what `preprocess` would store for a
+  recording, equal to the last bit, and stores nothing; it takes rejected
+  intervals and settings of the recording that are not saved yet, and
+  `preprocess` stores what it returns. `Dataset.effective_config(rec)` is
+  the config that a recording gets: that of the project with the
+  settings of the recording in it. The dashboard previews with both.
 
 ### The config
 
@@ -108,7 +114,14 @@ preprocess again under a new derivative name.
   that can set any key but `default_derivative`, the method among them;
   they replace those of the project for that recording. An unknown key
   in the file raises. `Dataset.load_overrides` and
-  `Dataset.save_overrides` read and write the file.
+  `Dataset.save_overrides` read and write the file, and
+  `Dataset.update_overrides(rec, changes, remove=)` changes some of its
+  keys and keeps the others: a key that is removed takes the value of
+  the project again, and the file goes when nothing is left.
+- `behapy.config.CONFIG_FIELDS` describes every key of the config but
+  `default_derivative` (a `ConfigField`: section, key, kind, default,
+  label, help, and the method names a key takes), so that forms can be
+  generated from it; the dashboard builds its widgets from it.
 - `detrend` reads its settings from the `detrend` section
   (`hp_numtaps`, `hp_cutoff`, `lp_numtaps`, `lp_cutoff`, `scale`); before,
   changed settings had no effect. Its filters are kept per sampling rate.

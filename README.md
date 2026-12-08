@@ -190,8 +190,11 @@ config of the same form (any key but `default_derivative`), for example
 `{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}`.
 They replace the values of the project for that recording; the other
 keys keep the values of the project. The dashboard writes the reference
-window and the fixed steps, and `Dataset.load_overrides` and
-`Dataset.save_overrides` read and write the file.
+window and the fixed steps. `Dataset.load_overrides` and
+`Dataset.save_overrides` read and write the file,
+`Dataset.update_overrides` changes some of its keys and keeps the
+others, and `Dataset.effective_config` gives the config that a recording
+gets, that of the project with its settings in it.
 
 ## The API
 
@@ -199,9 +202,11 @@ window and the fixed steps, and `Dataset.load_overrides` and
   recordings (`recordings`, `preprocessed`, `derivatives`), loads them
   (`load_raw`, `load_events`, `load_rejections`, `load_overrides`,
   `load_preprocessed`, `derivative`), stores them (`save_rejections`,
-  `save_overrides`, `save_config`), gives their paths, and preprocesses
-  (`preprocess` returns a `PreprocessStatus`). `RecordingId(subject,
-  session, task, run, label)` names a recording.
+  `save_overrides`, `update_overrides`, `save_config`), gives their
+  paths, and preprocesses (`preprocess` returns a `PreprocessStatus`;
+  `normalise` returns what `preprocess` would store, without storing it,
+  and takes intervals and settings that are not saved yet).
+  `RecordingId(subject, session, task, run, label)` names a recording.
 - **`behapy.containers`**: `Raw` is a raw recording (`data`, `fs`,
   `types`, `references`). `Preprocessed` is a normalised one:
   `pre[signal]` has the stored quantities of a signal (`dff`, `raw`,
@@ -222,7 +227,10 @@ window and the fixed steps, and `Dataset.load_overrides` and
   `debleach_arrays` and `detrend_arrays`, which work on numpy arrays
   without a config.
 - **`behapy.config`**: `PreprocessConfig`, with `from_dict`, `to_dict`
-  and `with_overrides`; `JointSettings` and `DetrendSettings`.
+  and `with_overrides`; `JointSettings` and `DetrendSettings`;
+  `CONFIG_FIELDS`, a `ConfigField` for each key (its section, kind,
+  default, label, help and, for a method, the names it takes), for
+  forms that are generated from the config.
 - **`behapy.events`**: an events frame is indexed by the recording,
   `onset` and `event_id`. `find_events` names events by what precedes or
   follows them; `fixed_window_erts`, `per_event_erts` and `extract_erts`
