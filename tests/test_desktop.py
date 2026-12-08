@@ -12,6 +12,7 @@ PySide6, pyqtgraph and pytest-qt, and are skipped without them.
 
 import ast
 import importlib.util
+from dataclasses import astuple
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ from intervaltree import IntervalTree  # noqa: E402
 
 import behapy  # noqa: E402
 from behapy import fp  # noqa: E402
-from behapy.dataset import PreprocessStatus  # noqa: E402
+from behapy.dataset import PreprocessStatus, RecordingId  # noqa: E402
 from behapy.desktop import main  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
@@ -56,7 +57,7 @@ from behapy.workbench import (  # noqa: E402
     recipe_to_dict,
 )
 from behapy.workbench.panels import joint_marks  # noqa: E402
-from behapy.workbench.summaries import ert_matrix, event_counts  # noqa: E402
+from behapy.workbench.summaries import ert_matrix, event_counts, template_fit  # noqa: E402
 
 from test_workbench import (  # noqa: E402
     EVENTS,
@@ -711,6 +712,103 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     pd.testing.assert_frame_equal(
         pd.read_parquet(out / "scales.parquet"), expected["scales"], check_exact=True
     )
+
+
+def _raster(view, events, types):
+    """What the raster should hold: the onsets of each type, on its row."""
+    names = events.index.get_level_values("event_id")
+    onsets = fp.index_seconds(events.index.get_level_values("onset"))
+    drawn = {}
+    for name, item in view.raster.items():
+        x, y = item.getData()
+        drawn[name] = (list(x), set(y))
+    expected = {
+        name: (list(onsets[names == name]), {float(types.index(name))})
+        for name in sorted(set(names))
+    }
+    return drawn, expected
+
+
+def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    view = w.recording_view
+    levels = list(RecordingId.LEVELS)
+    assert [view.recording.itemData(i) for i in range(view.recording.count())] == [REC, REC2]
+    assert view.current() == REC
+    # before a run: the trace, and the events after the steps as a raster
+    for step in STEPS:
+        w.add_step(step)
+    events = EVENTS.run(pre)
+    types = sorted(set(events.index.get_level_values("event_id")))
+    own = events.xs(astuple(REC), level=levels)
+    trace = pre.load(REC)["sig"]["dff"]
+    curve = view.trace.curves["trace"]
+    np.testing.assert_array_equal(curve.values, trace.to_numpy())
+    np.testing.assert_array_equal(curve.time, fp.index_seconds(trace.index))
+    assert "fit" not in view.trace.curves
+    assert not view.show_fit.isEnabled() and not view.scaled.isEnabled()
+    drawn, expected = _raster(view, own, types)
+    assert drawn == expected
+    assert len(view.trace.plots) == 2
+    assert f"{len(own)} events after the steps" in view.info.text()
+    # spans of the duration of each event
+    view.events_as.setCurrentIndex(1)
+    assert view.raster == {} and len(view.trace.plots) == 1
+    names = own.index.get_level_values("event_id")
+    onsets = fp.index_seconds(own.index.get_level_values("onset"))
+    assert sorted(view.spans) == sorted(set(names))
+    pel = np.sort(onsets[names == "pel"])
+    np.testing.assert_array_equal(view.spans["pel"].spans[:, 0], pel)
+    np.testing.assert_array_equal(
+        view.spans["pel"].spans[:, 1], np.sort(pel + own["duration"].to_numpy()[names == "pel"])
+    )
+    view.events_as.setCurrentIndex(2)
+    assert view.raster == {} and view.spans == {}
+    view.events_as.setCurrentIndex(0)
+    # another recording, clicked in the table of the Data tab, and z
+    w.recordings_table.selectRow(1)
+    assert view.current() == REC2
+    w.quantity_box.setCurrentText("z")
+    np.testing.assert_array_equal(view.trace.curves["trace"].values, pre.load(REC2).z("sig").to_numpy())
+    w.quantity_box.setCurrentText("dff")
+    # a step that fails: the trace without events
+    w.add_step(FindEvents("mag", "pel", bins=(5.0, 1.0), labels=("a",)))
+    assert "A step of the events fails" in view.info.text()
+    assert view.raster == {} and "trace" in view.trace.curves
+    w.remove_step(len(w.steps) - 1)
+    # the templates: their fit on the trace, scaled per event or not
+    recipe = RECIPES["shrink"]
+    form = w.template_form
+    form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
+    form.penalty.setText("30, inf")
+    form.block_s.setValue(60.0)
+    form.event_types.setText("REWmag, pel")
+    assert w.recipe("templates") == recipe
+    assert _run(w, "templates").state is JobState.DONE
+    tables = w.shown["tables"]
+    assert view.show_fit.isEnabled() and view.scaled.isEnabled()
+    trace = pre.load(REC2)["sig"]["dff"]
+    expected = template_fit(trace, REC2, events, tables["templates"], fs=pre.fs("sig"),
+                            intercepts=tables["intercepts"], scales=tables["scales"])
+    assert np.isfinite(expected.to_numpy()).any()
+    np.testing.assert_array_equal(view.trace.curves["fit"].values, expected.to_numpy())
+    assert "of the result shown" in view.info.text()
+    view.trace.set_x_range(40.0, 70.0)
+    view.scaled.setChecked(False)
+    expected = template_fit(trace, REC2, events, tables["templates"], fs=pre.fs("sig"),
+                            intercepts=tables["intercepts"])
+    np.testing.assert_array_equal(view.trace.curves["fit"].values, expected.to_numpy())
+    np.testing.assert_allclose(view.trace.x_range(), (40.0, 70.0))
+    view.show_fit.setChecked(False)
+    assert "fit" not in view.trace.curves
+    # spans of the window of the templates, for the types fitted
+    view.events_as.setCurrentIndex(1)
+    own = events.xs(astuple(REC2), level=levels)
+    names = own.index.get_level_values("event_id")
+    assert sorted(view.spans) == ["REWmag", "pel"]
+    rew = np.sort(fp.index_seconds(own.index.get_level_values("onset"))[names == "REWmag"])
+    np.testing.assert_array_equal(view.spans["REWmag"].spans, np.c_[rew - 1.0, rew + 2.0])
 
 
 def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):

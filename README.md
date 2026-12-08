@@ -138,7 +138,9 @@ extraction.
   mean per recording; and the templates with the scales of the events
   (`two_level_fit`), shown per type with the template of each recording
   or group, the events placed and skipped, and the scales with their
-  distribution.
+  distribution. Under them, the trace of one recording is drawn with
+  its events, as a raster above it or as spans on it, and with the fit
+  of the templates, each scaled by its event's fit or not.
 
 Previews, batches and runs take place in worker processes, with progress
 and cancel, so the window never waits for a fit. A result is saved as an
@@ -341,7 +343,8 @@ gets, that of the project with its settings in it.
   `save_analysis(derivative, result, name)` saves the tables as an
   analysis with the recipe (`recipe_to_dict`, read back with
   `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes
-  what the app draws of the traces and templates, as frames.
+  what the app draws of the traces and templates, as frames, and
+  `template_fit` the fit of the templates on the trace of a recording.
 
 ## Worked example
 

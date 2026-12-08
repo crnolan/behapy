@@ -1,5 +1,6 @@
-"""The views of event extraction: the event-related traces and the
-templates with their event scales.
+"""The views of event extraction: the event-related traces, the
+templates with their event scales, and the trace of one recording with
+its events and the fit of the templates.
 
 They draw the summaries of ``behapy.workbench.summaries`` with
 pyqtgraph, and show the tables of a fit as tables.
@@ -12,8 +13,9 @@ import math
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
+from behapy.fp import index_seconds
 from behapy.workbench.summaries import (
     ert_matrix,
     ert_recording_means,
@@ -21,10 +23,10 @@ from behapy.workbench.summaries import (
     template_curves,
 )
 
-from .trace import AXIS_WIDTH
+from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
 
-__all__ = ["ErtView", "TemplateView", "type_color"]
+__all__ = ["ErtView", "RecordingView", "TemplateView", "type_color"]
 
 # A palette that people with the common colour blindness tell apart
 # (Okabe and Ito), in the order the types are listed
@@ -378,3 +380,209 @@ class TemplateView(QtWidgets.QWidget):
                 brush=(0, 114, 178, 120), pen=pg.mkPen(type_color(0)),
             )
             plot.addItem(self.histogram_item)
+
+
+EVENTS_AS = ("Raster above the trace", "Spans on the trace", "No events")
+_TRACE_COLOR = "#707070"
+_RASTER_ROW = 18  # pixels per event type
+_FIT_COLOR = "#000000"
+
+
+class RecordingView(QtWidgets.QWidget):
+    """The trace of one recording, its events, and the fit of the
+    templates on it.
+
+    The events are drawn as a raster above the trace (a row per event
+    type), as spans on the trace (the window of each event, or its
+    duration), or not at all; the fit of the templates, each event's
+    template scaled by its fitted scale or not, is drawn over the trace.
+    The time axis pans with a drag and zooms with the wheel.
+
+    ``set_recordings`` lists the recordings, ``draw`` draws one; the
+    window draws again when a control changes (``changed``).
+
+    Signals:
+        changed(): The recording or what is drawn was changed.
+    """
+
+    changed = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.recording = QtWidgets.QComboBox()
+        self.recording.setToolTip("The recording whose trace is drawn")
+        self.events_as = QtWidgets.QComboBox()
+        self.events_as.addItems(EVENTS_AS)
+        self.events_as.setToolTip(
+            "The events as a raster above the trace, or as spans on it: the window of "
+            "the traces or templates shown, or the duration of each event"
+        )
+        self.show_fit = QtWidgets.QCheckBox("Fit of the templates")
+        self.show_fit.setToolTip(
+            "The templates placed at the events of the recording, on the constant "
+            "of the recording; where events overlap, their templates add"
+        )
+        self.show_fit.setChecked(True)
+        self.scaled = QtWidgets.QCheckBox("Scaled per event")
+        self.scaled.setToolTip(
+            "Each template times the scale fitted for its event, on the constant of "
+            "its cluster of events"
+        )
+        self.scaled.setChecked(True)
+        self.info = QtWidgets.QLabel("No recording is drawn.")
+        self.info.setWordWrap(True)
+        self.trace = TraceView(gestures=False)
+        self.raster: dict = {}
+        self.spans: dict = {}
+        self._key = None
+        for signal in (self.recording.currentIndexChanged, self.events_as.currentIndexChanged):
+            signal.connect(lambda _: self.changed.emit())
+        for box in (self.show_fit, self.scaled):
+            box.toggled.connect(lambda _: self.changed.emit())
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Recording"))
+        row.addWidget(self.recording, 2)
+        row.addWidget(QtWidgets.QLabel("Events"))
+        row.addWidget(self.events_as, 1)
+        row.addWidget(self.show_fit)
+        row.addWidget(self.scaled)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(row)
+        layout.addWidget(self.info)
+        layout.addWidget(self.trace, 1)
+        self.setMinimumHeight(320)
+        self.set_fit_available(False, False)
+
+    def set_recordings(self, recordings: list) -> None:
+        """List these recordings (``RecordingId``), keeping the chosen one
+        when it is among them."""
+        current = self.current()
+        self.recording.blockSignals(True)
+        self.recording.clear()
+        for rec in recordings:
+            self.recording.addItem(rec.stem, rec)
+        if current in recordings:
+            self.recording.setCurrentIndex(recordings.index(current))
+        self.recording.blockSignals(False)
+
+    def current(self):
+        """The chosen recording, or None."""
+        return self.recording.currentData()
+
+    def choose(self, rec) -> None:
+        """Choose a recording; ``changed`` is emitted when it is another."""
+        for i in range(self.recording.count()):
+            if self.recording.itemData(i) == rec:
+                self.recording.setCurrentIndex(i)
+                return
+
+    def set_fit_available(self, templates: bool, scales: bool) -> None:
+        """Whether there are templates to draw, and scales of their events."""
+        self.show_fit.setEnabled(templates)
+        self.scaled.setEnabled(templates and scales)
+
+    def events_shown_as(self) -> str:
+        """``"raster"``, ``"spans"`` or ``"none"``."""
+        return ("raster", "spans", "none")[self.events_as.currentIndex()]
+
+    def draw(self, key, trace: pd.Series | None, events: pd.DataFrame | None = None, *,
+             label: str = "", types: list | None = None, windows: dict | None = None,
+             fit: pd.Series | None = None, fit_label: str = "", info: str = "") -> None:
+        """Draw a trace with its events and a fit.
+
+        Args:
+            key: What is drawn: the time axis stays where it is when the
+                key is that of the trace drawn before.
+            trace: The trace, indexed by ``time``; None draws nothing.
+            events: The events of the recording, indexed by ``onset``
+                and ``event_id`` (a ``duration`` column is read for
+                spans); None or empty draws none.
+            label: The name of the value axis and of the trace.
+            types: The event types, in the order of their colours.
+            windows: The window ``(start, end)`` in s of each type, for
+                spans; None spans the duration of each event. A type
+                without a window gets no span.
+            fit: The fit, on the index of ``trace``; None draws none.
+            fit_label: Its name in the legend.
+            info: What the line above the plots says.
+        """
+        same = key is not None and key == self._key and trace is not None
+        x_range = self.trace.x_range() if same else None
+        self.trace.clear()
+        self.raster, self.spans = {}, {}
+        self._key = key if trace is not None else None
+        self.info.setText(info)
+        if trace is None:
+            return
+        types = list(types or [])
+        if events is not None and len(events):
+            found = sorted(set(events.index.get_level_values("event_id")) - set(types))
+            types += found
+        shown = self.events_shown_as() if events is not None and len(events) else "none"
+        if shown == "raster" and types:
+            row = self.trace.add_plot()
+            plot = self.trace.plots[row]
+            vb = plot.getViewBox()
+            vb.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
+            vb.invertY(True)
+            plot.setYRange(-0.6, len(types) - 0.4, padding=0)
+            axis = plot.getAxis("left")
+            axis.setTicks([[(n, name) for n, name in enumerate(types)], []])
+            # every name of a type is written
+            font = QtGui.QFont(self.font())
+            font.setPointSizeF(max(6.0, font.pointSizeF() - 1))
+            axis.setStyle(textFillLimits=[(0, 1.0)], tickFont=font)
+            plot.showGrid(x=True, y=False, alpha=0.15)
+            height = 14 + _RASTER_ROW * len(types)
+            plot.setMaximumHeight(height)
+            plot.setMinimumHeight(height)
+            onsets = index_seconds(events.index.get_level_values("onset"))
+            names = events.index.get_level_values("event_id")
+            for n, name in enumerate(types):
+                at = onsets[names == name]
+                if len(at) == 0:
+                    continue
+                color = type_color(n)
+                item = pg.ScatterPlotItem(
+                    x=at, y=np.full(len(at), n), symbol="|", size=14, pxMode=True,
+                    pen=pg.mkPen(color, width=1.5), brush=pg.mkBrush(color),
+                )
+                plot.addItem(item)
+                self.raster[name] = item
+        row = self.trace.add_plot(label, legend=True)
+        plot = self.trace.plots[row]
+        seconds = index_seconds(trace.index)
+        self.trace.add_curve(row, "trace", seconds, trace.to_numpy(dtype=float), _TRACE_COLOR,
+                             name=label)
+        if fit is not None:
+            self.trace.add_curve(row, "fit", seconds, fit.to_numpy(dtype=float), _FIT_COLOR,
+                                 name=fit_label, width=2.0)
+        if shown == "spans":
+            onsets = index_seconds(events.index.get_level_values("onset"))
+            names = events.index.get_level_values("event_id")
+            durations = (
+                events["duration"].to_numpy(dtype=float) if "duration" in events
+                else np.zeros(len(events))
+            )
+            for n, name in enumerate(types):
+                of_type = names == name
+                if windows is None:
+                    ends = np.c_[onsets[of_type], onsets[of_type] + np.nan_to_num(durations[of_type])]
+                elif name in windows:
+                    a, b = windows[name]
+                    ends = np.c_[onsets[of_type] + a, onsets[of_type] + b]
+                else:
+                    continue
+                if len(ends) == 0:
+                    continue
+                item = SpansItem(type_color(n), 0.18)
+                item.setZValue(-10)
+                plot.addItem(item, ignoreBounds=True)
+                item.set_spans(ends)
+                self.spans[name] = item
+        if x_range is not None:
+            self.trace.set_x_range(*x_range)
+        else:
+            self.trace.show_all()

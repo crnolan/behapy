@@ -12,12 +12,16 @@ analysis.
   recording.
 - ``template_curves``: the templates of one event type, one row per
   recording or group.
+- ``template_fit``: the fit of the templates, or of the scales of the
+  events, on the trace of one recording.
 
 An offset of ``extract_erts`` is a number of samples; these give it in
 seconds, as ``offset_s``, which needs the sampling rate.
 """
 
 from __future__ import annotations
+
+from dataclasses import astuple
 
 import numpy as np
 import pandas as pd
@@ -30,6 +34,7 @@ __all__ = [
     "ert_summary",
     "event_counts",
     "template_curves",
+    "template_fit",
 ]
 
 LEVELS = list(RecordingId.LEVELS)
@@ -181,3 +186,127 @@ def template_curves(templates: pd.DataFrame | pd.Series, event_type: str) -> pd.
     curves = curves.sort_index(axis=1)
     curves.columns = pd.Index(np.asarray(curves.columns, dtype=float), name="offset_s")
     return curves
+
+
+def _nanoseconds(index: pd.Index) -> np.ndarray:
+    """Times in nanoseconds: of an index of timedeltas, or of seconds."""
+    if isinstance(index, pd.TimedeltaIndex):
+        return np.asarray(index.as_unit("ns").asi8, dtype=np.int64)
+    return np.rint(np.asarray(index, dtype=float) * 1e9).astype(np.int64)
+
+
+def _of_recording(frame, recording: tuple):
+    """The rows of one recording, without its levels; None without any."""
+    if frame is None or len(frame) == 0:
+        return None
+    try:
+        return frame.xs(recording, level=LEVELS, drop_level=True)
+    except KeyError:
+        return None
+
+
+def template_fit(
+    trace: pd.Series,
+    recording,
+    events: pd.DataFrame | None,
+    templates: pd.DataFrame | pd.Series,
+    *,
+    fs: float,
+    intercepts: pd.DataFrame | pd.Series | None = None,
+    scales: pd.DataFrame | None = None,
+) -> pd.Series:
+    """The fit of the templates on the trace of one recording.
+
+    A template is placed as ``build_templates`` and ``fit_event_scales``
+    place it: at the sample nearest the onset of its event, within half a
+    sample (an event without one is left out), with its offsets rounded
+    to samples; the templates of the recording are those whose levels
+    other than ``event_id`` and ``offset`` equal its own. Where the
+    templates of events overlap, they add.
+
+    Without ``scales`` it is the fit of the templates: the constant of the
+    recording (``intercepts``; 0 when it is NaN or not given) plus the
+    template of each event. With ``scales`` it is the fit of the scales of
+    the events: the constant of the event's cluster plus the template of
+    each event times its scale; an event whose ``status`` is not ``"ok"``
+    is left out.
+
+    Args:
+        trace: The data of the recording, indexed by ``time`` (timedeltas,
+            or seconds), increasing: the dF/F or z of a signal of a
+            ``Preprocessed``.
+        recording: The recording: a ``RecordingId`` or the tuple of its
+            five values.
+        events: An events frame; the events of other recordings are left
+            out. Not read with ``scales``, which has a row per event.
+        templates: ``TemplateFit.templates``, or the frame of it that a
+            recipe saves (one column, ``template``).
+        fs: The sampling rate of the trace in Hz.
+        intercepts: ``TemplateFit.intercepts``, or the frame of it that a
+            recipe saves, indexed by the recording levels.
+        scales: The table of ``fit_event_scales``.
+
+    Returns:
+        A Series named ``fit`` on the index of ``trace``: NaN at the
+        samples that no template covers.
+    """
+    if isinstance(recording, RecordingId):
+        recording = astuple(recording)
+    recording = tuple(recording)
+    if isinstance(templates, pd.DataFrame):
+        templates = templates.iloc[:, 0]
+    nothing = pd.Series(np.nan, index=trace.index, name="fit")
+    if len(trace) == 0:
+        return nothing
+    # the templates of the recording: {event type: (sample offsets, values)}
+    levels = [n for n in templates.index.names if n not in ("event_id", "offset")]
+    own = templates
+    if levels:
+        try:
+            own = templates.xs(
+                tuple(recording[LEVELS.index(n)] for n in levels), level=levels, drop_level=True
+            )
+        except KeyError:
+            return nothing
+    placed = {}
+    for name, values in own.groupby(level="event_id", sort=False):
+        offsets = values.index.get_level_values("offset").to_numpy(dtype=float)
+        placed[name] = (np.rint(offsets * fs).astype(np.int64), values.to_numpy(dtype=float))
+    # the events, with their weight and the constant under them
+    if scales is not None:
+        rows = _of_recording(scales, recording)
+        if rows is None:
+            return nothing
+        rows = rows[rows["status"].to_numpy() == "ok"]
+        weights = rows["scale"].to_numpy(dtype=float)
+        constants = rows["cluster_intercept"].to_numpy(dtype=float)
+    else:
+        rows = _of_recording(events, recording)
+        if rows is None:
+            return nothing
+        constant = np.nan
+        if intercepts is not None:
+            if isinstance(intercepts, pd.DataFrame):
+                intercepts = intercepts.iloc[:, 0]
+            constant = intercepts.get(recording, np.nan)
+        weights = np.ones(len(rows))
+        constants = np.full(len(rows), float(constant) if np.isfinite(constant) else 0.0)
+    # the samples of the trace on their grid, and the sample of each event
+    time = _nanoseconds(pd.Index(trace.index))
+    grid = np.rint((time - time[0]) * (fs / 1e9)).astype(np.int64)
+    n_grid = int(grid[-1]) + 1
+    onsets = _nanoseconds(pd.Index(rows.index.get_level_values("onset")))
+    nearest = pd.Index(time).get_indexer(
+        pd.Index(onsets), method="nearest", tolerance=pd.to_timedelta(0.5 / fs, unit="s").value
+    )
+    fit = np.zeros(n_grid)
+    base = np.full(n_grid, np.nan)
+    for i, name in enumerate(rows.index.get_level_values("event_id")):
+        if nearest[i] < 0 or name not in placed:
+            continue
+        offsets, values = placed[name]
+        at = grid[nearest[i]] + offsets
+        inside = (at >= 0) & (at < n_grid)
+        np.add.at(fit, at[inside], weights[i] * values[inside])
+        base[at[inside]] = constants[i]
+    return pd.Series((base + fit)[grid], index=trace.index, name="fit")

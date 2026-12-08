@@ -1004,6 +1004,105 @@ class SummariesTests(unittest.TestCase):
             summaries.template_curves(fit.fit.templates, "mag")
 
 
+class TemplateFitTests(unittest.TestCase):
+    """The fit of the templates on the trace of one recording, on a trace
+    made of known templates: the fits of the core give it back."""
+
+    REC_KEY = astuple(REC)
+
+    @classmethod
+    def setUpClass(cls):
+        offsets = np.arange(20) / FS
+        cls.shapes = {"a": np.sin(np.pi * offsets / 2.0), "b": -np.exp(-offsets)}
+        # (onset in s, type, scale): one event 0.03 s off its sample, two
+        # whose templates overlap, and one after the end, which no sample
+        # is within half a sample of
+        cls.placed = [(10.0, "a", 1.5), (30.03, "a", 0.5), (30.5, "b", 2.0), (60.0, "b", 1.0),
+                      (90.0, "a", 1.0), (120.0, "b", 0.8), (250.0, "a", 3.0)]
+        seconds = np.arange(int(200 * FS)) / FS
+        values = np.full(seconds.size, 0.3)
+        for onset, name, scale in cls.placed[:-1]:
+            at = int(round(onset * FS))
+            values[at:at + 20] += scale * cls.shapes[name]
+        time = pd.to_timedelta(seconds, unit="s").rename("time")
+        cls.trace = pd.Series(values, index=time, name="dff")
+        cls.data = pd.concat({cls.REC_KEY: cls.trace}, names=list(RecordingId.LEVELS))
+        index = pd.MultiIndex.from_tuples(
+            [(*cls.REC_KEY, pd.to_timedelta(onset, unit="s"), name) for onset, name, _ in cls.placed],
+            names=[*RecordingId.LEVELS, "onset", "event_id"],
+        )
+        cls.events = pd.DataFrame({"duration": 0.0}, index=index)
+        cls.templates = pd.Series(
+            np.concatenate([cls.shapes["a"], cls.shapes["b"]]),
+            index=pd.MultiIndex.from_product([["a", "b"], offsets], names=["event_id", "offset"]),
+            name="template",
+        )
+        cls.covered = np.zeros(seconds.size, dtype=bool)
+        for onset, _, _ in cls.placed[:-1]:
+            at = int(round(onset * FS))
+            cls.covered[at:at + 20] = True
+
+    def check(self, fit, scaled=None):
+        values = fit.to_numpy()
+        self.assertEqual(fit.name, "fit")
+        self.assertTrue(fit.index.equals(self.trace.index))
+        np.testing.assert_array_equal(np.isfinite(values), self.covered)
+        np.testing.assert_allclose(values[self.covered], self.trace.to_numpy()[self.covered],
+                                   rtol=0, atol=1e-9)
+
+    def test_the_scales_of_the_events(self):
+        from behapy.templates import fit_event_scales
+
+        scales = fit_event_scales(self.data, self.events, self.templates, fs=FS)
+        self.assertEqual(list(scales["status"]), ["ok"] * 6 + ["unmatched"])
+        for templates in (self.templates, self.templates.to_frame()):
+            self.check(summaries.template_fit(self.trace, REC, None, templates, fs=FS,
+                                              scales=scales))
+        # a recording levels given as a tuple, and times in seconds
+        seconds = self.trace.set_axis(self.trace.index.total_seconds())
+        fit = summaries.template_fit(seconds, self.REC_KEY, None, self.templates, fs=FS,
+                                     scales=scales)
+        np.testing.assert_array_equal(fit.to_numpy(), summaries.template_fit(
+            self.trace, REC, None, self.templates, fs=FS, scales=scales).to_numpy())
+
+    def test_the_templates_of_each_recording(self):
+        from behapy.templates import build_templates
+
+        # a trace with every scale 1, from which the templates come back
+        values = np.full(len(self.trace), 0.3)
+        for onset, name, _ in self.placed[:-1]:
+            at = int(round(onset * FS))
+            values[at:at + 20] += self.shapes[name]
+        trace = self.trace.copy()
+        trace[:] = values
+        data = pd.concat({self.REC_KEY: trace}, names=list(RecordingId.LEVELS))
+        # the end of the window is not in the templates
+        fit = build_templates(data, self.events, (0.0, 2.0), fs=FS, pooling="recording",
+                              min_events=1)
+        np.testing.assert_allclose(fit.intercepts.loc[self.REC_KEY], 0.3, atol=1e-9)
+        for templates, intercepts in ((fit.templates, fit.intercepts),
+                                      (fit.templates.to_frame(), fit.intercepts.to_frame())):
+            got = summaries.template_fit(trace, REC, self.events, templates, fs=FS,
+                                         intercepts=intercepts)
+            np.testing.assert_array_equal(np.isfinite(got.to_numpy()), self.covered)
+            np.testing.assert_allclose(got.to_numpy()[self.covered], values[self.covered],
+                                       rtol=0, atol=1e-9)
+        # without the constant, the templates alone
+        got = summaries.template_fit(trace, REC, self.events, fit.templates, fs=FS)
+        np.testing.assert_allclose(got.to_numpy()[self.covered], values[self.covered] - 0.3,
+                                   rtol=0, atol=1e-9)
+
+    def test_what_has_no_template(self):
+        # templates of another recording, and events of another recording
+        other = pd.concat({astuple(REC2): self.templates}, names=list(RecordingId.LEVELS))
+        fit = summaries.template_fit(self.trace, REC, self.events, other, fs=FS)
+        self.assertTrue(fit.isna().all())
+        fit = summaries.template_fit(self.trace, REC2, self.events, self.templates, fs=FS)
+        self.assertTrue(fit.isna().all())
+        empty = summaries.template_fit(self.trace.iloc[:0], REC, self.events, self.templates, fs=FS)
+        self.assertEqual(len(empty), 0)
+
+
 class PanelsTests(_TempRoot):
     def test_the_panels_of_each_method(self):
         self.assertEqual(panels.panels_for(None), panels.PANELS)

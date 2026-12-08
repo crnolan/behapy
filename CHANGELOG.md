@@ -372,7 +372,11 @@ preprocess again under a new derivative name.
   draw, as frames: the events per recording and type, the mean and
   standard error of the traces per type, the traces of one type one row
   per event, the mean trace per recording, and the templates of one type
-  one row per recording or group.
+  one row per recording or group. `template_fit` places the templates of
+  a fit on the trace of one recording as the fit places them: the
+  constant of the recording plus the template of each event, or, with
+  the scales of the events, the constant of each cluster plus each
+  template times its scale.
 - `behapy.workbench.panels` says what a preview of a normalised
   recording draws, for the dashboard and the desktop app alike: the
   panels and their curves (`panel_curves`), the panels a method fills
@@ -428,6 +432,13 @@ preprocess again under a new derivative name.
   template of each recording or group, the events placed and skipped,
   the scales and their distribution, and what the fit used. A run takes
   place in a worker process, with progress and cancel.
+- Under the views, the trace of one recording (chosen in a list, or by a
+  click in the table of the recordings) is drawn with its events, as a
+  raster above the trace (a row per type) or as spans on it (the window
+  of the traces or templates shown, or the duration of each event), and
+  with the fit of the templates shown, each template scaled by its
+  event's fit or not. The events are those of the result shown, or
+  those after the steps when none is shown.
 - A result is saved as an analysis of the project (`derivatives/<name>/`)
   or exported into a folder as parquet or CSV with `recipe.json` and a
   script that writes the tables there again. The saved analyses are

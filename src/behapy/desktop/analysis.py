@@ -5,8 +5,10 @@ project: the data (a derivative, a signal, ``dff`` or ``z``, and whether
 recordings normalised with different methods may be analysed together),
 the events recipe (its steps, with the events of each type per
 recording after them), the event-related traces (``extract_erts``) and
-the templates with the scales of the events (``two_level_fit``). A run
-takes place in a worker process (``JobPool``), with progress and cancel.
+the templates with the scales of the events (``two_level_fit``). Under
+the views, the trace of a recording is drawn with its events and the fit
+of the templates shown. A run takes place in a worker process
+(``JobPool``), with progress and cancel.
 A result is shown in its views, saved as an analysis of the project
 (``derivatives/<name>/``, through ``Dataset.save_analysis``) or exported
 to a folder with its recipe and the script that makes it again. The
@@ -18,12 +20,13 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import astuple
 
 import numpy as np
 import pandas as pd
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from behapy.dataset import Dataset
+from behapy.dataset import Dataset, RecordingId
 from behapy.workbench import (
     PROGRESS,
     ErtRecipe,
@@ -35,11 +38,11 @@ from behapy.workbench import (
     recipe_to_dict,
 )
 from behapy.workbench.recipes import QUANTITIES
-from behapy.workbench.summaries import event_counts
+from behapy.workbench.summaries import event_counts, template_fit
 
 from . import export as _export
 from .recipe_forms import ErtForm, StepDialog, TemplateForm, describe_step
-from .views import ErtView, TemplateView
+from .views import ErtView, RecordingView, TemplateView
 from .widgets import FrameModel, LogPane, QtLogHandler
 
 __all__ = ["AnalysisWindow"]
@@ -98,6 +101,18 @@ def _analysis_rows(dataset) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["analysis", "source", "kind", "tables", "state"])
 
 
+def _windows(recipe, types: list) -> dict | None:
+    """The window of each event type in a recipe, in s; None without a
+    recipe."""
+    if recipe is None:
+        return None
+    window = recipe.window
+    if isinstance(window, dict):
+        return {name: tuple(w) for name, w in window.items()}
+    fitted = getattr(recipe, "event_types", None) or types
+    return {name: tuple(window) for name in fitted}
+
+
 def _fit_info(fit) -> dict:
     """What a ``TemplateFit`` holds besides its tables."""
     info = {
@@ -149,6 +164,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-analyses")
         self._listing = None
         self._list_again = False
+        # the events after the steps (None when a step fails), and what
+        # the view of a recording read last: (key, trace, fs) and
+        # (derivative, events recipe, events)
+        self._events_now = None
+        self._view_trace = None
+        self._view_events = None
         self._build()
         self.log_handler = QtLogHandler(logging.INFO)
         self.log_handler.emitter.record.connect(self.log.add)
@@ -223,7 +244,15 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         layout.addLayout(row)
         layout.addWidget(self.state)
         layout.addWidget(self.shown_label)
-        layout.addWidget(self.results, 1)
+        self.recording_view = RecordingView()
+        self.recording_view.changed.connect(self.update_recording_view)
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        split.addWidget(self.results)
+        split.addWidget(self.recording_view)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setSizes([500, 420])
+        layout.addWidget(split, 1)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.name, 1)
         row.addWidget(self.overwrite)
@@ -259,10 +288,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.derivative_box.setToolTip("The derivative of preprocessed recordings to analyse")
         self.derivative_box.currentIndexChanged.connect(lambda _: self.choose_derivative())
         self.signal_box = QtWidgets.QComboBox()
-        self.signal_box.currentIndexChanged.connect(lambda _: self.check_data())
+        self.signal_box.currentIndexChanged.connect(lambda _: self._data_changed())
         self.quantity_box = QtWidgets.QComboBox()
         self.quantity_box.addItems(QUANTITIES)
         self.quantity_box.setToolTip("dF/F, or its z-score per recording")
+        self.quantity_box.currentIndexChanged.connect(lambda _: self.update_recording_view())
         self.mixed = QtWidgets.QCheckBox("Analyse recordings normalised with different methods together")
         self.mixed.toggled.connect(lambda _: self.check_data())
         form.addRow("Derivative", self.derivative_box)
@@ -279,6 +309,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
         table.verticalHeader().setVisible(False)
+        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setToolTip("Click a recording to draw its trace under the views")
+        table.selectionModel().currentRowChanged.connect(
+            lambda current, _: self._recording_clicked(current.row())
+        )
         self.recordings_table = table
         layout.addWidget(table, 1)
         return tab
@@ -424,6 +459,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.derivative_box.setCurrentText(name)
             return
         self.derivative = None
+        self._view_trace = self._view_events = None
         name = self.derivative_box.currentText()
         signal = self.signal_box.currentText()
         self.signal_box.blockSignals(True)
@@ -439,13 +475,24 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self.signal_box.setCurrentText(signal)
             self.recordings_model.set_frame(self.derivative.recordings)
             self.recordings_table.resizeColumnsToContents()
+            keys = dict.fromkeys(key[:5] for key in self.derivative.recordings.index)
+            self.recording_view.set_recordings([RecordingId(*key) for key in keys])
         else:
             self.recordings_model.set_frame(None)
+            self.recording_view.set_recordings([])
             if self.dataset is not None and not name:
                 self._data_error("The project has no derivative of preprocessed recordings.")
         self.signal_box.blockSignals(False)
         self.check_data()
         self.update_events()
+
+    def _data_changed(self) -> None:
+        self.check_data()
+        self.update_recording_view()
+
+    def _recording_clicked(self, row: int) -> None:
+        if row >= 0:
+            self.recording_view.choose(RecordingId(*self.recordings_model.key(row)[:5]))
 
     def _data_error(self, text: str) -> None:
         self.data_message.setStyleSheet(_ERROR_STYLE)
@@ -515,9 +562,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.step_list.addItem(describe_step(step))
         if 0 <= current < len(self.steps):
             self.step_list.setCurrentRow(current)
+        self._events_now = None
         if self.derivative is None:
             self.counts_model.set_frame(None)
             self.events_message.setText("")
+            self.update_recording_view()
             return
         events = self.derivative.events
         for n, step in enumerate(self.steps, start=1):
@@ -531,6 +580,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 )
                 break
         else:
+            self._events_now = events
             self.events_message.setStyleSheet("")
             self.events_message.setText(
                 f"{len(events)} events of {events.index.get_level_values('event_id').nunique()} "
@@ -538,6 +588,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             )
         self.counts_model.set_frame(event_counts(events))
         self.counts_table.resizeColumnsToContents()
+        self.update_recording_view()
 
     def add_step(self, step, index: int | None = None) -> None:
         self.steps.insert(len(self.steps) if index is None else index, step)
@@ -671,6 +722,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.script.setPlainText("")
             self.shown_label.setText("Nothing is shown yet.")
             self._update_actions()
+            self.update_recording_view()
             return
         recipe = shown["recipe"]
         tables = shown["tables"]
@@ -699,6 +751,109 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             title = recipe.title if recipe is not None else "Tables"
             self.shown_label.setText(f"{title}: the saved analysis {shown['analysis']!r}.")
         self._update_actions()
+        self.update_recording_view()
+
+    # ------------------------------------------------------------------
+    # The trace of a recording
+
+    def _view_source(self):
+        """The signal and quantity of the trace, the recipe whose events
+        are drawn (None: the steps of the Events tab) and its tables: those
+        of the result shown, when it was run on the chosen derivative."""
+        shown = self.shown
+        if (
+            shown is not None and hasattr(shown["recipe"], "signal")
+            and shown["derivative"] is not None and self.derivative is not None
+            and shown["derivative"].name == self.derivative.name
+        ):
+            recipe = shown["recipe"]
+            return recipe.signal, recipe.quantity, recipe, shown["tables"]
+        return self.signal_box.currentText(), self.quantity_box.currentText(), None, {}
+
+    def _trace_of(self, key) -> tuple:
+        """The trace of ``(derivative, recording, signal, quantity)`` and
+        its sampling rate; the trace is None when the recording has no such
+        signal."""
+        if self._view_trace is not None and self._view_trace[0] == key:
+            return self._view_trace[1:]
+        name, rec, signal, quantity = key
+        pre = self.derivative.dataset.load_preprocessed(rec, name)
+        trace = None
+        if signal in set(pre.data.columns.get_level_values(0)):
+            trace = pre.z(signal) if quantity == "z" else pre[signal]["dff"]
+        self._view_trace = (key, trace, pre.fs)
+        return trace, pre.fs
+
+    def _events_of(self, recipe: EventsRecipe):
+        """The events of the derivative after a recipe; None when it fails."""
+        cached = self._view_events
+        if cached is not None and cached[0] is self.derivative and cached[1] == recipe:
+            return cached[2]
+        try:
+            events = recipe.run(self.derivative)
+        except Exception:
+            events = None
+        self._view_events = (self.derivative, recipe, events)
+        return events
+
+    def update_recording_view(self) -> None:
+        """Draw the trace of the chosen recording under the views, with
+        its events (of the result shown, or after the steps of the Events
+        tab) and the fit of the templates shown."""
+        view = self.recording_view
+        rec = view.current()
+        signal, quantity, recipe, tables = self._view_source()
+        view.set_fit_available("templates" in tables, "scales" in tables)
+        if self.derivative is None or rec is None or not signal:
+            view.draw(None, None, info="No recording is drawn.")
+            return
+        key = (self.derivative.name, rec, signal, quantity)
+        try:
+            trace, fs = self._trace_of(key)
+        except Exception as e:  # a file that does not load is shown, not raised
+            view.draw(None, None, info=f"The trace of {rec.stem} does not load: {e}")
+            return
+        if trace is None:
+            view.draw(None, None, info=f"{rec.stem} has no signal {signal!r}.")
+            return
+        notes = []
+        if recipe is not None:
+            events = self._events_of(recipe.events)
+            if events is None:
+                notes.append("The events of the result shown cannot be made again.")
+        else:
+            events = self._events_now
+            if events is None:
+                notes.append("A step of the events fails: no events are drawn.")
+        types, own = [], None
+        if events is not None:
+            types = sorted(set(events.index.get_level_values("event_id")))
+            levels = list(RecordingId.LEVELS)
+            try:
+                own = events.xs(astuple(rec), level=levels)
+            except KeyError:
+                own = events.iloc[:0].droplevel(levels)
+        fit, fit_label = None, ""
+        if view.show_fit.isEnabled() and view.show_fit.isChecked() and events is not None:
+            scales = None
+            if view.scaled.isEnabled() and view.scaled.isChecked():
+                scales = tables["scales"]
+                try:
+                    rows = scales.xs(astuple(rec), level=list(RecordingId.LEVELS))
+                    skipped = int((rows["status"] != "ok").sum())
+                except KeyError:
+                    skipped = 0
+                if skipped:
+                    notes.append(f"{skipped} events without a scale are left out of the fit.")
+            fit = template_fit(trace, rec, events, tables["templates"], fs=fs,
+                               intercepts=tables.get("intercepts"), scales=scales)
+            fit_label = "fit, scaled per event" if scales is not None else "fit of the templates"
+        n = 0 if own is None else len(own)
+        source = "of the result shown" if recipe is not None else "after the steps"
+        info = f"{rec.stem}: {quantity} of {signal!r}; {n} events {source}."
+        view.draw(key, trace, own, label=f"{signal} {quantity}", types=types,
+                  windows=_windows(recipe, types), fit=fit, fit_label=fit_label,
+                  info=" ".join([info, *notes]))
 
     # ------------------------------------------------------------------
     # Saving, export and the saved analyses
