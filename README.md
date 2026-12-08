@@ -1,6 +1,21 @@
 # behapy
 Behavioural neuroscience data wrangling and analysis tools
 
+> **behapy 0.9.0 is available for testing on the
+> [`dev` branch](https://github.com/crnolan/behapy/tree/dev).** It rewrites
+> the preprocessing and analysis interfaces and needs Python 3.14 or later.
+> Install it with:
+>
+> ```bash
+> pip install "behapy[dashboard] @ git+https://github.com/crnolan/behapy@dev"
+> ```
+>
+> Leave out `[dashboard]` if you do not need the dashboard and the viewer.
+> [The changelog](https://github.com/crnolan/behapy/blob/dev/CHANGELOG.md)
+> lists what changed, and `behapy convert <root>` reports what a project
+> and its scripts need. The rest of this page describes 0.0.3, the version
+> on this branch.
+
 ## Installation
 
 Execute the following from the project folder in a shell with conda on the path:
