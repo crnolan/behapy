@@ -241,6 +241,11 @@ preprocess again under a new derivative name.
   `fixed_window_erts` skips events without a data sample. `extract_erts`
   takes a Series, such as `Derivative.dff(signal)`, as a frame of one
   column, as `build_templates` does.
+- `extract_erts`, `build_templates`, `fit_event_scales` and
+  `two_level_fit` take `progress=`, a function called as
+  `progress(done, total, recording)` after each recording, for a window
+  that shows the progress; `extract_erts` shows its `tqdm` bar only
+  without it.
 - `build_templates` and `fit_templates` of `behapy.events` are
   `build_templates` and `fit_event_scales` of `behapy.templates`, whose
   solver functions are under `behapy.templates.solvers` and
