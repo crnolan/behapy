@@ -19,6 +19,11 @@ last bit.
 
 ``tables(result)`` gives the outputs of a recipe as frames by name: the
 script writes each to ``<name>.parquet`` in its output folder.
+``save(derivative, result, name)`` saves them as an analysis of the
+project (``Dataset.save_analysis``), with the recipe and its script.
+
+``recipe_to_dict`` and ``recipe_from_dict`` give a recipe as a value
+that JSON holds, and back: the form in which an analysis keeps it.
 """
 
 from __future__ import annotations
@@ -52,6 +57,8 @@ __all__ = [
     "Relabel",
     "SelectTypes",
     "TemplateRecipe",
+    "recipe_from_dict",
+    "recipe_to_dict",
 ]
 
 # The quantities of a signal that a recipe can analyse: the methods of
@@ -326,7 +333,7 @@ class _Script:
         """(name, expression) of each table that the script writes."""
         return []
 
-    def to_script(self, derivative: Derivative, output=None) -> str:
+    def to_script(self, derivative: Derivative, output=None, *, analysis=None) -> str:
         """A Python script that makes the calls of ``run`` on the derivative.
 
         It imports only behapy, numpy and pandas, and reads the derivative
@@ -338,11 +345,19 @@ class _Script:
             output: A folder into which the script writes each table of
                 ``tables`` as ``<name>.parquet``, or None for a script
                 that writes nothing.
+            analysis: The name of an analysis, for the script that
+                ``save`` keeps as ``derivatives/<analysis>/script.py``:
+                it finds the project from its own path, two folders up,
+                and writes the tables beside itself, so that it still
+                runs when the project is moved. Not with ``output``.
 
         Raises:
-            ValueError: If the Derivative was made with filters.
+            ValueError: If the Derivative was made with filters, or both
+                ``output`` and ``analysis`` are given.
         """
         _check_whole(derivative)
+        if output is not None and analysis is not None:
+            raise ValueError("Give output or analysis, not both.")
         imports = {"behapy.dataset": {"Dataset"}}
         for module, names in self._imports().items():
             imports.setdefault(module, set()).update(names)
@@ -355,20 +370,55 @@ class _Script:
         lines += ["from pathlib import Path", "", "import numpy as np", "import pandas as pd", ""]
         for module in sorted(imports):
             lines.append(f"from {module} import {', '.join(sorted(imports[module]))}")
-        lines += [
-            "",
-            f"ROOT = Path({_literal(str(derivative.dataset.root))})",
-            f"DERIVATIVE = {_literal(derivative.name)}",
-        ]
-        if output is not None:
-            lines.append(f"OUTPUT = Path({_literal(str(output))})")
+        root = f"Path({_literal(str(derivative.dataset.root))})"
+        folder = None if output is None else f"Path({_literal(str(output))})"
+        if analysis is not None:
+            # the script is derivatives/<analysis>/script.py
+            root = "Path(__file__).resolve().parents[2]"
+            folder = "Path(__file__).resolve().parent"
+        lines += ["", f"ROOT = {root}", f"DERIVATIVE = {_literal(derivative.name)}"]
+        if folder is not None:
+            lines.append(f"OUTPUT = {folder}")
         lines += ["", "pre = Dataset(ROOT).derivative(DERIVATIVE)", ""]
         lines += self._lines()
-        if output is not None:
+        if folder is not None:
             lines += ["", "OUTPUT.mkdir(parents=True, exist_ok=True)"]
             for name, expression in self._writes():
                 lines.append(f'{expression}.to_parquet(OUTPUT / "{name}.parquet")')
         return "\n".join(lines) + "\n"
+
+    def save(self, derivative: Derivative, result, name: str, *, overwrite: bool = False):
+        """Save a result of ``run`` as an analysis of the project.
+
+        ``Dataset.save_analysis`` writes ``derivatives/<name>/``: the
+        tables of the result, this recipe (``recipe_to_dict``) and its
+        script (``to_script`` with ``analysis=name``), which makes the
+        tables again.
+
+        Args:
+            derivative: The derivative that ``run`` was given, which must
+                hold all its recordings.
+            result: What ``run`` returned.
+            name: The name of the analysis.
+            overwrite: Whether to replace an analysis of that name.
+
+        Returns:
+            The folder of the analysis, a ``pathlib.Path``.
+
+        Raises:
+            ValueError, FileExistsError, FileNotFoundError: As
+            ``Dataset.save_analysis``; ValueError also if the Derivative
+            was made with filters.
+        """
+        script = self.to_script(derivative, analysis=name)
+        return derivative.dataset.save_analysis(
+            name,
+            self.tables(result),
+            source=derivative.name,
+            recipe=recipe_to_dict(self),
+            script=script,
+            overwrite=overwrite,
+        )
 
 
 @dataclass(frozen=True)
@@ -677,3 +727,95 @@ class TemplateRecipe(_Script):
         if self.per_event:
             writes.append(("scales", "fit.scales"))
         return writes
+
+
+# ----------------------------------------------------------------------
+# A recipe as a value of JSON
+
+# The classes that a recipe holds, by name
+_TYPES = {
+    cls.__name__: cls
+    for cls in (EventsRecipe, ErtRecipe, TemplateRecipe, *STEPS, Group, Shrink)
+}
+# The forms of a JSON object that stand for what JSON does not hold
+_TAGS = ({"type", "args"}, {"list"}, {"float"}, {"dict"})
+
+
+def _encode(value):
+    if isinstance(value, tuple(_TYPES.values())):
+        args = {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
+        return {"type": type(value).__name__, "args": args}
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        value = float(value)
+        return value if math.isfinite(value) else {"float": repr(value)}
+    if isinstance(value, tuple):
+        return [_encode(v) for v in value]
+    if isinstance(value, list):
+        return {"list": [_encode(v) for v in value]}
+    if isinstance(value, dict):
+        encoded = {str(k): _encode(v) for k, v in value.items()}
+        return {"dict": encoded} if set(encoded) in _TAGS else encoded
+    raise TypeError(f"A recipe cannot hold {value!r}.")
+
+
+def _decode(value):
+    if isinstance(value, list):
+        return tuple(_decode(v) for v in value)
+    if not isinstance(value, dict):
+        return value
+    keys = set(value)
+    if keys == {"type", "args"} and isinstance(value["type"], str):
+        cls = _TYPES.get(value["type"])
+        if cls is None or not isinstance(value["args"], dict):
+            raise ValueError(f"Not a part of a recipe: {value!r}.")
+        args = {k: _decode(v) for k, v in value["args"].items()}
+        try:
+            return cls(**args)
+        except TypeError as e:
+            raise ValueError(f"Not the arguments of {cls.__name__}: {e}") from None
+    if keys == {"list"} and isinstance(value["list"], list):
+        return [_decode(v) for v in value["list"]]
+    if keys == {"float"} and value["float"] in ("inf", "-inf", "nan"):
+        return float(value["float"])
+    if keys == {"dict"} and isinstance(value["dict"], dict):
+        value = value["dict"]
+    return {k: _decode(v) for k, v in value.items()}
+
+
+def recipe_to_dict(recipe) -> dict:
+    """A recipe as a value that JSON holds, without loss.
+
+    A recipe, a step, a ``Group`` or a ``Shrink`` is ``{"type": <class
+    name>, "args": {<attribute>: <value>}}``; a tuple is a JSON array,
+    a list is ``{"list": [...]}``, a number that is not finite is
+    ``{"float": "inf"}`` (or ``"-inf"``, ``"nan"``), and a dict whose
+    keys are those of one of these forms is ``{"dict": {...}}``.
+    ``recipe_from_dict`` gives the recipe back, equal to this one.
+
+    Args:
+        recipe: An ``EventsRecipe``, ``ErtRecipe`` or ``TemplateRecipe``.
+    """
+    if not isinstance(recipe, _Script):
+        raise TypeError(f"Not a recipe: {recipe!r}.")
+    return _encode(recipe)
+
+
+def recipe_from_dict(data: dict):
+    """The recipe of a value that ``recipe_to_dict`` gave.
+
+    Raises:
+        ValueError: If the value is not a recipe of this version: a
+            class that it does not know, arguments that the class does
+            not take, or values that the class refuses.
+    """
+    try:
+        recipe = _decode(data)
+    except TypeError as e:
+        raise ValueError(f"Not a recipe: {e}") from None
+    if not isinstance(recipe, _Script):
+        raise ValueError(f"Not a recipe: {data!r}.")
+    return recipe

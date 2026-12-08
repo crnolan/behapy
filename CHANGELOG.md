@@ -81,6 +81,21 @@ preprocess again under a new derivative name.
   `preprocess` stores what it returns. `Dataset.effective_config(rec)` is
   the config that a recording gets: that of the project with the
   settings of the recording in it. The dashboard previews with both.
+- `preprocess` writes `dataset_description.json` of a derivative that
+  has none (BIDS: a derivative dataset whose source is `rawdata`), and
+  keeps one that is there.
+- `Dataset.save_analysis(name, tables, source=..., recipe=...,
+  script=...)` saves an analysis of a derivative as
+  `derivatives/<name>/`: a BIDS derivative of its own, whose description
+  names the derivative it analysed, with each table as
+  `<table>.parquet`, the script that makes them as `script.py`, and
+  `analysis.json`, which holds the recipe and, for each recording of the
+  source, the config it was preprocessed with and a SHA-256 of its files
+  and its events file. `load_analysis(name)` returns an `Analysis`,
+  `analyses()` lists them, and `analysis_is_stale(name)` gives the
+  recordings whose data changed since, or that were added or taken out.
+  `derivatives()` does not list an analysis, and `preprocess` refuses
+  its name.
 
 ### The config
 
@@ -319,6 +334,11 @@ preprocess again under a new derivative name.
   `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
   writes a script that gives the same tables to the last bit.
+  `save(derivative, result, name)` saves the tables as an analysis of
+  the project with the recipe and a script that finds the project from
+  its own path, so that it still runs when the project moves.
+  `recipe_to_dict` and `recipe_from_dict` give a recipe as JSON holds
+  it, and back, without loss.
 - `behapy.workbench.panels` says what a preview of a normalised
   recording draws, for the dashboard and the desktop app alike: the
   panels and their curves (`panel_curves`), the panels a method fills

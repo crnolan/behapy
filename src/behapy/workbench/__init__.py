@@ -14,7 +14,11 @@ tested without a display.
   long calls, with progress, logs and cancel.
 - ``EventsRecipe``, ``ErtRecipe`` and ``TemplateRecipe``
   (``behapy.workbench.recipes``): the calls of event extraction as data,
-  run on a derivative or written as a script.
+  run on a derivative, written as a script, or saved with their tables
+  as an analysis of the project; ``recipe_to_dict`` and
+  ``recipe_from_dict`` give a recipe as JSON holds it, and back.
+- ``behapy.workbench.panels``: what a preview of preprocessing draws,
+  panel by panel, for the dashboard and the app.
 """
 
 from .jobs import PROGRESS, Job, JobPool, JobState, LogEntry
@@ -25,6 +29,8 @@ from .recipes import (
     Relabel,
     SelectTypes,
     TemplateRecipe,
+    recipe_from_dict,
+    recipe_to_dict,
 )
 from .session import (
     BatchResult,
@@ -53,4 +59,6 @@ __all__ = [
     "SelectTypes",
     "TemplateRecipe",
     "preprocess_recordings",
+    "recipe_from_dict",
+    "recipe_to_dict",
 ]

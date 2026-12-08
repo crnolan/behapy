@@ -459,7 +459,7 @@ class PreprocessRejectionsFileTests(unittest.TestCase):
             fn.unlink()
             stored = _files(root)
             self.assertEqual(
-                sum(name.startswith("derivatives/test/") for name in stored), 2
+                sum(name.startswith("derivatives/test/sub-") for name in stored), 2
             )
             with self.assertLogs("behapy.dataset", level=logging.WARNING):
                 self.assertIs(
@@ -481,7 +481,7 @@ class PreprocessRejectionsFileTests(unittest.TestCase):
                         dataset.preprocess(REC, "test"), PreprocessStatus.WRITTEN
                     )
                 written = sorted(
-                    fn.suffix for fn in (Path(root) / "derivatives/test").rglob("*.*")
+                    fn.suffix for fn in (Path(root) / "derivatives/test").glob("sub-*/ses-*/fp/*")
                 )
                 self.assertEqual(written, [".json", ".parquet"])
                 pre = dataset.load_preprocessed(REC, "test")

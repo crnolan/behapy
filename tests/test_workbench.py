@@ -48,6 +48,8 @@ from behapy.workbench import (
     SelectTypes,
     TemplateRecipe,
     preprocess_recordings,
+    recipe_from_dict,
+    recipe_to_dict,
 )
 from behapy.workbench import panels
 from behapy.workbench import session as session_module
@@ -772,6 +774,111 @@ class RecipeTests(unittest.TestCase):
         RECIPES["group_bspline"].run(self.pre, progress=lambda *a: calls.append(a))
         self.assertEqual([c[:2] for c in calls], [(1, 2), (2, 2), (1, 2), (2, 2)])
 
+    def test_a_recipe_as_json_and_back(self):
+        for name, recipe in RECIPES.items():
+            with self.subTest(recipe=name):
+                text = json.dumps(recipe_to_dict(recipe), allow_nan=False)
+                back = recipe_from_dict(json.loads(text))
+                self.assertEqual(back, recipe)
+                self.assertEqual(back.to_script(self.pre), recipe.to_script(self.pre))
+        self.assertEqual(
+            recipe_to_dict(ErtRecipe("sig", (-1, 2))),
+            {
+                "type": "ErtRecipe",
+                "args": {
+                    "signal": "sig", "window": [-1.0, 2.0], "method": None,
+                    "baseline_window": None, "quantity": "dff", "mixed_methods": "raise",
+                    "events": {"type": "EventsRecipe", "args": {"steps": []}},
+                },
+            },
+        )
+        # a list and a tuple stay apart, as do a dict and the forms
+        for recipe in (
+            TemplateRecipe("sig", (-1, 2), pooling=Shrink(
+                levels=[("subject",), ("task",)], penalty=[30.0, float("-inf")]
+            )),
+            TemplateRecipe("sig", (-1, 2), pooling=Group(("subject", "task"))),
+            ErtRecipe("sig", {"type": (-1, 2), "args": (0, 1)}, events=EventsRecipe([
+                Relabel("label", {"list": {"a": "b"}, "dict": {"c": "d"}}),
+                Relabel("label", {"float": {"a": "b"}}),
+                Relabel("label", {"dict": {"type": "x", "args": "y"}}),
+            ])),
+        ):
+            with self.subTest(recipe=recipe):
+                text = json.dumps(recipe_to_dict(recipe), allow_nan=False)
+                self.assertEqual(recipe_from_dict(json.loads(text)), recipe)
+        # what is not a recipe of this version
+        for data in (
+            {"type": "Unknown", "args": {}},
+            {"type": "ErtRecipe", "args": {"signal": "sig"}},
+            {"type": "ErtRecipe", "args": {"signal": "sig", "window": [-1, 2], "colour": 1}},
+            {"type": "ErtRecipe", "args": {"signal": "sig", "window": [-1, 2], "method": "mean"}},
+            {"type": "ErtRecipe", "args": {"signal": "sig", "window": "x"}},
+            {"type": "ErtRecipe", "args": [1]},
+            {"type": "SelectTypes", "args": {"types": ["a"]}},
+            {"steps": []},
+            [1, 2],
+            None,
+        ):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                recipe_from_dict(data)
+        with self.assertRaises(TypeError):
+            recipe_to_dict(SelectTypes(["a"]))
+
+    def test_a_recipe_saved_as_an_analysis(self):
+        dataset = self.pre.dataset
+        saved = {}
+        for name in ("events", "erts_per_type", "group_bspline"):
+            recipe = RECIPES[name]
+            result = recipe.run(self.pre)
+            folder = recipe.save(self.pre, result, f"saved_{name}")
+            self.addCleanup(__import__("shutil").rmtree, folder, True)
+            saved[name] = recipe.tables(result)
+            analysis = dataset.load_analysis(f"saved_{name}")
+            self.assertEqual(analysis.source, "d")
+            self.assertEqual(recipe_from_dict(analysis.recipe), recipe)
+            self.assertEqual(analysis.script, recipe.to_script(self.pre, analysis=f"saved_{name}"))
+            self.assertEqual(sorted(analysis.tables), sorted(saved[name]))
+            for table, frame in saved[name].items():
+                pd.testing.assert_frame_equal(analysis.tables[table], frame, check_exact=True)
+            self.assertEqual(dataset.analysis_is_stale(f"saved_{name}"), [])
+            with self.assertRaises(FileExistsError):
+                recipe.save(self.pre, result, f"saved_{name}")
+        with self.assertRaisesRegex(ValueError, "whole derivative"):
+            RECIPES["erts"].save(
+                dataset.derivative("d", subject="s1"), None, "saved_part"
+            )
+        self.assertNotIn("saved_part", dataset.analyses())
+        with self.assertRaisesRegex(ValueError, "output or analysis"):
+            RECIPES["erts"].to_script(self.pre, "out", analysis="x")
+        # the scripts run in the project moved elsewhere, and write the
+        # tables again beside themselves
+        with tempfile.TemporaryDirectory() as folder:
+            moved = Path(folder) / "moved"
+            __import__("shutil").copytree(self.root, moved)
+            scripts = []
+            for name in saved:
+                for fn in (moved / "derivatives" / f"saved_{name}").glob("*.parquet"):
+                    fn.unlink()
+                scripts.append(str(moved / "derivatives" / f"saved_{name}" / "script.py"))
+            code = (
+                "import runpy, sys\n"
+                "for fn in sys.argv[1:]:\n"
+                "    runpy.run_path(fn, run_name='__main__')\n"
+            )
+            out = subprocess.run(
+                [sys.executable, "-c", code, *scripts], capture_output=True, text=True,
+                env={**os.environ, "PYTHONPATH": str(SRC.parent)}, cwd=folder,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr[-3000:])
+            for name, tables in saved.items():
+                for table, frame in tables.items():
+                    with self.subTest(recipe=name, table=table):
+                        got = pd.read_parquet(
+                            moved / "derivatives" / f"saved_{name}" / f"{table}.parquet"
+                        )
+                        pd.testing.assert_frame_equal(got, frame, check_exact=True)
+
     def test_the_values_are_checked_and_kept_as_given(self):
         self.assertEqual(
             FindEvents(["mag"], "pel", reject=["x"], tolerance=np.float64(2), concatenate_as="m"),
@@ -1088,7 +1195,7 @@ class LayerTests(unittest.TestCase):
                 "PROGRESS", "BatchResult", "ErtRecipe", "EventsRecipe", "FindEvents", "Job",
                 "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
                 "RecordingEditor", "Relabel", "SelectTypes", "TemplateRecipe",
-                "preprocess_recordings",
+                "preprocess_recordings", "recipe_from_dict", "recipe_to_dict",
             ]),
         )
         for name in workbench.__all__:
