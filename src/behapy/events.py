@@ -508,7 +508,7 @@ def _levels(events: pd.DataFrame, names: Iterable[str] | None = None) -> list:
 
 
 def extract_erts(
-    data: pd.DataFrame,
+    data: pd.DataFrame | pd.Series,
     events: pd.DataFrame,
     window: Tuple[float, float] | Dict[str, Tuple[float, float]],
     method: Literal["baseline", "z"] | None = None,
@@ -524,7 +524,10 @@ def extract_erts(
 
     Args:
         data: Samples indexed by the recording levels (none for one
-            recording) and then by ``time`` as Timedelta.
+            recording) and then by ``time`` as Timedelta. A Series, such
+            as ``Derivative.dff(signal)``, is taken as a frame of one
+            column (``Series.to_frame()``), as ``build_templates`` takes
+            it.
         events: An events frame: indexed by the same recording levels,
             ``onset`` as Timedelta and ``event_id`` (see
             ``check_events``).
@@ -561,6 +564,8 @@ def extract_erts(
             first such recording.
     """
     fs = _checked_fs(fs)
+    if isinstance(data, pd.Series):
+        data = data.to_frame()
     if "time" not in data.index.names:
         raise ValueError("Data index must contain a 'time' column")
     check_events(events)

@@ -238,7 +238,9 @@ preprocess again under a new derivative name.
   gives no rows, and a result without rows has its columns and index
   levels. The index of `per_event_erts` is that of `fixed_window_erts`.
   `fixed_window_erts`, `per_event_erts` and `extract_erts` need `fs=`;
-  `fixed_window_erts` skips events without a data sample.
+  `fixed_window_erts` skips events without a data sample. `extract_erts`
+  takes a Series, such as `Derivative.dff(signal)`, as a frame of one
+  column, as `build_templates` does.
 - `build_templates` and `fit_templates` of `behapy.events` are
   `build_templates` and `fit_event_scales` of `behapy.templates`, whose
   solver functions are under `behapy.templates.solvers` and
