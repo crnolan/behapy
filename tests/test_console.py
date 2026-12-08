@@ -24,7 +24,8 @@ SRC = Path(behapy.__file__).parent
 REPO = Path(__file__).resolve().parents[1]
 FS = 10.0
 REC = RecordingId("s1", "a", "t", "1", "L")
-SUBCOMMANDS = ("dashboard", "view", "preprocess", "tdt2bids", "medpc2csv", "convert")
+SUBCOMMANDS = ("desktop", "dashboard", "view", "preprocess", "tdt2bids", "medpc2csv",
+               "convert")
 
 
 def _project(root, recordings=(REC,), config=None):
@@ -123,6 +124,7 @@ class CommandTests(unittest.TestCase):
                 ("preprocess", missing, "dff"),
                 ("view", missing, "dff"),
                 ("dashboard", missing),
+                ("desktop", missing),
             ):
                 with self.subTest(argv=argv[0]):
                     status, out, err = _main(*argv)
@@ -207,6 +209,32 @@ class CommandTests(unittest.TestCase):
                     self.assertEqual(status, 1)
                     self.assertIn(f"'{package}'", err)
                     self.assertIn('pip install "behapy[dashboard]"', err)
+
+    def test_the_desktop_without_its_packages(self):
+        with tempfile.TemporaryDirectory() as root:
+            for package in console.DESKTOP_MODULES:
+                with self.subTest(package=package):
+                    with mock.patch.dict(sys.modules, {package: None}):
+                        status, out, err = _main("desktop", root)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(
+                        err,
+                        f"ERROR: The desktop app needs the package '{package}', which "
+                        'is not installed: pip install "behapy[desktop]"\n',
+                    )
+                    self.assertEqual(out, "")
+
+    def test_the_desktop_opens_the_app_on_the_folder(self):
+        for name in console.DESKTOP_MODULES:
+            if importlib.util.find_spec(name) is None:
+                self.skipTest(f"{name} is not installed")
+        import behapy.desktop
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(behapy.desktop, "main", return_value=0) as opened:
+            self.assertEqual(_main("desktop", root)[0], 0)
+            self.assertEqual(_main("desktop")[0], 0)
+        self.assertEqual(opened.call_args_list, [mock.call([root]), mock.call([])])
 
     def test_tdt2bids_passes_its_arguments(self):
         with mock.patch.object(console, "tdt2bids") as called:
@@ -324,6 +352,10 @@ class PackageTests(unittest.TestCase):
             sorted(project["optional-dependencies"]["dashboard"]),
             sorted(console.DASHBOARD_PACKAGES),
         )
+        desktop = [d.split(">")[0] for d in project["optional-dependencies"]["desktop"]]
+        self.assertEqual(desktop, ["PySide6-Essentials", "pyqtgraph"])
+        for name in desktop:
+            self.assertNotIn(name, names)
         environment = (REPO / "environment.yaml").read_text()
         self.assertNotIn("torch", environment)
         for name in names:
@@ -334,7 +366,8 @@ class PackageTests(unittest.TestCase):
             "import sys\n"
             "import behapy.console\n"
             "print(sorted({m.split('.')[0] for m in sys.modules} & "
-            "{'panel', 'holoviews', 'bokeh', 'param', 'torch'}))\n"
+            "{'panel', 'holoviews', 'bokeh', 'param', 'torch', 'PySide6', "
+            "'pyqtgraph'}))\n"
         )
         done = subprocess.run(
             [sys.executable, "-c", code],

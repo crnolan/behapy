@@ -32,8 +32,14 @@ dashboard = [
     "bokeh",
     "param",
 ]
+# behapy desktop
+desktop = [
+    "PySide6-Essentials>=6.12",
+    "pyqtgraph>=0.14",
+]
 test = [
     "pytest",
+    "pytest-qt",
 ]
 
 [project.scripts]

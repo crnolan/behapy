@@ -16,8 +16,12 @@ dependencies:
   - holoviews
   - bokeh
   - param
+  # the desktop app (behapy desktop)
+  - pyside6
+  - pyqtgraph
   # the tests
   - pytest
+  - pytest-qt
   # notebooks
   - ipykernel
   - pip:

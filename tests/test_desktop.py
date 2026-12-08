@@ -11,6 +11,7 @@ PySide6, pyqtgraph and pytest-qt, and are skipped without them.
 """
 
 import ast
+import importlib.util
 import json
 import logging
 import os
@@ -826,7 +827,10 @@ def test_without_qt_main_names_the_extra():
 
 
 def test_the_workbench_imports_no_part_of_the_app():
-    code = "import sys, behapy.workbench, behapy.visuals; print('behapy.desktop' in sys.modules)"
+    # the dashboard draws from the workbench too, when its extra is installed
+    modules = "behapy.workbench, behapy.visuals" if importlib.util.find_spec("panel") \
+        else "behapy.workbench"
+    code = f"import sys, {modules}; print('behapy.desktop' in sys.modules)"
     out = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, check=True,
         env={**os.environ, "PYTHONPATH": str(SRC.parent)},

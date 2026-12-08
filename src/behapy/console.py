@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import json
 import logging
 import sys
@@ -34,6 +35,10 @@ logger = logging.getLogger(__name__)
 DASHBOARD_EXTRA = 'pip install "behapy[dashboard]"'
 # The packages of the extra "dashboard" (pyproject.toml)
 DASHBOARD_PACKAGES = ("panel", "holoviews", "bokeh", "param")
+DESKTOP_EXTRA = 'pip install "behapy[desktop]"'
+# The modules of the extra "desktop" (pyproject.toml), in the order the
+# app imports them
+DESKTOP_MODULES = ("PySide6", "pyqtgraph")
 
 
 class CommandError(Exception):
@@ -250,6 +255,20 @@ def _run_view(args) -> int:
     return 0
 
 
+def _run_desktop(args) -> int:
+    if args.root is not None:
+        _folder(args.root)
+    for name in DESKTOP_MODULES:
+        if importlib.util.find_spec(name) is None:
+            raise CommandError(
+                f"The desktop app needs the package '{name}', which is not "
+                f"installed: {DESKTOP_EXTRA}"
+            )
+    from .desktop import main as desktop
+
+    return desktop([] if args.root is None else [str(args.root)])
+
+
 def _run_tdt2bids(args) -> int:
     tdt2bids(args.session_fn, args.experiment_fn, args.root, args.sourcedata_root)
     return 0
@@ -302,6 +321,23 @@ def _parser() -> argparse.ArgumentParser:
         help="name of the derivative (default: the default derivative of the project)",
     )
     sub.set_defaults(run=_run_view)
+
+    sub = commands.add_parser(
+        "desktop",
+        help="the desktop app: preprocessing and event extraction",
+        description=(
+            "Open the desktop app on a project: the preprocessing of the "
+            "dashboard and event extraction, in one window. Needs "
+            + DESKTOP_EXTRA + "."
+        ),
+    )
+    sub.add_argument(
+        "root",
+        nargs="?",
+        default=None,
+        help="root folder of the project (default: open one from the window)",
+    )
+    sub.set_defaults(run=_run_desktop)
 
     sub = commands.add_parser(
         "preprocess",

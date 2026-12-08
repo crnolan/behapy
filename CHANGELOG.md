@@ -16,8 +16,8 @@ preprocess again under a new derivative name.
 
 ### The command and the installation
 
-- One command, `behapy`, with six subcommands: `dashboard`, `view`,
-  `preprocess`, `tdt2bids`, `medpc2csv` and `convert`. The console
+- One command, `behapy`, with seven subcommands: `desktop`, `dashboard`,
+  `view`, `preprocess`, `tdt2bids`, `medpc2csv` and `convert`. The console
   scripts `ppd`, `ppv`, `preprocess`, `tdt2bids` and `medpc2csv` are
   gone.
 - `behapy preprocess <root> [<derivative>] [--overwrite]` and
@@ -34,8 +34,10 @@ preprocess again under a new derivative name.
   `datashader`, `bottleneck`, `jupyter_bokeh`, `mathjax` and `rpy2` are
   gone. The dashboard and the viewer need the extra:
   `pip install "behapy[dashboard]"` (`panel`, `holoviews`, `bokeh`,
-  `param`). `behapy dashboard` and `behapy view` without it exit with a
-  message that names the extra.
+  `param`). The desktop app needs the extra
+  `pip install "behapy[desktop]"` (`PySide6-Essentials`, `pyqtgraph`).
+  `behapy desktop`, `behapy dashboard` and `behapy view` without theirs
+  exit with a message that names the extra.
 - `behapy.__version__` exists.
 - The events files that `tdt2bids` and `medpc2csv` write have LF line
   ends on Windows.
@@ -382,7 +384,8 @@ preprocess again under a new derivative name.
 
 ### The desktop app (preprocessing)
 
-- `python -m behapy.desktop [root]` opens the desktop app, a Qt
+- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`)
+  opens the desktop app, a Qt
   (PySide6) window on the workbench that needs PySide6 and pyqtgraph,
   with a tab for preprocessing and one for event extraction on the same
   project. The preprocessing tab does what the dashboard does, on the
