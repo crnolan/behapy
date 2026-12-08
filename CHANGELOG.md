@@ -321,6 +321,31 @@ preprocess again under a new derivative name.
   derivative in a table that cannot be edited and draws the selected
   one with the panels of the dashboard and their legend.
 
+### The workbench
+
+- `behapy.workbench` is the layer of the coming desktop app that has no
+  window. It imports only public names of behapy and reads and writes
+  every file through `Dataset`.
+- `ProjectSession(root).status(derivative)` is the table of the
+  recordings: whether each has a rejections file and how many intervals,
+  the keys of its settings file, why its config cannot be made, and the
+  method of each signal stored in the derivative.
+  `ProjectSession.open(rec)` gives a `RecordingEditor`, which edits the
+  rejected intervals, the reference window and the fixed steps as the
+  dashboard does (the same first opening, the same gestures in the three
+  modes, saved at once) with undo and redo, changes other settings with
+  `update_settings`, and previews with `Dataset.normalise`.
+  `preprocess_recordings` preprocesses a list of recordings as
+  `behapy preprocess` does all of them, with progress and a result per
+  recording.
+- `JobPool` keeps worker processes (`spawn`) that run calls with
+  progress (`PROGRESS` stands for the callback), keeps their log records
+  and warnings per job, and cancels a job by ending its worker.
+- `EventsRecipe` (steps `Relabel`, `FindEvents`, `SelectTypes`),
+  `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
+  `run(derivative)` makes the calls and `to_script(derivative, output)`
+  writes a script that gives the same tables to the last bit.
+
 ### Known defects that stay
 
 `find_events`: it returns a new event twice when two source
