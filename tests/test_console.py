@@ -21,7 +21,7 @@ from behapy import console
 from behapy.dataset import Dataset, RecordingId
 
 SRC = Path(behapy.__file__).parent
-REPO = SRC.parent.parent
+REPO = Path(__file__).resolve().parents[1]
 FS = 10.0
 REC = RecordingId("s1", "a", "t", "1", "L")
 SUBCOMMANDS = ("dashboard", "view", "preprocess", "tdt2bids", "medpc2csv", "convert")
@@ -315,7 +315,7 @@ class PackageTests(unittest.TestCase):
     def test_one_console_script_and_no_torch(self):
         project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
         self.assertEqual(project["scripts"], {"behapy": "behapy.console:main"})
-        self.assertEqual(project["version"], "0.9.0")
+        self.assertEqual(project["version"], "0.9.0rc1")
         names = [d.split(">")[0].split("=")[0].split("[")[0] for d in project["dependencies"]]
         self.assertNotIn("torch", names)
         for name in console.DASHBOARD_PACKAGES:

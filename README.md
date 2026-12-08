@@ -5,12 +5,20 @@ raw recordings in a BIDS-like project folder, rejected intervals and
 settings set in a dashboard, normalisation to dF/F, and response
 templates of behavioural events.
 
-Version 0.9.0. [CHANGELOG.md](CHANGELOG.md) lists what changed since
-earlier versions, and how a script written for them is rewritten.
+Version 0.9.0.
+[CHANGELOG.md](https://github.com/crnolan/behapy/blob/dev/CHANGELOG.md)
+lists what changed since earlier versions, and how a script written for
+them is rewritten.
 
 ## Installation
 
-behapy needs Python 3.14 or later. From the folder of the repository:
+behapy needs Python 3.14 or later. The pre-release is on PyPI:
+
+```bash
+pip install --pre "behapy[dashboard]"
+```
+
+From the folder of the repository:
 
 ```bash
 pip install -e .                     # the package and the behapy command
@@ -381,7 +389,7 @@ not converted: set `normalisation` and `detrend` by hand.
   types with a small response are attenuated relative to pooling over
   all recordings.
 - **`find_events`** has the defects listed under "Known defects that
-  stay" in [CHANGELOG.md](CHANGELOG.md).
+  stay" in [CHANGELOG.md](https://github.com/crnolan/behapy/blob/dev/CHANGELOG.md).
 
 ## Contributors
 

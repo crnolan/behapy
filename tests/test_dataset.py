@@ -1294,8 +1294,9 @@ class SourceTests(unittest.TestCase):
         # the solvers keep their conventions; nothing else of
         # the package has .attrs as an attribute
         self.assertEqual(set(uses(SRC)), {"templates/__init__.py", "templates/solvers.py"})
-        self.assertEqual(uses(SRC.parents[1] / "examples"), {})
-        self.assertIn("analyse.py", {fn.name for fn in (SRC.parents[1] / "examples").glob("*.py")})
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        self.assertEqual(uses(examples), {})
+        self.assertIn("analyse.py", {fn.name for fn in examples.glob("*.py")})
 
     def test_removed_modules_and_moved_names(self):
         self.assertFalse((SRC / "pathutils.py").exists())
