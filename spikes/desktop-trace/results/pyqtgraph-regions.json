@@ -1,0 +1,127 @@
+{
+  "toolkit": "pyqtgraph 0.14.0",
+  "variant": "stock: peak downsampling, clip to view, a LinearRegionItem per interval",
+  "args": {
+    "samples": 10000000.0,
+    "channels": 3,
+    "fs": 1017.2526,
+    "intervals": 20,
+    "overlay": false,
+    "bench": true,
+    "out": "results/pyqtgraph-regions.json",
+    "size": "1600x900",
+    "pyramid": false,
+    "region_items": true
+  },
+  "memory": {
+    "data_only": {
+      "rss_mb": 322.2,
+      "private_mb": 1027.0,
+      "peak_rss_mb": 551.1
+    },
+    "first_frame": {
+      "rss_mb": 438.7,
+      "private_mb": 1125.7,
+      "peak_rss_mb": 551.1
+    },
+    "after_bench": {
+      "rss_mb": 457.5,
+      "private_mb": 1142.4,
+      "peak_rss_mb": 551.1
+    },
+    "max_rss_during_bench_mb": 457.6
+  },
+  "gpu_mb_before": 3905.0,
+  "first_frame_s": 0.797,
+  "environment": {
+    "python": "3.14.10",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "AMD64 Family 23 Model 49 Stepping 0, AuthenticAMD",
+    "numpy": "2.5.5",
+    "gpu": "NVIDIA RTX A5000, 596.72",
+    "PySide6": "6.12.1",
+    "pyqtgraph": "0.14.0",
+    "device_pixel_ratio": 1.0,
+    "refresh_hz": 120.0,
+    "plot_width_px": 1525
+  },
+  "sequences": {
+    "overview_pan": {
+      "label": "pan, 80 % of the recording in view",
+      "n": 60,
+      "median_ms": 58.31,
+      "p95_ms": 60.91,
+      "max_ms": 62.42,
+      "fps_at_median": 17.2
+    },
+    "zoom": {
+      "label": "zoom from the whole recording to 1 s and back",
+      "n": 120,
+      "median_ms": 27.23,
+      "p95_ms": 52.41,
+      "max_ms": 59.54,
+      "fps_at_median": 36.7
+    },
+    "minutes_pan": {
+      "label": "pan, 10 min in view",
+      "n": 60,
+      "median_ms": 31.88,
+      "p95_ms": 33.16,
+      "max_ms": 44.92,
+      "fps_at_median": 31.4
+    },
+    "seconds_pan": {
+      "label": "pan, 10 s in view",
+      "n": 60,
+      "median_ms": 18.05,
+      "p95_ms": 18.64,
+      "max_ms": 19.27,
+      "fps_at_median": 55.4
+    },
+    "deep_pan": {
+      "label": "pan, 50 ms in view near the end",
+      "n": 60,
+      "median_ms": 14.81,
+      "p95_ms": 15.95,
+      "max_ms": 16.62,
+      "fps_at_median": 67.5
+    }
+  },
+  "edits": {
+    "add_interval": {
+      "label": "Shift + drag adds one interval (20 times)",
+      "n": 20,
+      "median_ms": 49.01,
+      "p95_ms": 78.3,
+      "max_ms": 78.5,
+      "fps_at_median": 20.4
+    },
+    "remove_interval": {
+      "label": "double click removes one (20 times)",
+      "n": 20,
+      "median_ms": 45.99,
+      "p95_ms": 75.12,
+      "max_ms": 76.7,
+      "fps_at_median": 21.7
+    },
+    "pan_200_intervals": {
+      "label": "overview pan with 200 intervals drawn",
+      "n": 60,
+      "median_ms": 120.17,
+      "p95_ms": 122.86,
+      "max_ms": 124.34,
+      "fps_at_median": 8.3
+    }
+  },
+  "set_200_intervals_ms": 391.4,
+  "paint": {
+    "paint_event": {
+      "n": 485,
+      "median_ms": 22.9,
+      "p95_ms": 90.31,
+      "max_ms": 95.09,
+      "fps_at_median": 43.7
+    }
+  },
+  "gpu_mb_delta": 14.0
+}
