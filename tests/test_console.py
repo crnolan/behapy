@@ -343,7 +343,7 @@ class PackageTests(unittest.TestCase):
     def test_one_console_script_and_no_torch(self):
         project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
         self.assertEqual(project["scripts"], {"behapy": "behapy.console:main"})
-        self.assertEqual(project["version"], "0.9.0rc1")
+        self.assertEqual(project["version"], "0.9.0rc2")
         names = [d.split(">")[0].split("=")[0].split("[")[0] for d in project["dependencies"]]
         self.assertNotIn("torch", names)
         for name in console.DASHBOARD_PACKAGES:
