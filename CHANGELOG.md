@@ -494,6 +494,30 @@ preprocess again under a new derivative name.
   one can be opened again: its tables in the views and its recipe in the
   forms.
 
+### Simulation
+
+- `behapy.simulate` simulates recordings with a known truth: behavioural
+  events from random-ratio and random-interval schedules with a
+  variable response rate; a sensor signal of event responses (amplitudes
+  optionally scaled by covariates of the events, such as the number of
+  responses per reward) and ongoing activity; and a signal channel and a
+  control in raw units, each with its bleaching, light power and noise
+  floor, a multiplicative artefact shared by both with a gain in the
+  signal channel, dropouts, coupling steps and shifts. `simulate_recording`
+  returns a `Simulation` with the `Raw` recording and its truth.
+- Presets build a recording by regime (a bright or a dim control, low
+  light, steps of the control power, a control that carries inverted or
+  following sensor signal) from a `Profile`, which holds the spectra,
+  gain, light levels and bleaching of one or more recording sites.
+  `default_profile()` is generic. `build_profile` measures a profile on
+  preprocessed recordings (a derivative, or `Preprocessed` recordings
+  normalised with the joint fit), with the noise floor of the
+  instrument given by the user; `with_floor` sets the floor of a built
+  profile again. Profiles are saved and loaded as JSON.
+- `write_recording` writes a simulation into a project folder that
+  `Dataset` reads (raw channels, events, rejected intervals) and its
+  truth into `derivatives/simulation-truth/`, read back with `load_truth`.
+
 ### Known defects that stay
 
 `find_events`: it returns a new event twice when two source

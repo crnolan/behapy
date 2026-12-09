@@ -370,6 +370,22 @@ gets, that of the project with its settings in it.
   `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes
   what the app draws of the traces and templates, as frames, and
   `template_fit` the fit of the templates on the trace of a recording.
+- **`behapy.simulate`**: simulated recordings with a known truth, for
+  testing a pipeline or an analysis. `simulate_events` draws the events
+  of a schedule (`RandomRatio`, `RandomInterval`) with a variable
+  response rate. `simulate_recording(spec, events, seed)` returns a
+  `Simulation`: `sim.raw`, a `Raw` of a signal channel and its control
+  in raw units, and `sim.truth`, the true dF/F, the baseline, shared
+  artefact and noise of each channel, and the light. A `RecordingSpec`
+  is made by the presets of `behapy.simulate.presets` (a bright or a dim
+  control, low light, steps of the control power, a control that carries
+  inverted or following sensor signal), each drawing the spectra, levels
+  and bleaching of a `Profile`. `default_profile()` is a generic
+  profile; `build_profile(derivative, floor=...)` measures one on your
+  own preprocessed recordings (joint fit), and `Profile.save` and
+  `Profile.load` keep it as JSON. `write_recording(sim, root, rec)`
+  writes a simulation into a project folder that `Dataset` reads, with
+  its truth under `derivatives/simulation-truth/` (`load_truth`).
 
 ## Worked example
 
@@ -524,6 +540,17 @@ not converted: set `normalisation` and `detrend` by hand.
   events, or present at a minority of sites) are not stable, and event
   types with a small response are attenuated relative to pooling over
   all recordings.
+- **Simulation profiles.** `build_profile` cannot tell the noise floor
+  of the instrument from the shared artefact without being told the
+  floor: with `floor=0` (the default) the floor is counted as artefact,
+  which reproduces the measured recordings but biases the artefact up
+  and the gain of the sensor channel down where the floor dominates
+  (above about 1 Hz in the default profile). Give the floor in the units of
+  the raw channels when it is known (`with_floor` applies it to a built
+  profile). Build profiles from recordings with a bright control: in a
+  dim control the artefact and the gain cannot be measured even with
+  the floor known. The bands below about 0.02 Hz are measured low,
+  because the baseline fit takes up part of the slowest variation.
 - **`find_events`** has the defects listed under "Known defects that
   stay" in [CHANGELOG.md](https://github.com/crnolan/behapy/blob/dev/CHANGELOG.md).
 
