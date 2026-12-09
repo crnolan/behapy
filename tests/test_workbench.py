@@ -615,6 +615,8 @@ EVENTS = EventsRecipe(STEPS)
 RECIPES = {
     "events": EVENTS,
     # the latency of a magazine entry from the pellet before it, in bins
+    # a raw type left out, before the steps
+    "events_without_llp": EventsRecipe(STEPS, exclude_types=["llp", "nothing"]),
     "events_in_bins": EventsRecipe([
         FindEvents("mag", "pel", direction="backward", bins=(0, 1, 10), labels=("near", "far")),
         FindEvents("mag", "pel", direction="backward", bins=2, labels=("early", "late")),
@@ -697,6 +699,18 @@ class RecipeTests(unittest.TestCase):
         self.assertTrue(set(ids.loc[left, "event_id"]) <= set(TYPES))
         self.assertIn("right", set(ids.loc[~left, "event_id"]))
         self.assertNotIn("rlp", set(ids.loc[~left, "event_id"]))
+        # a raw type left out: its events go before the steps
+        recipe = RECIPES["events_without_llp"]
+        self.assertEqual(recipe.exclude_types, ("llp", "nothing"))
+        without = events.loc[events.index.get_level_values("event_id") != "llp"]
+        pd.testing.assert_frame_equal(
+            recipe.run(self.pre), EVENTS.apply(without), check_exact=True
+        )
+        self.assertEqual(EventsRecipe(exclude_types="mag"), EventsRecipe(exclude_types=["mag", "mag"]))
+        left_out = EventsRecipe(exclude_types=TYPES).run(self.pre)
+        self.assertEqual(len(left_out), 0)
+        with self.assertRaises(TypeError):
+            EventsRecipe(exclude_types=[1])
 
     def test_the_runs_are_the_calls_of_the_api(self):
         from behapy.events import extract_erts
@@ -788,7 +802,7 @@ class RecipeTests(unittest.TestCase):
                 "args": {
                     "signal": "sig", "window": [-1.0, 2.0], "method": None,
                     "baseline_window": None, "quantity": "dff", "mixed_methods": "raise",
-                    "events": {"type": "EventsRecipe", "args": {"steps": []}},
+                    "events": {"type": "EventsRecipe", "args": {"steps": [], "exclude_types": []}},
                 },
             },
         )
@@ -822,6 +836,10 @@ class RecipeTests(unittest.TestCase):
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 recipe_from_dict(data)
+        # a recipe saved before types could be left out
+        self.assertEqual(
+            recipe_from_dict({"type": "EventsRecipe", "args": {"steps": []}}), EventsRecipe()
+        )
         with self.assertRaises(TypeError):
             recipe_to_dict(SelectTypes(["a"]))
 

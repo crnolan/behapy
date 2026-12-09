@@ -11,6 +11,7 @@ PySide6, pyqtgraph and pytest-qt, and are skipped without them.
 """
 
 import ast
+import dataclasses
 import importlib.util
 from dataclasses import astuple
 import json
@@ -661,6 +662,64 @@ def test_the_data_and_the_events(analysis, tmp_path):
     assert "Step" not in w.events_message.text()
 
 
+def test_the_event_types_left_out(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    role = QtCore.Qt.ItemDataRole.UserRole
+    checked, unchecked = QtCore.Qt.CheckState.Checked, QtCore.Qt.CheckState.Unchecked
+    raw = pre.events.index.get_level_values("event_id")
+    counts = raw.value_counts()
+    types = sorted(set(raw))
+    assert w.raw_types() == types
+
+    def items() -> dict:
+        return {
+            w.type_list.item(i).data(role): w.type_list.item(i)
+            for i in range(w.type_list.count())
+        }
+
+    # the types of the events files, each with its number of events, all kept
+    assert list(items()) == types
+    assert [item.text() for item in items().values()] == [f"{n}  ({counts[n]})" for n in types]
+    assert all(item.checkState() == checked for item in items().values())
+    assert w.events_recipe() == type(EVENTS)()
+    # None and All
+    w.set_excluded_types(w.raw_types())
+    assert all(item.checkState() == unchecked for item in items().values())
+    assert w.events_message.text().startswith("0 events")
+    w.set_excluded_types(())
+    assert w.excluded_types == set()
+    for step in STEPS:
+        w.add_step(step)
+    # unchecked: its events are left out before the steps
+    items()["llp"].setCheckState(unchecked)
+    assert w.excluded_types == {"llp"}
+    recipe = w.events_recipe()
+    assert recipe == type(EVENTS)(STEPS, exclude_types=["llp"])
+    events = recipe.run(pre)
+    assert len(events) < len(EVENTS.run(pre))
+    assert w.events_message.text() == (
+        f"{len(events)} events of {events.index.get_level_values('event_id').nunique()} "
+        "types (llp left out)."
+    )
+    pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(events))
+    assert "llp" not in w._types_before(0) and "rlp" in w._types_before(0)
+    # the runs take it, and so does the trace of a recording
+    assert w.recipe("erts").events == recipe
+    drawn, expected = _raster(
+        w.recording_view, events.xs(astuple(REC), level=list(RecordingId.LEVELS)),
+        sorted(set(events.index.get_level_values("event_id"))),
+    )
+    assert drawn == expected
+    # a name that another derivative held is kept, and not in the recipe
+    w.set_excluded_types({"llp", "gone"})
+    assert w.events_recipe().exclude_types == ("llp",)
+    # checked again
+    items()["llp"].setCheckState(checked)
+    assert w.events_recipe() == type(EVENTS)(STEPS)
+    pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
+
+
 def test_recordings_of_different_methods(analysis, tmp_path):
     pre = _preprocessed(
         tmp_path, overrides={REC2: {"normalisation": {"isosbestic": "debleach"}}}
@@ -682,9 +741,13 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     dataset = pre.dataset
     w = analysis(tmp_path)
-    recipe = RECIPES["erts_per_type"]
+    # with a raw type left out, which the saved recipe keeps
+    recipe = dataclasses.replace(
+        RECIPES["erts_per_type"], events=type(EVENTS)(STEPS, exclude_types=["rlp"])
+    )
     for step in STEPS:
         w.add_step(step)
+    w.set_excluded_types(["rlp"])
     w.ert_form.window.setText("REWmag: -1, 2; pel: -0.5, 1.5")
     w.ert_form.method.setCurrentIndex(w.ert_form.method.findData("baseline"))
     w.ert_form.baseline_window.setText("REWmag: -1, 0; pel: -0.5, 0")
@@ -725,6 +788,10 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     other = analysis(tmp_path)
     assert other.open_analysis("ana")
     assert other.recipe("erts") == recipe
+    assert other.excluded_types == {"rlp"}
+    assert other.type_list.findItems("rlp", QtCore.Qt.MatchFlag.MatchStartsWith)[0].checkState() == (
+        QtCore.Qt.CheckState.Unchecked
+    )
     pd.testing.assert_frame_equal(other.shown["tables"]["erts"], expected, check_exact=True)
     assert "the saved analysis 'ana'" in other.shown_label.text()
     assert sorted(other.ert_view.mean_curves) == ["REWmag", "pel"]

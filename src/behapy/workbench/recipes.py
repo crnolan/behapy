@@ -7,8 +7,9 @@ calls with the same arguments, importing only behapy, numpy and pandas,
 so that what the app computes can be computed again without it, to the
 last bit.
 
-- ``EventsRecipe``: the events of the derivative, changed by its steps
-  in order: ``Relabel`` (rename event types by the value of a recording
+- ``EventsRecipe``: the events of the derivative, without the event
+  types it leaves out (``exclude_types``), changed by its steps in
+  order: ``Relabel`` (rename event types by the value of a recording
   level, as ``examples/analyse.py`` does by recording site),
   ``FindEvents`` (``behapy.events.find_events``) and ``SelectTypes``.
 - ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
@@ -435,23 +436,30 @@ class EventsRecipe(_Script):
 
     Attributes:
         steps: ``Relabel``, ``FindEvents`` and ``SelectTypes`` steps.
+        exclude_types: Event types of the events files whose events are
+            left out before the steps, sorted. A name that the events do
+            not hold leaves out nothing.
     """
 
     steps: tuple = ()
+    exclude_types: tuple = ()
 
     def __post_init__(self):
         steps = tuple(self.steps)
         for step in steps:
             if not isinstance(step, STEPS):
                 raise TypeError(f"A step of an events recipe is one of {[s.__name__ for s in STEPS]}, not {step!r}.")
-        _set(self, steps=steps)
+        excluded = tuple(sorted(set(_names(self.exclude_types, "exclude_types"))))
+        _set(self, steps=steps, exclude_types=excluded)
 
     @property
     def title(self) -> str:
         return "The events of the events recipe"
 
     def apply(self, events: pd.DataFrame) -> pd.DataFrame:
-        """The events after each step in turn."""
+        """The events without the types left out, after each step in turn."""
+        if self.exclude_types:
+            events = events.loc[~events.index.get_level_values("event_id").isin(self.exclude_types)]
         for step in self.steps:
             events = step.apply(events)
         return events
@@ -470,6 +478,13 @@ class EventsRecipe(_Script):
 
     def _lines(self) -> list:
         lines = ["events = pre.events"]
+        if self.exclude_types:
+            lines += [
+                "# the event types left out",
+                "events = events.loc[",
+                f'    ~events.index.get_level_values("event_id").isin({_literal(self.exclude_types)})',
+                "]",
+            ]
         for n, step in enumerate(self.steps, start=1):
             lines += step.code(n)
         return lines

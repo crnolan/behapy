@@ -152,6 +152,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.dataset: Dataset | None = None
         self.derivative = None
         self.steps: list = []
+        # the event types of the events files whose events are left out
+        self.excluded_types: set = set()
         self._own_pool = pool is None
         self.pool = JobPool(1) if pool is None else pool
         self.job = None
@@ -207,7 +209,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             box_layout.setContentsMargins(4, 4, 4, 4)
             box_layout.addWidget(pane)
             self.panes.addWidget(box)
-        self.panes.setSizes([330, 370, 220])
+        self.panes.setSizes([300, 480, 200])
 
         # the right side: the run, the views with the form of each run
         # beside them, saving and export
@@ -362,7 +364,28 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _events_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        label = QtWidgets.QLabel("The events of the derivative go through these steps in order.")
+        label = QtWidgets.QLabel(
+            "The event types of the events files, with their number of events. "
+            "Uncheck one to leave its events out of the analysis."
+        )
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        self.type_list = QtWidgets.QListWidget()
+        self.type_list.setToolTip("The event types as the events files name them, before the steps")
+        self.type_list.itemChanged.connect(self._type_checked)
+        layout.addWidget(self.type_list, 1)
+        row = QtWidgets.QHBoxLayout()
+        for text, checked in (("All", True), ("None", False)):
+            button = QtWidgets.QPushButton(text)
+            button.clicked.connect(
+                lambda _=False, checked=checked: self.set_excluded_types(
+                    () if checked else self.raw_types()
+                )
+            )
+            row.addWidget(button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        label = QtWidgets.QLabel("The events kept go through these steps in order.")
         label.setWordWrap(True)
         layout.addWidget(label)
         self.step_list = QtWidgets.QListWidget()
@@ -488,6 +511,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.project_label.setText(str(self.dataset.root))
         self.setWindowTitle(f"behapy: event extraction {self.dataset.root}")
         self.steps = []
+        self.excluded_types = set()
         self._show(None)
         self.refresh()
         logger.info(f"Opened the project {self.dataset.root} for event extraction.")
@@ -550,6 +574,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self._data_error("The project has no derivative of preprocessed recordings.")
         self.signal_box.blockSignals(False)
         self.check_data()
+        self._fill_types()
         self.update_events()
 
     def _data_changed(self) -> None:
@@ -609,13 +634,59 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     # The events recipe
 
     def events_recipe(self) -> EventsRecipe:
-        return EventsRecipe(self.steps)
+        """The steps, and the event types left out that the events hold."""
+        excluded = self.excluded_types
+        if self.derivative is not None:
+            excluded = excluded & set(self.raw_types())
+        return EventsRecipe(self.steps, exclude_types=excluded)
+
+    def raw_types(self) -> list:
+        """The event types of the events files of the derivative, sorted."""
+        if self.derivative is None:
+            return []
+        return sorted(set(self.derivative.events.index.get_level_values("event_id")))
+
+    def _fill_types(self) -> None:
+        """List the event types of the derivative, checked unless left out."""
+        self.type_list.blockSignals(True)
+        self.type_list.clear()
+        if self.derivative is not None:
+            counts = self.derivative.events.index.get_level_values("event_id").value_counts()
+            for name in self.raw_types():
+                item = QtWidgets.QListWidgetItem(f"{name}  ({counts[name]})")
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
+                item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(
+                    QtCore.Qt.CheckState.Unchecked
+                    if name in self.excluded_types
+                    else QtCore.Qt.CheckState.Checked
+                )
+                self.type_list.addItem(item)
+        self.type_list.blockSignals(False)
+
+    def _type_checked(self, item: QtWidgets.QListWidgetItem) -> None:
+        name = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if item.checkState() == QtCore.Qt.CheckState.Checked:
+            self.excluded_types.discard(name)
+        else:
+            self.excluded_types.add(name)
+        self.update_events()
+
+    def set_excluded_types(self, types) -> None:
+        """Leave out the events of these types of the events files, and
+        keep those of the others."""
+        self.excluded_types = set(types)
+        self._fill_types()
+        self.update_events()
 
     def _types_before(self, index: int) -> list:
         if self.derivative is None:
             return []
         try:
-            events = EventsRecipe(self.steps[:index]).run(self.derivative)
+            recipe = self.events_recipe()
+            events = EventsRecipe(self.steps[:index], exclude_types=recipe.exclude_types).run(
+                self.derivative
+            )
         except Exception:
             return []
         return sorted(set(events.index.get_level_values("event_id")))
@@ -634,7 +705,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.events_message.setText("")
             self.update_recording_view()
             return
-        events = self.derivative.events
+        excluded = self.events_recipe().exclude_types
+        events = EventsRecipe(exclude_types=excluded).apply(self.derivative.events)
         for n, step in enumerate(self.steps, start=1):
             try:
                 events = step.apply(events)
@@ -648,9 +720,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         else:
             self._events_now = events
             self.events_message.setStyleSheet("")
+            left_out = f" ({', '.join(excluded)} left out)" if excluded else ""
             self.events_message.setText(
                 f"{len(events)} events of {events.index.get_level_values('event_id').nunique()} "
-                "types."
+                f"types{left_out}."
             )
         self.counts_model.set_frame(event_counts(events))
         self.counts_table.resizeColumnsToContents()
@@ -1054,7 +1127,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.quantity_box.setCurrentText(recipe.quantity)
             self.mixed.setChecked(recipe.mixed_methods == "allow")
             self.steps = list(recipe.events.steps)
-            self.update_events()
+            self.set_excluded_types(recipe.events.exclude_types)
             form = self.ert_form if isinstance(recipe, ErtRecipe) else self.template_form
             form.set_recipe(recipe)
         fs = None

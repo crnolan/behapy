@@ -370,7 +370,8 @@ preprocess again under a new derivative name.
 - `JobPool` keeps worker processes (`spawn`) that run calls with
   progress (`PROGRESS` stands for the callback), keeps their log records
   and warnings per job, and cancels a job by ending its worker.
-- `EventsRecipe` (steps `Relabel`, `FindEvents`, `SelectTypes`),
+- `EventsRecipe` (steps `Relabel`, `FindEvents`, `SelectTypes`, after
+  leaving out the events of the types in `exclude_types`),
   `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
   writes a script that gives the same tables to the last bit.
@@ -444,6 +445,9 @@ preprocess again under a new derivative name.
   derivative: the data (the derivative, the signal, dF/F or z, and the
   error of `Derivative.dff` when the recordings were normalised with
   different methods, with the choice to analyse them together); the
+  event types of the events files with their numbers of events, each
+  checked to keep it or unchecked to leave its events out before the
+  steps; the
   events recipe, its steps made in forms and the events per recording
   and type after them (a step that fails says why); the event-related
   traces, shown as the mean and standard error per type, as a heat map
