@@ -334,6 +334,10 @@ class _Script:
         """(name, expression) of each table that the script writes."""
         return []
 
+    def _more_writes(self) -> list:
+        """Lines that write the tables whose number the result decides."""
+        return []
+
     def to_script(self, derivative: Derivative, output=None, *, analysis=None) -> str:
         """A Python script that makes the calls of ``run`` on the derivative.
 
@@ -387,6 +391,7 @@ class _Script:
             lines += ["", "OUTPUT.mkdir(parents=True, exist_ok=True)"]
             for name, expression in self._writes():
                 lines.append(f'{expression}.to_parquet(OUTPUT / "{name}.parquet")')
+            lines += self._more_writes()
         return "\n".join(lines) + "\n"
 
     def save_analysis(self, derivative: Derivative, result, name: str, *,
@@ -679,6 +684,10 @@ class TemplateRecipe(_Script):
         }
         if fit.scales is not None:
             tables["scales"] = fit.scales
+        # with Shrink, the templates of the groups of each level and of
+        # all recordings, from the recording upwards
+        for k, group in enumerate(fit.fit.group_templates or ()):
+            tables[f"group_templates_{k}"] = group.to_frame()
         return tables
 
     def _imports(self) -> dict:
@@ -730,6 +739,15 @@ class TemplateRecipe(_Script):
         if self.per_event:
             writes.append(("scales", "fit.scales"))
         return writes
+
+    def _more_writes(self) -> list:
+        if not isinstance(self.pooling, Shrink):
+            return []
+        return [
+            "# the templates of the groups of each level and of all recordings",
+            "for k, group in enumerate(fit.fit.group_templates):",
+            '    group.to_frame().to_parquet(OUTPUT / f"group_templates_{k}.parquet")',
+        ]
 
 
 # ----------------------------------------------------------------------

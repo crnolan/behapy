@@ -1194,7 +1194,57 @@ class ShrinkTests(unittest.TestCase):
             self.assertEqual(list(fit.templates.index.names), ["event_id", "offset"])
             self.assertIsNone(fit.cv_error)
             self.assertEqual(fit.event_types, ["a", "b"])
+            # a group level and the root, without rows
+            self.assertEqual(len(fit.group_templates), 2)
+            for group in fit.group_templates:
+                self.assertEqual(len(group), 0)
+                self.assertEqual(group.name, "template")
         self.assertEqual(fit.penalties, [[30.0, 30.0], [100.0, 100.0]])
+
+    def test_group_templates(self):
+        scale = np.abs(self.rec.to_numpy()).max()
+        fit = self.base_fit
+        subject, root = fit.group_templates
+        for group, names in ((subject, ["subject"]), (root, [])):
+            self.assertEqual(group.name, "template")
+            self.assertEqual(group.attrs, {})
+            self.assertEqual(list(group.index.names), [*names, "event_id", "offset"])
+            self.assertTrue(group.index.is_monotonic_increasing)
+            self.assertTrue(np.isfinite(group.to_numpy()).all())
+        self.assertEqual(list(dict.fromkeys(subject.index.get_level_values("subject"))), ["s1", "s2"])
+        self.assertTrue(root.index.identical(self.every.index))
+        # they lie between the recordings and the root
+        self.assertGreater(np.abs(subject.to_numpy() - self.subject.to_numpy()).max(), 1e-3)
+        self.assertGreater(np.abs(root.to_numpy() - self.every.to_numpy()).max(), 1e-3)
+        # the limits: recordings tied to their subject, subjects free,
+        # gives the templates of Group(subject); everything tied gives
+        # those of "all" at the root
+        tied = self._fit(("subject",), (np.inf, 0.0))
+        self.assertTrue(tied.group_templates[0].index.identical(self.subject.index))
+        np.testing.assert_allclose(
+            tied.group_templates[0].to_numpy(), self.subject.to_numpy(), atol=1e-6 * scale
+        )
+        full = self._fit(("subject",), np.inf)
+        for group in full.group_templates:
+            for key, value in group.groupby(level=["event_id", "offset"]):
+                self.assertLess(np.abs(value.to_numpy() - self.every.loc[key]).max(), 1e-6 * scale)
+        # nested levels, from the recording upwards; the root alone
+        # without levels
+        nested = self._fit([("subject", "label"), ("subject",)], (30.0, 10.0, 100.0))
+        self.assertEqual(
+            [list(group.index.names) for group in nested.group_templates],
+            [["subject", "label", "event_id", "offset"], ["subject", "event_id", "offset"],
+             ["event_id", "offset"]],
+        )
+        site = nested.group_templates[0].index.droplevel(["event_id", "offset"]).unique()
+        self.assertEqual(list(site), sorted({(key[0], key[4]) for key in RECORDINGS}))
+        alone = self._fit((), (30.0,))
+        self.assertEqual(len(alone.group_templates), 1)
+        self.assertTrue(alone.group_templates[0].index.identical(self.every.index))
+        # the other poolings have none
+        self.assertIsNone(self.rec_fit.group_templates)
+        self.assertIsNone(_all(self.data, self.events).group_templates)
+        self.assertIsNone(_group(self.data, self.events, ("subject",)).group_templates)
 
 
 class TwoLevelFitTests(unittest.TestCase):

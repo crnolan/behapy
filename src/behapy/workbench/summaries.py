@@ -12,6 +12,12 @@ analysis.
   recording.
 - ``template_curves``: the templates of one event type, one row per
   recording or group.
+- ``template_top``: per event type, the template of all recordings, or
+  the mean and standard error of the templates of the recordings or
+  groups.
+- ``template_panels``: the templates of one event type at each level of
+  the fit, from the groups of the top level down to the recordings,
+  each with the group it belongs to in the level above.
 - ``template_fit``: the fit of the templates, or of the scales of the
   events, on the trace of one recording.
 
@@ -21,7 +27,8 @@ seconds, as ``offset_s``, which needs the sampling rate.
 
 from __future__ import annotations
 
-from dataclasses import astuple
+import re
+from dataclasses import astuple, dataclass
 
 import numpy as np
 import pandas as pd
@@ -33,8 +40,12 @@ __all__ = [
     "ert_recording_means",
     "ert_summary",
     "event_counts",
+    "TemplatePanel",
+    "group_template_tables",
     "template_curves",
     "template_fit",
+    "template_panels",
+    "template_top",
 ]
 
 LEVELS = list(RecordingId.LEVELS)
@@ -186,6 +197,149 @@ def template_curves(templates: pd.DataFrame | pd.Series, event_type: str) -> pd.
     curves = curves.sort_index(axis=1)
     curves.columns = pd.Index(np.asarray(curves.columns, dtype=float), name="offset_s")
     return curves
+
+
+def group_template_tables(tables: dict) -> list:
+    """The templates of the groups of a shrunk fit, in its tables.
+
+    Args:
+        tables: The tables of a ``TemplateRecipe``, or of a saved
+            analysis of one.
+
+    Returns:
+        The tables ``group_templates_<k>`` in the order of k: the
+        grouping levels from the recording upwards and then the root,
+        as ``TemplateFit.group_templates``; empty for a fit that was not
+        shrunk.
+    """
+    found = []
+    for name in tables:
+        match = re.fullmatch(r"group_templates_(\d+)", name)
+        if match:
+            found.append((int(match.group(1)), name))
+    return [tables[name] for _, name in sorted(found)]
+
+
+def _group_names(templates) -> list:
+    """The levels of templates other than ``event_id`` and ``offset``."""
+    return [name for name in templates.index.names if name not in ("event_id", "offset")]
+
+
+def _types(templates) -> list:
+    return sorted(set(templates.index.get_level_values("event_id")))
+
+
+def template_top(tables: dict) -> pd.DataFrame:
+    """What the templates of a fit are on top of the tree, per event type.
+
+    With pooling ``"all"`` it is the template of all recordings, and
+    with ``Shrink`` the root, the template towards which those of the
+    groups are pulled: one template, without an error. Otherwise the
+    templates are those of the recordings or of the groups, and it is
+    their mean, with its standard error across them.
+
+    Args:
+        tables: The tables of a ``TemplateRecipe``, or of a saved
+            analysis of one.
+
+    Returns:
+        Indexed by ``event_id`` and ``offset_s``, sorted; the columns
+        ``mean``, ``sem`` (NaN for a single template, and where fewer
+        than two templates have a value) and ``n``, the number of
+        templates with a value.
+    """
+    groups = group_template_tables(tables)
+    templates = groups[-1] if groups else tables["templates"]
+    parts = {}
+    for name in _types(templates):
+        curves = template_curves(templates, name).to_numpy(dtype=float)
+        n = np.isfinite(curves).sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            total = np.nansum(curves, axis=0)
+            mean = np.where(n > 0, total / np.maximum(n, 1), np.nan)
+            deviation = np.where(np.isfinite(curves), curves - mean, 0.0)
+            variance = (deviation ** 2).sum(axis=0) / np.maximum(n - 1, 1)
+            sem = np.where(n > 1, np.sqrt(variance / np.maximum(n, 1)), np.nan)
+        offsets = template_curves(templates, name).columns
+        parts[name] = pd.DataFrame({"mean": mean, "sem": sem, "n": n}, index=offsets)
+    if not parts:
+        index = pd.MultiIndex.from_arrays(
+            [np.array([], dtype=object), np.array([], dtype=float)], names=("event_id", "offset_s")
+        )
+        return pd.DataFrame({"mean": [], "sem": [], "n": np.array([], dtype=int)}, index=index)
+    return pd.concat(parts, names=["event_id"]).sort_index()
+
+
+@dataclass(frozen=True)
+class TemplatePanel:
+    """The templates of one event type at one level of a fit.
+
+    Attributes:
+        title: ``"recording"``, or the names of the levels of the groups
+            joined by ``" × "``.
+        curves: One row per recording or group, as ``template_curves``
+            gives them.
+        parents: For each row of ``curves``, the position of the row of
+            the group it belongs to in the curves of the panel before;
+            None in the first panel, whose templates belong to the top.
+    """
+
+    title: str
+    curves: pd.DataFrame
+    parents: list | None
+
+
+def _key(value) -> tuple:
+    return value if isinstance(value, tuple) else (value,)
+
+
+def template_panels(tables: dict, event_type: str) -> list:
+    """The templates of one event type at each level of a fit.
+
+    The levels go from the top down: with ``Shrink``, the groups of the
+    top grouping level, then those of the level below, and so on, and
+    then the recordings; with ``"recording"`` or ``Group``, the
+    recordings or the groups alone; with ``"all"``, none, as the
+    template is that of ``template_top``.
+
+    Args:
+        tables: The tables of a ``TemplateRecipe``, or of a saved
+            analysis of one.
+        event_type: The event type.
+
+    Returns:
+        A list of ``TemplatePanel``.
+
+    Raises:
+        KeyError: If the templates have no event type of that name.
+    """
+    templates = tables["templates"]
+    levels = [*reversed(group_template_tables(tables)[:-1]), templates]
+    if not _group_names(templates):
+        template_curves(templates, event_type)
+        return []
+    # the recording levels: those of the constants of the recordings
+    if "intercepts" in tables:
+        recordings = tables["intercepts"].index.to_frame(index=False)
+    else:
+        recordings = templates.index.droplevel(["event_id", "offset"]).unique().to_frame(index=False)
+    recording_levels = list(recordings.columns)
+    panels = []
+    before = None
+    for table in levels:
+        names = _group_names(table)
+        curves = template_curves(table, event_type)
+        title = "recording" if names == recording_levels else " × ".join(names)
+        parents = None
+        if before is not None:
+            own = [tuple(row) for row in recordings[names].itertuples(index=False)]
+            above = [tuple(row) for row in recordings[before[0]].itertuples(index=False)]
+            group_of = dict(zip(own, above))
+            position = {_key(key): i for i, key in enumerate(before[1].index)}
+            parents = [position.get(group_of.get(_key(key))) for key in curves.index]
+        panels.append(TemplatePanel(title=title, curves=curves, parents=parents))
+        before = (names, curves)
+    return panels
 
 
 def _nanoseconds(index: pd.Index) -> np.ndarray:

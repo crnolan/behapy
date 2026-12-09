@@ -279,6 +279,10 @@ preprocess again under a new derivative name.
   `Shrink` without `levels` group by the recording site, subject and
   label. `event_scales` is `weights`, and `intercepts` and `data_fit`
   are gone.
+- With `Shrink`, `TemplateFit.group_templates` holds the templates
+  towards which those of the recordings are shrunk: those of the groups
+  of each grouping level, from the recording upwards, and then the
+  template of all recordings.
 - `fit_event_scales` takes `fs` and returns one table with a row per
   event and `event_id` in the index, where `fit_templates` returned the
   scales and the intercepts as two Series. `two_level_fit` fits the
@@ -372,7 +376,12 @@ preprocess again under a new derivative name.
   draw, as frames: the events per recording and type, the mean and
   standard error of the traces per type, the traces of one type one row
   per event, the mean trace per recording, and the templates of one type
-  one row per recording or group. `template_fit` places the templates of
+  one row per recording or group. `template_top` gives what is on top
+  of a fit, per type: the template of all recordings, or the mean and
+  standard error of the templates of the recordings or groups;
+  `template_panels` the templates of one type at each level of the fit,
+  from the top grouping level down to the recordings, each row with the
+  group it belongs to in the level above. `template_fit` places the templates of
   a fit on the trace of one recording as the fit places them: the
   constant of the recording plus the template of each event, or, with
   the scales of the events, the constant of each cluster plus each
@@ -428,9 +437,15 @@ preprocess again under a new derivative name.
   and type after them (a step that fails says why); the event-related
   traces, shown as the mean and standard error per type, as a heat map
   of the traces of one type, or as the mean per recording; and the
-  templates with the scales of the events, shown per type with the
-  template of each recording or group, the events placed and skipped,
-  the scales and their distribution, and what the fit used. A run takes
+  templates with the scales of the events: on top, the templates of the
+  checked types in their colours (the template of all recordings, or
+  the mean and standard error of those of the recordings or groups),
+  and beside it a panel per level of the fit for the selected type, from
+  the groups of the top level down to the recordings, with the template
+  they belong to dashed; a click on a curve picks it, and what it pools
+  stands out in the panels to its right. Under them, the events placed
+  and skipped, the scales and their distribution, and what the fit
+  used. The forms of the runs fold away to give the views the width. A run takes
   place in a worker process, with progress and cancel. The data, the
   events and the saved analyses are panes one above the other on the
   left; each tab of results on the right has the form of its run beside

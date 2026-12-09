@@ -20,7 +20,9 @@ from behapy.workbench.summaries import (
     ert_matrix,
     ert_recording_means,
     ert_summary,
-    template_curves,
+    group_template_tables,
+    template_panels,
+    template_top,
 )
 
 from .trace import AXIS_WIDTH, SpansItem, TraceView
@@ -233,29 +235,63 @@ class ErtView(QtWidgets.QWidget):
 
 
 class TemplateView(QtWidgets.QWidget):
-    """The templates of a fit, one event type at a time, with the tables
-    of the fit: the events placed and skipped per recording, what the fit
-    used (``rss``, ``n_obs``, or the penalties and ``cv_error``), and the
-    scales of the events with their distribution.
+    """The templates of a fit and the tables of the fit.
 
-    ``set_tables(tables, info)`` shows the tables of a ``TemplateRecipe``
-    (``templates``, ``intercepts``, ``n_events``, ``n_unmatched`` and,
-    with ``per_event``, ``scales``) and a dict about the fit.
+    On top, the templates of all recordings: one curve per checked event
+    type (``template_top``), with the standard error across the
+    templates of the recordings or groups when the fit has none of all
+    recordings. Beside it, a panel per level of the fit
+    (``template_panels``) with the templates of the selected type, from
+    the groups of the top level down to the recordings; a dashed curve is
+    the template they belong to, and a click on a curve picks it, so that
+    what it pools is drawn darker in the panels to its right. Below, the
+    events placed and skipped per recording, the scales of the events of
+    the selected type with their distribution, and what the fit used.
+
+    ``set_tables(tables, info, order=)`` shows the tables of a
+    ``TemplateRecipe`` (``templates``, ``intercepts``, ``n_events``,
+    ``n_unmatched``, ``scales`` with ``per_event``, and the
+    ``group_templates_<k>`` of a shrunk fit) and a dict about the fit.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.tables: dict = {}
-        self.curves: dict = {}
-        self.event_type = QtWidgets.QComboBox()
-        self.event_type.currentIndexChanged.connect(lambda _: self._type_changed())
-        self.unit = QtWidgets.QComboBox()
-        self.unit.setToolTip("The recording or group whose template is drawn in colour")
-        self.unit.currentIndexChanged.connect(lambda _: self._draw_templates())
+        self.order: list = []
+        self.top = None
+        self.top_curves: dict = {}
+        self.panels: list = []
+        self.panel_plots: list = []
+        self.panel_curves: list = []
+        self.references: list = []
+        self.picks: list = []
+        self.types = QtWidgets.QListWidget()
+        self.types.setToolTip(
+            "Checked: drawn on top. Selected: drawn in the panels of the levels, "
+            "and its scales in the table below"
+        )
+        self.types.setMaximumWidth(150)
+        self.types.setMinimumWidth(90)
+        self.types.itemChanged.connect(lambda _: self._draw_top())
+        self.types.currentRowChanged.connect(lambda _: self._type_changed())
         self.info = QtWidgets.QLabel("No templates yet: run the templates.")
         self.info.setWordWrap(True)
-        self.plot = _plot_widget("Template")
-        self.plot.getPlotItem().addLegend(brush=(255, 255, 255, 190))
+        self.top_plot = _plot_widget("Template")
+        self.top_plot.getPlotItem().setTitle("All recordings", size="9pt")
+        self.top_plot.setMinimumWidth(200)
+        # in seconds and in the units of the data, as in the panels beside it
+        self.top_plot.getPlotItem().getAxis("bottom").enableAutoSIPrefix(False)
+        self.top_plot.getPlotItem().getAxis("left").enableAutoSIPrefix(False)
+        # the panels of the levels scroll sideways when they do not fit
+        self.levels_inner = QtWidgets.QWidget()
+        self.levels_layout = QtWidgets.QHBoxLayout(self.levels_inner)
+        self.levels_layout.setContentsMargins(0, 0, 0, 0)
+        self.levels_layout.setSpacing(0)
+        self.levels = QtWidgets.QScrollArea()
+        self.levels.setWidgetResizable(True)
+        self.levels.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.levels.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.levels.setWidget(self.levels_inner)
 
         self.n_events = FrameModel()
         self.n_unmatched = FrameModel()
@@ -274,22 +310,25 @@ class TemplateView(QtWidgets.QWidget):
         self.tabs.addTab(scales, "Scales")
         self.tabs.addTab(self.fit_tree, "Fit")
 
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("Type"))
-        row.addWidget(self.event_type, 1)
-        row.addWidget(QtWidgets.QLabel("Drawn in colour"))
-        row.addWidget(self.unit, 2)
+        plots = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        plots.setChildrenCollapsible(False)
+        plots.addWidget(self.types)
+        plots.addWidget(self.top_plot)
+        plots.addWidget(self.levels)
+        plots.setStretchFactor(1, 2)
+        plots.setStretchFactor(2, 3)
+        plots.setSizes([110, 320, 480])
         top = QtWidgets.QWidget()
         top_layout = QtWidgets.QVBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.addLayout(row)
         top_layout.addWidget(self.info)
-        top_layout.addWidget(self.plot, 1)
+        top_layout.addWidget(plots, 1)
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         split.addWidget(top)
         split.addWidget(self.tabs)
         split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 2)
+        split.setStretchFactor(1, 1)
+        split.setSizes([420, 150])
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(split)
@@ -298,17 +337,40 @@ class TemplateView(QtWidgets.QWidget):
         self.set_tables({}, None)
         self.info.setText("No templates yet: run the templates.")
 
-    def set_tables(self, tables: dict, info: dict | None = None) -> None:
+    def set_tables(self, tables: dict, info: dict | None = None, *, order=None) -> None:
+        """Show the tables of a fit.
+
+        Args:
+            tables: The tables of a ``TemplateRecipe``.
+            info: What the fit holds besides its tables, or None.
+            order: The event types whose places give the colours, as in
+                the trace of a recording; the types of the templates
+                when None.
+        """
         self.tables = dict(tables)
         templates = tables.get("templates")
         types = (
             sorted(set(templates.index.get_level_values("event_id")))
             if templates is not None and len(templates) else []
         )
-        self.event_type.blockSignals(True)
-        self.event_type.clear()
-        self.event_type.addItems(types)
-        self.event_type.blockSignals(False)
+        self.order = list(order) if order is not None else list(types)
+        self.order += [name for name in types if name not in self.order]
+        self.top = template_top(self.tables) if types else None
+        self.types.blockSignals(True)
+        self.types.clear()
+        for name in types:
+            item = QtWidgets.QListWidgetItem(name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.CheckState.Checked)
+            pixmap = QtGui.QPixmap(12, 12)
+            pixmap.fill(QtGui.QColor(self.color(name)))
+            item.setIcon(QtGui.QIcon(pixmap))
+            self.types.addItem(item)
+        if types:
+            self.types.setCurrentRow(0)
+            # the names whole, if they are not long
+            self.types.setMinimumWidth(min(150, self.types.sizeHintForColumn(0) + 12))
+        self.types.blockSignals(False)
         n_events = tables.get("n_events")
         self.n_events.set_frame(n_events)
         self.n_unmatched.set_frame(tables.get("n_unmatched"))
@@ -318,46 +380,193 @@ class TemplateView(QtWidgets.QWidget):
         if templates is not None:
             total = int(n_events.to_numpy().sum()) if n_events is not None else 0
             self.info.setText(
-                f"Templates of {len(types)} event types from {total} events"
-                + ("" if "scales" in tables else "; the scales of the events were not fitted.")
+                f"Templates of {len(types)} event types from {total} events; {self._top_text()}"
+                + ("" if "scales" in tables else " The scales of the events were not fitted.")
             )
         self._type_changed()
 
+    def _top_text(self) -> str:
+        if group_template_tables(self.tables):
+            return ("on top, the template of all recordings that the groups are pulled "
+                    "towards.")
+        templates = self.tables["templates"]
+        names = [n for n in templates.index.names if n not in ("event_id", "offset")]
+        if not names:
+            return "on top, the template of all recordings."
+        n = templates.index.droplevel(["event_id", "offset"]).nunique()
+        recordings = "intercepts" in self.tables and names == list(self.tables["intercepts"].index.names)
+        return (f"on top, the mean ± SEM of the templates of the {n} "
+                f"{'recordings' if recordings else 'groups'}.")
+
+    def color(self, name: str) -> str:
+        """The colour of an event type."""
+        return type_color(self.order.index(name)) if name in self.order else _PALETTE[-1]
+
+    def checked_types(self) -> list:
+        return [
+            self.types.item(i).text() for i in range(self.types.count())
+            if self.types.item(i).checkState() == QtCore.Qt.CheckState.Checked
+        ]
+
+    def selected_type(self) -> str:
+        item = self.types.currentItem()
+        return item.text() if item is not None else ""
+
+    def _draw_top(self) -> None:
+        plot = self.top_plot.getPlotItem()
+        for curve, fill in self.top_curves.values():
+            plot.removeItem(curve)
+            if fill is not None:
+                plot.removeItem(fill)
+        self.top_curves = {}
+        if self.top is None:
+            return
+        selected = self.selected_type()
+        for name in self.checked_types():
+            of_type = self.top.xs(name, level="event_id")
+            t = of_type.index.to_numpy()
+            mean = of_type["mean"].to_numpy()
+            color = self.color(name)
+            # the type of the panels stands out
+            curve = pg.PlotDataItem(t, mean, pen=pg.mkPen(color, width=3 if name == selected else 1.6))
+            curve.setZValue(2 if name == selected else 1)
+            curve.setCurveClickable(True, width=8)
+            curve.sigClicked.connect(lambda *_, name=name: self._select(name))
+            plot.addItem(curve)
+            fill = None
+            sem = of_type["sem"].to_numpy()
+            if np.isfinite(sem).any():
+                sem = np.nan_to_num(sem)
+                brush = pg.mkColor(color)
+                brush.setAlpha(60)
+                fill = pg.FillBetweenItem(
+                    pg.PlotCurveItem(t, mean + sem), pg.PlotCurveItem(t, mean - sem), brush=brush
+                )
+                plot.addItem(fill)
+            self.top_curves[name] = (curve, fill)
+        if len(self.top):
+            t = self.top.index.get_level_values("offset_s")
+            plot.setXRange(float(t.min()), float(t.max()), padding=0.02)
+
+    def _select(self, name: str) -> None:
+        items = self.types.findItems(name, QtCore.Qt.MatchFlag.MatchExactly)
+        if items:
+            self.types.setCurrentItem(items[0])
+
     def _type_changed(self) -> None:
-        name = self.event_type.currentText()
-        templates = self.tables.get("templates")
-        self.unit.blockSignals(True)
-        self.unit.clear()
-        if templates is not None and name:
-            curves = template_curves(templates, name)
-            for key in curves.index:
-                self.unit.addItem(_row_name(key), key)
-        self.unit.blockSignals(False)
-        self._draw_templates()
+        name = self.selected_type()
+        self.panels = template_panels(self.tables, name) if name else []
+        self.picks = [None] * len(self.panels)
+        self._build_panels()
+        self._draw_top()
         self._show_scales()
 
-    def _draw_templates(self) -> None:
-        plot = self.plot.getPlotItem()
-        for curve in self.curves.values():
-            plot.removeItem(curve)
-        self.curves = {}
-        name = self.event_type.currentText()
-        templates = self.tables.get("templates")
-        if templates is None or not name:
-            return
-        curves = template_curves(templates, name)
-        chosen = self.unit.currentIndex()
-        t = curves.columns.to_numpy()
-        for n, (key, row) in enumerate(curves.iterrows()):
-            if n == chosen:
-                continue
-            self.curves[key] = plot.plot(t, row.to_numpy(), pen=pg.mkPen(_GREY, width=1))
-        if 0 <= chosen < len(curves):
-            key = curves.index[chosen]
-            self.curves[key] = plot.plot(
-                t, curves.iloc[chosen].to_numpy(), pen=pg.mkPen(type_color(0), width=2.5),
-                name=_row_name(key),
+    def _build_panels(self) -> None:
+        while self.levels_layout.count():
+            widget = self.levels_layout.takeAt(0).widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.panel_plots, self.panel_curves, self.references = [], [], []
+        name = self.selected_type()
+        for i, panel in enumerate(self.panels):
+            widget = pg.PlotWidget(background="w")
+            plot = widget.getPlotItem()
+            plot.showGrid(x=True, y=True, alpha=0.2)
+            plot.setTitle(f"{panel.title}: {len(panel.curves)}", size="9pt")
+            # the time in seconds, without a label: that of the plot on
+            # top; the values of the shared y axis in the first panel only
+            plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.setLabel("bottom", "s")
+            left = plot.getAxis("left")
+            if self.panel_plots:
+                left.setStyle(showValues=False)
+                left.setWidth(6)
+                widget.setMinimumWidth(130)
+            else:
+                left.setWidth(46)
+                widget.setMinimumWidth(170)
+            plot.addLine(x=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.PenStyle.DashLine))
+            if self.panel_plots:
+                plot.setYLink(self.panel_plots[0].getPlotItem())
+            t = panel.curves.columns.to_numpy()
+            if t.size:
+                plot.setXRange(float(t[0]), float(t[-1]), padding=0.02)
+            curves = []
+            for row, values in enumerate(panel.curves.to_numpy(dtype=float)):
+                curve = pg.PlotDataItem(t, values, name=_row_name(panel.curves.index[row]))
+                curve.setCurveClickable(True, width=8)
+                curve.sigClicked.connect(lambda *_, i=i, row=row: self.pick(i, row))
+                plot.addItem(curve)
+                curves.append(curve)
+            reference = pg.PlotDataItem(
+                pen=pg.mkPen((0, 0, 0), width=2, style=QtCore.Qt.PenStyle.DashLine)
             )
+            plot.addItem(reference)
+            self.references.append(reference)
+            self.panel_curves.append(curves)
+            self.panel_plots.append(widget)
+            self.levels_layout.addWidget(widget, 1)
+        if not self.panels and name:
+            note = QtWidgets.QLabel(
+                "One template for all recordings: it is the curve on top."
+            )
+            note.setWordWrap(True)
+            note.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            self.levels_layout.addWidget(note, 1)
+        self._style_panels()
+
+    def pick(self, panel: int, row: int | None) -> None:
+        """Pick a curve of a panel, or none; a second click on it lets it go."""
+        if row is not None and self.picks[panel] == row:
+            row = None
+        self.picks[panel] = row
+        for j in range(panel + 1, len(self.picks)):
+            self.picks[j] = None
+        self._style_panels()
+
+    def highlighted(self, panel: int) -> set | None:
+        """The rows of a panel that the last pick to its left pools, or
+        None when no curve to its left is picked."""
+        for j in range(panel - 1, -1, -1):
+            if self.picks[j] is not None:
+                rows = {self.picks[j]}
+                for k in range(j + 1, panel + 1):
+                    rows = {r for r, parent in enumerate(self.panels[k].parents) if parent in rows}
+                return rows
+        return None
+
+    def _style_panels(self) -> None:
+        if not self.panels:
+            return
+        color = self.color(self.selected_type())
+        for i, curves in enumerate(self.panel_curves):
+            rows = self.highlighted(i)
+            for row, curve in enumerate(curves):
+                pen = pg.mkColor(color)
+                if row == self.picks[i]:
+                    width = 3.0
+                elif rows is None:
+                    width = 1.3
+                    pen.setAlpha(200)
+                elif row in rows:
+                    width = 2.0
+                else:
+                    width = 1.0
+                    pen.setAlpha(55)
+                curve.setPen(pg.mkPen(pen, width=width))
+                curve.setZValue(width)
+            # the template the curves belong to: that on top, or the
+            # curve picked in the panel to the left
+            reference = self.references[i]
+            if i == 0 and self.top is not None:
+                of_type = self.top.xs(self.selected_type(), level="event_id")
+                reference.setData(of_type.index.to_numpy(), of_type["mean"].to_numpy())
+            elif i > 0 and self.picks[i - 1] is not None:
+                before = self.panels[i - 1].curves
+                reference.setData(before.columns.to_numpy(), before.iloc[self.picks[i - 1]].to_numpy())
+            else:
+                reference.setData([], [])
+            reference.setZValue(10)
 
     def _show_scales(self) -> None:
         plot = self.histogram.getPlotItem()
@@ -365,7 +574,7 @@ class TemplateView(QtWidgets.QWidget):
             plot.removeItem(self.histogram_item)
             self.histogram_item = None
         scales = self.tables.get("scales")
-        name = self.event_type.currentText()
+        name = self.selected_type()
         if scales is None or not name:
             self.scales.set_frame(None)
             return
@@ -375,9 +584,11 @@ class TemplateView(QtWidgets.QWidget):
         values = values[np.isfinite(values)]
         if values.size:
             counts, edges = np.histogram(values, bins=min(50, max(5, int(np.sqrt(values.size)))))
+            brush = pg.mkColor(self.color(name))
+            brush.setAlpha(120)
             self.histogram_item = pg.PlotDataItem(
                 edges, counts, stepMode="center", fillLevel=0,
-                brush=(0, 114, 178, 120), pen=pg.mkPen(type_color(0)),
+                brush=brush, pen=pg.mkPen(self.color(name)),
             )
             plot.addItem(self.histogram_item)
 

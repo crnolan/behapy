@@ -136,9 +136,12 @@ extraction.
   event-related traces (`extract_erts`), shown as the mean and standard
   error per type, as a heat map of the traces of one type, or as the
   mean per recording; and the templates with the scales of the events
-  (`two_level_fit`), shown per type with the template of each recording
-  or group, the events placed and skipped, and the scales with their
-  distribution. Under them, the trace of one recording is drawn with
+  (`two_level_fit`): on top, the templates of the checked types (the
+  template of all recordings, or the mean and standard error of those of
+  the recordings or groups), and beside it a panel per level of the fit
+  for the selected type, down to the recordings, where a click on a
+  curve shows what it pools in the panels to its right; then the events
+  placed and skipped, and the scales with their distribution. Under them, the trace of one recording is drawn with
   its events, as a raster above it or as spans on it, and with the fit
   of the templates, each scaled by its event's fit or not. The data, the
   events and the saved analyses are panes one above the other on the
@@ -160,7 +163,8 @@ BIDS style:
   analysis.json                        the recipe, and for each recording
                                        its config and a SHA-256 of its files
   <table>.parquet                      erts, or templates, intercepts,
-                                       n_events, n_unmatched and scales
+                                       n_events, n_unmatched, scales and,
+                                       shrunk, group_templates_<k>
   script.py                            makes the tables again
 ```
 
@@ -328,7 +332,8 @@ gets, that of the project with its settings in it.
   pooling=)` fits a response template per event type by regression and
   returns a `TemplateFit`; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
-  chosen by cross-validation). `fit_event_scales` fits one scale per
+  chosen by cross-validation, which also returns the templates of the
+  groups it shrinks towards). `fit_event_scales` fits one scale per
   event on the template of its type, zero or above unless
   `non_negative=False`, and `two_level_fit` does both and returns a
   `TwoLevelFit`.

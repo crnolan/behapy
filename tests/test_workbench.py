@@ -1003,6 +1003,106 @@ class SummariesTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             summaries.template_curves(fit.fit.templates, "mag")
 
+    def test_the_top_and_the_levels_of_templates(self):
+        # a shrunk fit over two levels: the root on top, then a panel
+        # per level and the recordings
+        recipe = TemplateRecipe(
+            "sig", (-1.0, 2.0), pooling=Shrink([("subject", "label"), ("subject",)], 30.0),
+            event_types=["REWmag", "pel"], per_event=False, events=EVENTS,
+        )
+        tables = recipe.tables(recipe.run(self.pre))
+        self.assertEqual(
+            sorted(name for name in tables if name.startswith("group_")),
+            ["group_templates_0", "group_templates_1", "group_templates_2"],
+        )
+        groups = summaries.group_template_tables(tables)
+        self.assertEqual([list(t.index.names)[:-2] for t in groups], [["subject", "label"], ["subject"], []])
+        top = summaries.template_top(tables)
+        self.assertEqual(list(top.index.names), ["event_id", "offset_s"])
+        self.assertEqual(list(top.columns), ["mean", "sem", "n"])
+        root = summaries.template_curves(groups[-1], "pel").iloc[0]
+        np.testing.assert_array_equal(top.loc["pel", "mean"].to_numpy(), root.to_numpy())
+        self.assertTrue(top["sem"].isna().all())
+        self.assertTrue((top["n"] == 1).all())
+        panels = summaries.template_panels(tables, "pel")
+        self.assertEqual([p.title for p in panels], ["subject", "subject × label", "recording"])
+        self.assertEqual([p.parents for p in panels], [None, [0, 1], [0, 1]])
+        for panel, table in zip(panels, (groups[1], groups[0], tables["templates"])):
+            pd.testing.assert_frame_equal(panel.curves, summaries.template_curves(table, "pel"))
+        with self.assertRaises(KeyError):
+            summaries.template_panels(tables, "mag")
+        # groups: their mean and its error on top, and one panel
+        fit = RECIPES["group_bspline"].run(self.pre)
+        tables = RECIPES["group_bspline"].tables(fit)
+        self.assertEqual(summaries.group_template_tables(tables), [])
+        curves = summaries.template_curves(tables["templates"], "pel")
+        top = summaries.template_top(tables).loc["pel"]
+        np.testing.assert_allclose(top["mean"].to_numpy(), curves.mean().to_numpy(), rtol=1e-12)
+        np.testing.assert_allclose(
+            top["sem"].to_numpy(), (curves.std(ddof=1) / np.sqrt(2)).to_numpy(), rtol=1e-12
+        )
+        self.assertTrue((top["n"] == 2).all())
+        panels = summaries.template_panels(tables, "pel")
+        self.assertEqual([(p.title, p.parents) for p in panels], [("subject", None)])
+        # one template for all: on top, without panels
+        recipe = RECIPES["all_cosine"]
+        tables = recipe.tables(recipe.run(self.pre))
+        self.assertEqual(summaries.template_panels(tables, "pel"), [])
+        top = summaries.template_top(tables).loc["pel"]
+        np.testing.assert_array_equal(
+            top["mean"].to_numpy(), summaries.template_curves(tables["templates"], "pel").iloc[0].to_numpy()
+        )
+        self.assertTrue(top["sem"].isna().all())
+
+    def test_the_groups_of_each_level(self):
+        # four recordings of two subjects: what each panel's rows belong to
+        keys = [("s1", "a", "t", "1", "L"), ("s1", "a", "t", "2", "L"),
+                ("s2", "a", "t", "1", "R"), ("s2", "a", "t", "1", "L")]
+        offsets = [0.0, 0.1]
+
+        def frame(rows, names, values):
+            index = pd.MultiIndex.from_tuples(
+                [(*row, "x", o) for row in rows for o in offsets], names=[*names, "event_id", "offset"]
+            )
+            return pd.DataFrame({"template": values}, index=index)
+
+        recordings = pd.MultiIndex.from_tuples(keys, names=list(RecordingId.LEVELS))
+        tables = {
+            "templates": frame(keys, RecordingId.LEVELS, [1.0, 2.0, 3.0, 4.0, 5.0, np.nan, 7.0, 8.0]),
+            "intercepts": pd.DataFrame({"intercept": [0.0] * 4}, index=recordings),
+        }
+        # as Group(subject, label) would give them: the mean and error
+        # of the groups with a value at each offset
+        group = dict(tables, templates=frame(
+            [("s1", "L"), ("s2", "L"), ("s2", "R")], ("subject", "label"), [1.0, 2.0, 5.0, np.nan, 3.0, 8.0]
+        ))
+        top = summaries.template_top(group).loc["x"]
+        np.testing.assert_allclose(top["mean"].to_numpy(), [3.0, 5.0])
+        np.testing.assert_allclose(top["sem"].to_numpy(), [np.std([1.0, 5.0, 3.0], ddof=1) / np.sqrt(3), 3.0])
+        self.assertEqual(list(top["n"]), [3, 2])
+        self.assertEqual(
+            [(p.title, p.parents) for p in summaries.template_panels(group, "x")],
+            [("subject × label", None)],
+        )
+        self.assertEqual(
+            [(p.title, p.parents) for p in summaries.template_panels(tables, "x")], [("recording", None)]
+        )
+        # shrunk over the subject and then the site
+        shrunk = dict(
+            tables,
+            group_templates_0=frame([("s1", "L"), ("s2", "L"), ("s2", "R")], ("subject", "label"), [0.0] * 6),
+            group_templates_1=frame([("s1",), ("s2",)], ("subject",), [0.0] * 4),
+            group_templates_2=frame([()], (), [9.0, 10.0]),
+        )
+        panels = summaries.template_panels(shrunk, "x")
+        self.assertEqual([p.title for p in panels], ["subject", "subject × label", "recording"])
+        self.assertEqual(list(panels[1].curves.index), [("s1", "L"), ("s2", "L"), ("s2", "R")])
+        # the recordings sorted: the L site of s2 comes before its R site
+        self.assertEqual(list(panels[2].curves.index), [keys[0], keys[1], keys[3], keys[2]])
+        self.assertEqual([p.parents for p in panels], [None, [0, 1, 1], [0, 0, 1, 2]])
+        top = summaries.template_top(shrunk).loc["x"]
+        np.testing.assert_array_equal(top["mean"].to_numpy(), [9.0, 10.0])
+
 
 class TemplateFitTests(unittest.TestCase):
     """The fit of the templates on the trace of one recording, on a trace

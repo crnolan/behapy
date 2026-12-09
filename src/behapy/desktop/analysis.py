@@ -222,6 +222,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.script.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
         self.ert_form = ErtForm()
         self.template_form = TemplateForm()
+        self.run_forms: list = []
         self.ert_tab = self._result_tab(self.ert_view, self.ert_form, "erts", "Run the traces")
         self.template_tab = self._result_tab(
             self.template_view, self.template_form, "templates", "Run the templates"
@@ -230,6 +231,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.results.addTab(self.ert_tab, "Event-related traces")
         self.results.addTab(self.template_tab, "Templates")
         self.results.addTab(self.script, "Script")
+        # the forms of the runs fold away, to give the views the width
+        self.fold_button = QtWidgets.QToolButton()
+        self.fold_button.setCheckable(True)
+        self.fold_button.setText("Hide the run forms")
+        self.fold_button.toggled.connect(self.fold_forms)
+        self.results.setCornerWidget(self.fold_button, QtCore.Qt.Corner.TopRightCorner)
         self.shown_label = QtWidgets.QLabel("Nothing is shown yet.")
         self.shown_label.setWordWrap(True)
         self.name = QtWidgets.QLineEdit()
@@ -281,7 +288,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         main.addWidget(self.panes)
         main.addWidget(right)
         main.setStretchFactor(1, 1)
-        main.setSizes([430, 1070])
+        main.setSizes([400, 1100])
         self.setCentralWidget(main)
 
         self.log = LogPane()
@@ -292,6 +299,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # a few lines of the log, so that the panes and the views have the height
         self.resizeDocks([dock], [110], QtCore.Qt.Orientation.Vertical)
         self._update_actions()
+
+    def fold_forms(self, folded: bool) -> None:
+        """Hide the forms of the runs beside the views, or show them."""
+        for form in self.run_forms:
+            form.setVisible(not folded)
+        self.fold_button.setText("Show the run forms" if folded else "Hide the run forms")
+        if self.fold_button.isChecked() != folded:
+            self.fold_button.setChecked(folded)
 
     def _data_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
@@ -309,7 +324,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.quantity_box.addItems(QUANTITIES)
         self.quantity_box.setToolTip("dF/F, or its z-score per recording")
         self.quantity_box.currentIndexChanged.connect(lambda _: self.update_recording_view())
-        self.mixed = QtWidgets.QCheckBox("Analyse recordings normalised with different methods together")
+        self.mixed = QtWidgets.QCheckBox("Mix normalisation methods")
+        self.mixed.setToolTip("Analyse recordings normalised with different methods together")
         self.mixed.toggled.connect(lambda _: self.check_data())
         form.addRow("Derivative", self.derivative_box)
         form.addRow("Signal", self.signal_box)
@@ -337,9 +353,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _events_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        layout.addWidget(QtWidgets.QLabel(
-            "The events of the derivative go through these steps in order."
-        ))
+        label = QtWidgets.QLabel("The events of the derivative go through these steps in order.")
+        label.setWordWrap(True)
+        layout.addWidget(label)
         self.step_list = QtWidgets.QListWidget()
         self.step_list.setToolTip("Double-click a step to edit it")
         self.step_list.itemDoubleClicked.connect(lambda _: self.edit_step())
@@ -399,6 +415,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(pane)
+        self.run_forms.append(scroll)
         # the form is never cut at the side; it scrolls when it is too high
         scroll.setMinimumWidth(
             pane.minimumSizeHint().width() + scroll.verticalScrollBar().sizeHint().width()
@@ -413,10 +430,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _saved_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        layout.addWidget(QtWidgets.QLabel(
+        label = QtWidgets.QLabel(
             "The analyses saved in the project. One is stale when the recordings "
             "it read have changed since it was saved."
-        ))
+        )
+        label.setWordWrap(True)
+        layout.addWidget(label)
         self.analyses_model = FrameModel()
         table = QtWidgets.QTableView()
         table.setModel(self.analyses_model)
@@ -770,7 +789,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self.ert_view.set_erts(tables["erts"], fs)
             self.results.setCurrentWidget(self.ert_tab)
         elif isinstance(recipe, TemplateRecipe) or "templates" in tables:
-            self.template_view.set_tables(tables, shown.get("info"))
+            # the colours of the event types are those of the trace below
+            order = None
+            if recipe is not None and self.derivative is not None:
+                events = self._events_of(recipe.events)
+                if events is not None:
+                    order = sorted(set(events.index.get_level_values("event_id")))
+            self.template_view.set_tables(tables, shown.get("info"), order=order)
             self.results.setCurrentWidget(self.template_tab)
         script = shown.get("script")
         if script is None and recipe is not None and shown["derivative"] is not None:

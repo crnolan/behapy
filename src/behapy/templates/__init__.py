@@ -182,6 +182,15 @@ class TemplateFit:
         cv_error: With ``Shrink`` and ``penalty="cv"``, the held-out
             mean squared error of the chosen penalties, in squared units
             of the data. None otherwise.
+        group_templates: With ``Shrink``, the templates of the groups
+            of the tree, towards which those of the recordings are
+            shrunk: a list with one Series per grouping level of
+            ``pooling.levels``, from the recording upwards, and then
+            the template of all recordings, the root of the tree. Each
+            is named ``template`` and indexed by the names of its level
+            (none for the root), ``event_id`` and ``offset``, and
+            sorted by its index; with ``levels=()`` the list holds the
+            root alone. None otherwise.
     """
 
     templates: pd.Series
@@ -196,6 +205,7 @@ class TemplateFit:
     event_types: list
     penalties: Optional[list] = None
     cv_error: Optional[float] = None
+    group_templates: Optional[list] = None
 
 
 @dataclass
@@ -430,6 +440,7 @@ def _shrunk_templates(
             event_types=list(types),
             penalties=_as_lists(penalties),
             cv_error=None,
+            group_templates=[_own_names(pd.Series(dtype=float)) for _ in range(len(tree_levels) + 1)],
         )
 
     if len(data) == 0:
@@ -480,7 +491,8 @@ def _shrunk_templates(
         )
     Ap, bp, _, a, n, sy = _pl.profile_intercept(stats.A, stats.b, stats.yy)
     col_type = np.repeat(np.arange(len(types)), stats.n_coef)
-    beta = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type).beta
+    solution = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type)
+    beta = solution.beta
     offsets_s = stats.offsets / stats.fs
     if stats.id_names:
         templates = _pl.templates_series(
@@ -496,6 +508,15 @@ def _shrunk_templates(
     # and the event types in the order of ``types``; the result is
     # sorted by its index, as that of the other values of pooling is.
     templates = templates.sort_index()
+    # the templates of the groups of each level, and of the root
+    group_templates = []
+    level_keys = _pl.level_keys(stats.keys, stats.id_names, tree_levels)
+    for names, keys, nodes in zip(tree_levels, level_keys, solution.nodes):
+        group_templates.append(
+            _own_names(_pl.templates_series(nodes, keys, names, types, offsets_s).sort_index())
+        )
+    root = _pl.templates_series(solution.nodes[-1], [(0,)], ["all"], types, offsets_s)
+    group_templates.append(_own_names(root.droplevel("all").sort_index()))
     n_events, n_unmatched = _counts(stats)
     return TemplateFit(
         templates=_own_names(templates),
@@ -514,6 +535,7 @@ def _shrunk_templates(
         event_types=list(types),
         penalties=_as_lists(penalties),
         cv_error=cv_error,
+        group_templates=group_templates,
     )
 
 

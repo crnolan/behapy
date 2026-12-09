@@ -56,6 +56,8 @@ from behapy.workbench import (  # noqa: E402
     recipe_from_dict,
     recipe_to_dict,
 )
+from behapy.desktop.views import TemplateView, type_color  # noqa: E402
+from behapy.workbench import summaries  # noqa: E402
 from behapy.workbench.panels import joint_marks  # noqa: E402
 from behapy.workbench.summaries import ert_matrix, event_counts, template_fit  # noqa: E402
 
@@ -669,6 +671,42 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     assert other.export_button.isEnabled()
 
 
+def test_the_top_of_templates_of_groups_and_of_all(qtbot):
+    view = TemplateView()
+    qtbot.addWidget(view)
+    offsets = [0.0, 0.1]
+
+    def frame(rows, names, values):
+        index = pd.MultiIndex.from_tuples(
+            [(*row, "x", o) for row in rows for o in offsets], names=[*names, "event_id", "offset"]
+        )
+        return pd.DataFrame({"template": values}, index=index)
+
+    recordings = pd.MultiIndex.from_tuples([astuple(REC), astuple(REC2)], names=list(RecordingId.LEVELS))
+    intercepts = pd.DataFrame({"intercept": [0.0, 0.0]}, index=recordings)
+    # one template per subject: their mean and its error on top
+    view.set_tables({"templates": frame([("s1",), ("s2",)], ("subject",), [1.0, 2.0, 3.0, 6.0]),
+                     "intercepts": intercepts})
+    curve, fill = view.top_curves["x"]
+    np.testing.assert_array_equal(curve.yData, [2.0, 4.0])
+    assert fill is not None
+    assert "mean ± SEM of the templates of the 2 groups" in view.info.text()
+    assert [(p.title, p.parents) for p in view.panels] == [("subject", None)]
+    np.testing.assert_array_equal(view.references[0].yData, [2.0, 4.0])
+    # per recording
+    view.set_tables({"templates": frame([astuple(REC), astuple(REC2)], RecordingId.LEVELS, [1.0] * 4),
+                     "intercepts": intercepts})
+    assert "of the 2 recordings" in view.info.text()
+    assert [p.title for p in view.panels] == ["recording"]
+    # one for all: on top alone
+    view.set_tables({"templates": frame([()], (), [1.0, 2.0]), "intercepts": intercepts})
+    assert view.top_curves["x"][1] is None
+    assert view.panels == [] and view.panel_curves == []
+    assert "the template of all recordings." in view.info.text()
+    view.clear()
+    assert view.top_curves == {} and view.panels == []
+
+
 def test_the_templates_and_the_export(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
@@ -688,12 +726,56 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     for name, frame in expected.items():
         pd.testing.assert_frame_equal(w.shown["tables"][name], frame, check_exact=True)
     view = w.template_view
-    assert [view.event_type.itemText(i) for i in range(view.event_type.count())] == ["REWmag", "pel"]
-    assert view.unit.count() == 2
-    assert len(view.curves) == 2
-    n_rew = (expected["scales"].index.get_level_values("event_id") == "REWmag").sum()
-    assert len(view.scales.frame()) == n_rew
+    assert [view.types.item(i).text() for i in range(view.types.count())] == ["REWmag", "pel"]
+    assert view.selected_type() == "REWmag"
+    # the colours are those of the event types in the trace below
+    types = sorted(set(EVENTS.run(pre).index.get_level_values("event_id")))
+    assert [view.color(name) for name in ("REWmag", "pel")] == [
+        type_color(types.index("REWmag")), type_color(types.index("pel"))
+    ]
+    # on top, the template of all recordings, without an error
+    top = summaries.template_top(expected)
+    assert sorted(view.top_curves) == ["REWmag", "pel"]
+    curve, fill = view.top_curves["pel"]
+    assert fill is None
+    np.testing.assert_array_equal(curve.yData, top.loc["pel", "mean"].to_numpy())
+    assert "pulled towards" in view.info.text()
+    view.types.item(1).setCheckState(QtCore.Qt.CheckState.Unchecked)
+    assert sorted(view.top_curves) == ["REWmag"]
+    view.types.item(1).setCheckState(QtCore.Qt.CheckState.Checked)
+    # a panel per level: the sites, then the recordings
+    assert [(p.title, p.parents) for p in view.panels] == [("subject × label", None), ("recording", [0, 1])]
+    assert [len(curves) for curves in view.panel_curves] == [2, 2]
+    np.testing.assert_array_equal(view.references[0].yData, top.loc["REWmag", "mean"].to_numpy())
+    assert view.references[1].yData is None or len(view.references[1].yData) == 0
+    # a pick: what it pools stands out, and it is the dashed curve of the
+    # panel to its right; a second click lets it go
+    view.pick(0, 1)
+    assert view.highlighted(0) is None and view.highlighted(1) == {1}
+    assert view.panel_curves[0][1].opts["pen"].widthF() == 3.0
+    assert view.panel_curves[1][0].opts["pen"].color().alpha() < 100
+    np.testing.assert_array_equal(
+        view.references[1].yData, view.panels[0].curves.iloc[1].to_numpy()
+    )
+    view.pick(0, 1)
+    assert view.picks == [None, None] and view.highlighted(1) is None
+    # a click on a curve on top selects its type
+    view._select("pel")
+    assert view.selected_type() == "pel"
+    assert view.top_curves["pel"][0].opts["pen"].widthF() == 3.0
+    np.testing.assert_array_equal(
+        view.panel_curves[1][0].yData,
+        summaries.template_curves(expected["templates"], "pel").iloc[0].to_numpy(),
+    )
+    n_pel = (expected["scales"].index.get_level_values("event_id") == "pel").sum()
+    assert len(view.scales.frame()) == n_pel
     assert view.fit_tree.topLevelItemCount() == 1
+    # the forms of the runs fold away
+    w.fold_forms(True)
+    assert all(form.isHidden() for form in w.run_forms)
+    assert w.fold_button.isChecked() and w.fold_button.text() == "Show the run forms"
+    w.fold_button.setChecked(False)
+    assert not any(form.isHidden() for form in w.run_forms)
     # the export: the tables, the recipe and a script that writes them there
     before = _files(tmp_path)
     w.format.setCurrentText("csv")

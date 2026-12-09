@@ -288,6 +288,24 @@ def tree_from_levels(keys: Sequence[tuple], id_names: Sequence[str], levels: Seq
     return out
 
 
+def level_keys(keys: Sequence[tuple], id_names: Sequence[str], levels: Sequence[Sequence[str]]) -> list:
+    """Key of every node at each grouping level, in the order of the codes of ``tree_from_levels``.
+
+    Args:
+        keys, id_names, levels: as in ``tree_from_levels``.
+
+    Returns:
+        list per level of the tuples of the values of its names, node by node.
+    """
+    out = []
+    for lev in levels:
+        pos = [list(id_names).index(n) for n in lev]
+        lab = [tuple(k[i] for i in pos) for k in keys]
+        _, uniques = pd.factorize(pd.Series(lab, dtype=object))
+        out.append([tuple(u) for u in uniques])
+    return out
+
+
 @dataclass
 class PooledSolution:
     """Solution of the hierarchical shrinkage problem.
