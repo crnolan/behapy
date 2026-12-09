@@ -1,8 +1,9 @@
 """The preprocess config of a project.
 
 ``PreprocessConfig`` holds what ``Dataset.preprocess`` needs to know:
-the downsampling factor, the normalisation method for each type of
-reference channel, and the settings of the methods that have any
+the downsampling factor, the seconds rejected at the start of each
+recording, the normalisation method for each type of reference
+channel, and the settings of the methods that have any
 (``DetrendSettings``, ``JointSettings``).
 
 **The dict form** is what ``etc/preprocess.json`` of a project holds,
@@ -11,6 +12,7 @@ what ``to_dict`` returns and what ``from_dict`` reads::
     {
         "default_derivative": null,
         "downsample_factor": 64,
+        "reject_start_s": 0.0,
         "normalisation": {"raw": "detrend", "isosbestic": "joint",
                           "control": "joint", "ratiometric": "joint"},
         "detrend": {"hp_numtaps": 1001, "hp_cutoff": 0.05,
@@ -114,7 +116,8 @@ def _value(name: str, kind: str, value):
     Args:
         name: The key as ``section.key``, for the message.
         kind: ``"bool"``, ``"whole"`` (a whole number), ``"number"`` (a
-            finite number), ``"number or null"``, ``"numbers or null"``
+            finite number), ``"seconds"`` (a finite number that is not
+            negative), ``"number or null"``, ``"numbers or null"``
             (a list of numbers), ``"window"`` (null, or two times with
             the first before the second) or ``"times"`` (a list of
             times). A boolean is not a number.
@@ -136,6 +139,10 @@ def _value(name: str, kind: str, value):
         if _is_number(value):
             return _plain(value)
         expected = "a number"
+    elif kind == "seconds":
+        if _is_number(value) and value >= 0:
+            return _plain(value)
+        expected = "a number of seconds that is not negative"
     elif kind == "number or null":
         if value is None or _is_number(value):
             return _plain(value)
@@ -236,6 +243,8 @@ def check_config_dict(d) -> dict:
             out[key] = value
         elif key == "downsample_factor":
             out[key] = _value(key, "whole", value)
+        elif key == "reject_start_s":
+            out[key] = _value(key, "seconds", value)
         elif key == "normalisation":
             out[key] = {
                 k: _method(k, v)
@@ -263,13 +272,18 @@ def _default_normalisation() -> dict:
 
 @dataclass
 class PreprocessConfig:
-    """The preprocess config: downsampling, methods and their settings.
+    """The preprocess config: downsampling, start rejection, methods and settings.
 
     Attributes:
         default_derivative: Name of the derivative that ``Dataset`` uses
             where a call names none; None: a call has to name it.
         downsample_factor: The raw recording is downsampled by this
             whole factor before anything else (1: not at all).
+        reject_start_s: Seconds at the start of each recording, from
+            its first sample, that are rejected along with its rejected
+            intervals (``behapy.fp.reject``), for example where the
+            signal falls faster at light-on than the bleaching fit can
+            follow. 0: none. The rejections file is not changed.
         normalisation: The method (a key of ``behapy.fp.METHODS``) for a
             signal channel, by the type of its reference channel:
             ``raw`` (a signal without a reference; its method must not
@@ -285,6 +299,7 @@ class PreprocessConfig:
 
     default_derivative: str | None = None
     downsample_factor: int = 64
+    reject_start_s: float = 0.0
     normalisation: dict[str, str] = field(default_factory=_default_normalisation)
     detrend: DetrendSettings = field(default_factory=DetrendSettings)
     joint: JointSettings = field(default_factory=JointSettings)
@@ -312,6 +327,8 @@ class PreprocessConfig:
             config.default_derivative = checked["default_derivative"]
         if "downsample_factor" in checked:
             config.downsample_factor = checked["downsample_factor"]
+        if "reject_start_s" in checked:
+            config.reject_start_s = checked["reject_start_s"]
         config.normalisation.update(checked.get("normalisation", {}))
         for name, settings_class in _SETTINGS.items():
             values = {
@@ -325,13 +342,14 @@ class PreprocessConfig:
         """The dict form of the config: what a config file holds.
 
         Returns:
-            A new dict with the five keys of the dict form, in their
+            A new dict with the six keys of the dict form, in their
             order, with a list where a setting holds a tuple. It is
             written by ``json`` and read back without a change.
         """
         return {
             "default_derivative": self.default_derivative,
             "downsample_factor": self.downsample_factor,
+            "reject_start_s": self.reject_start_s,
             "normalisation": dict(self.normalisation),
             "detrend": self.detrend.to_dict(),
             "joint": self.joint.to_dict(),

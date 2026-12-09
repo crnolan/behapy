@@ -900,7 +900,8 @@ class ConfigTests(unittest.TestCase):
         defaults = PreprocessConfig().to_dict()
         self.assertEqual(
             list(defaults),
-            ["default_derivative", "downsample_factor", "normalisation", "detrend", "joint"],
+            ["default_derivative", "downsample_factor", "reject_start_s", "normalisation",
+             "detrend", "joint"],
         )
         self.assertIsNone(fp.METHODS["debleach"].settings)
         self.assertIsNone(fp.METHODS["sequential"].settings)

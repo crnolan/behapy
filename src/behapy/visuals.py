@@ -14,11 +14,13 @@ The dashboard sets what preprocessing takes from a person:
 - the settings of the project (``etc/preprocess.json``), one widget for
   every key of ``behapy.config.PreprocessConfig`` but
   ``default_derivative``.
-- the settings of a recording (``Dataset.save_overrides``): its
-  reference window and its fixed steps.
+- the settings of a recording (``Dataset.save_overrides``): the
+  seconds rejected at its start, its reference window and its fixed
+  steps.
 
 What it normalises for a recording is what ``Dataset.preprocess`` would
-store: the raw recording downsampled, rejected and normalised with the
+store: the raw recording downsampled, rejected (its rejected intervals
+and the first ``reject_start_s`` seconds) and normalised with the
 config of the project with the settings of the recording in it. For a
 signal fitted with ``joint`` it also draws, from the fit record, the
 reference segment of the fit, the detected transitions and the gap and
@@ -182,11 +184,13 @@ def joint_marks(fit: dict) -> dict | None:
 
 
 # How each kind of mark is drawn, by the group of its element, and what
-# the legends call it. The trace draws the first three; the plots of a
+# the legends call it. The trace draws the first four; the plots of a
 # joint fit draw the other four.
 MARK_STYLES = {
     "Rejected": {"line": False, "color": "pink", "alpha": 0.6,
                  "label": "rejected interval"},
+    "Start": {"line": False, "color": "gray", "alpha": 0.35,
+              "label": "start rejected by the setting 'Reject at the start'"},
     "Window": {"line": False, "color": "green", "alpha": 0.15,
                "label": "reference window set for this recording"},
     "Steps": {"line": True, "color": "red", "dash": "dashed",
@@ -200,7 +204,7 @@ MARK_STYLES = {
     "Gap_steps": {"line": True, "color": "gray", "dash": "dotted",
                   "label": "free step that the fit gave a rejected gap"},
 }
-TRACE_MARKS = ("Rejected", "Window", "Steps")
+TRACE_MARKS = ("Rejected", "Start", "Window", "Steps")
 FIT_MARKS = ("Reference", "Transitions", "Instrument_steps", "Gap_steps")
 
 _DASH_ARRAYS = {"dashed": "4,2", "dotted": "1.5,2"}
@@ -361,7 +365,10 @@ _METHODS_WITHOUT_CONTROL = [
 
 
 def _setting_kinds() -> dict:
-    kinds = {"downsample_factor": (None, "downsample_factor", "whole")}
+    kinds = {
+        "downsample_factor": (None, "downsample_factor", "whole"),
+        "reject_start_s": (None, "reject_start_s", "seconds"),
+    }
     for key in PreprocessConfig().normalisation:
         kinds[key] = ("normalisation", key, "method")
     for section, section_kinds in _config._KINDS.items():
@@ -376,6 +383,13 @@ _LABELS = {
     (None, "downsample_factor"): (
         "Downsample factor",
         "The raw recording is downsampled by this whole factor first.",
+    ),
+    (None, "reject_start_s"): (
+        "Reject at the start (s)",
+        "Seconds from the first sample of each recording that are rejected "
+        "with its rejected intervals, for a fall at light-on that is faster "
+        "than the bleaching fit; 0: none. A recording can have a value of "
+        "its own (the card of the recording).",
     ),
     ("normalisation", "raw"): ("Raw method", "Method for a signal without a reference channel."),
     ("normalisation", "isosbestic"): ("Isosbestic method", "Method for a signal with an isosbestic control."),
@@ -461,7 +475,7 @@ def _setting_parameter(section, key, kind, default):
         return param.Boolean(default=default, label=label, doc=doc)
     if kind == "whole":
         return param.Integer(default=default, label=label, doc=doc)
-    if kind in ("number", "number or null"):
+    if kind in ("number", "number or null", "seconds"):
         return param.Number(
             default=default, allow_None=kind == "number or null", label=label, doc=doc
         )
@@ -478,12 +492,13 @@ _WIDGETS = {
     "whole": pn.widgets.IntInput,
     "number": pn.widgets.FloatInput,
     "number or null": pn.widgets.FloatInput,
+    "seconds": pn.widgets.FloatInput,
     "numbers or null": pn.widgets.LiteralInput,
     "window": pn.widgets.LiteralInput,
     "times": pn.widgets.LiteralInput,
 }
 _CARDS = (
-    (None, "Downsample", False),
+    (None, "Downsample and start", False),
     ("normalisation", "Normalisation", False),
     ("detrend", "Detrend", True),
     ("joint", "Joint fit", True),
@@ -629,11 +644,12 @@ class _OptionalFloatInput(pn.widgets.FloatInput):
 
 
 class RecordingSettings(param.Parameterized):
-    """The reference window and the fixed steps of one recording.
+    """The start rejection, reference window and fixed steps of one recording.
 
-    They are the settings of the recording file
-    (``Dataset.load_overrides``) under the key ``joint``, and they apply
-    to its joint fit in place of those of the project. A change is
+    They are settings of the recording file (``Dataset.load_overrides``):
+    ``reject_start_s`` under its own key, the window and the steps under
+    the key ``joint``. They apply to the recording in place of those of
+    the project, the window and the steps to its joint fit. A change is
     written with ``Dataset.save_overrides``, merged into what the file
     holds, so that its other keys stay; a setting that is emptied is
     removed from the file, and the file goes when nothing is left. A file
@@ -641,6 +657,10 @@ class RecordingSettings(param.Parameterized):
     it.
     """
 
+    reject_start_s = param.Number(
+        default=None, allow_None=True, label="Reject at the start (s)",
+        doc="Seconds from the first sample of this recording that are rejected; empty: the setting of the project.",
+    )
     reference_start = param.Number(
         default=None, allow_None=True, label="Reference window start (s)",
         doc="Empty, with the end: the setting of the project (chosen automatically unless the project sets one).",
@@ -661,7 +681,9 @@ class RecordingSettings(param.Parameterized):
         self._rec = None
         self._on_saved = on_saved
         self._loading = False
-        self.param.watch(self._on_change, ["reference_start", "reference_end", "fixed_steps"])
+        self.param.watch(
+            self._on_change, ["reject_start_s", "reference_start", "reference_end", "fixed_steps"]
+        )
 
     @property
     def window(self) -> list | None:
@@ -673,15 +695,17 @@ class RecordingSettings(param.Parameterized):
     def load(self, dataset: Dataset | None, rec: RecordingId | None) -> None:
         """Show the settings of a recording; None for no recording."""
         self._dataset, self._rec = dataset, rec
-        joint = {}
+        overrides = {}
         message = ""
         if rec is not None:
             try:
-                joint = dataset.load_overrides(rec).get("joint", {})
+                overrides = dataset.load_overrides(rec)
             except ValueError as e:
                 message = str(e)
+        joint = overrides.get("joint", {})
         window = joint.get("reference_window")
         self._set(
+            reject_start_s=overrides.get("reject_start_s"),
             reference_start=None if window is None else window[0],
             reference_end=None if window is None else window[1],
             fixed_steps=list(joint.get("fixed_steps", [])),
@@ -718,7 +742,7 @@ class RecordingSettings(param.Parameterized):
             self.save()
 
     def save(self) -> bool:
-        """Write the two settings into the file of the recording.
+        """Write the three settings into the file of the recording.
 
         Returns:
             Whether the file was written (or removed). Not when no
@@ -745,7 +769,13 @@ class RecordingSettings(param.Parameterized):
             joint["reference_window"] = self.window
         if self.fixed_steps:
             joint["fixed_steps"] = sorted(self.fixed_steps)
-        new = {key: value for key, value in current.items() if key != "joint"}
+        new = {
+            key: value
+            for key, value in current.items()
+            if key not in ("reject_start_s", "joint")
+        }
+        if self.reject_start_s is not None:
+            new["reject_start_s"] = self.reject_start_s
         if joint:
             new["joint"] = joint
         try:
@@ -775,8 +805,9 @@ class RecordingSettings(param.Parameterized):
     def view(self):
         widgets = pn.Param(
             self,
-            parameters=["reference_start", "reference_end", "fixed_steps"],
+            parameters=["reject_start_s", "reference_start", "reference_end", "fixed_steps"],
             widgets={
+                "reject_start_s": _OptionalFloatInput,
                 "reference_start": _OptionalFloatInput,
                 "reference_end": _OptionalFloatInput,
                 "fixed_steps": pn.widgets.LiteralInput,
@@ -857,6 +888,8 @@ class PreprocessDashboard(pn.viewable.Viewer):
         # The recording as the last update normalised it
         self.normalised = None
         self.recording_settings = RecordingSettings(on_saved=self._redraw_marks)
+        # the start that the trace marks follows the setting of the project
+        self.preprocess_config.param.watch(lambda event: self._redraw_marks(), ["reject_start_s"])
         # Pushes the marks on the raw trace when they change elsewhere
         self.marks_stream = streams.Pipe(data=None)
         # True while a selection on the trace is handled: the trace then
@@ -1074,13 +1107,31 @@ class PreprocessDashboard(pn.viewable.Viewer):
             self._on_trace = False
         return self.marks_overlay()
 
+    def start_interval(self) -> Interval | None:
+        """The start of the selected recording that ``reject_start_s`` rejects.
+
+        As ``fp.reject`` takes it from the config of the recording; when
+        the settings file of the recording does not load, from that of
+        the project. None without a recording or a start to reject.
+        """
+        if self.recording is None or self.raw_recording is None:
+            return None
+        try:
+            start_s = self.recording_config().reject_start_s
+        except ValueError:
+            start_s = self.preprocess_config.config.reject_start_s
+        return fp.rejection.start_interval(self.raw_recording, start_s)
+
     def marks_overlay(self) -> hv.Overlay:
-        """The rejected intervals, the reference window and the fixed steps."""
+        """The rejected intervals, the rejected start, the reference window
+        and the fixed steps."""
         rejected = [(i.begin, i.end) for i in sorted(self.intervals or [])]
+        start = self.start_interval()
         window = self.recording_settings.window
         return hv.Overlay(
             [
                 _mark("Rejected", rejected),
+                _mark("Start", [] if start is None else [(start.begin, start.end)]),
                 _mark("Window", [tuple(window)] if window else []),
                 _mark("Steps", list(self.recording_settings.fixed_steps)),
             ]
@@ -1129,7 +1180,9 @@ class PreprocessDashboard(pn.viewable.Viewer):
         if raw.fs != self.raw_recording.fs:
             self.raw_recording = raw
             self.trace_version += 1
-        self.normalised = fp.normalise(fp.reject(raw, self.intervals), config)
+        self.normalised = fp.normalise(
+            fp.reject(raw, self.intervals, start_s=config.reject_start_s), config
+        )
         self.recording_settings.show_fit(self.normalised)
         return self.normalised
 

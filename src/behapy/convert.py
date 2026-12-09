@@ -135,6 +135,7 @@ _NULL_FIXED_STEPS_NOTE = (
 CONFIG_KEYS = {
     "default_derivative": None,
     "downsample_factor": None,
+    "reject_start_s": None,
     "normalisation": ("raw", "isosbestic", "control", "ratiometric"),
     "detrend": ("hp_numtaps", "hp_cutoff", "lp_numtaps", "lp_cutoff", "scale"),
     "joint": (

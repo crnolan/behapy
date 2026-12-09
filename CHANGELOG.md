@@ -112,6 +112,12 @@ preprocess again under a new derivative name.
 - `detrend` reads its settings from the `detrend` section
   (`hp_numtaps`, `hp_cutoff`, `lp_numtaps`, `lp_cutoff`, `scale`); before,
   changed settings had no effect. Its filters are kept per sampling rate.
+- A new key, `reject_start_s` (default 0), rejects the first seconds of
+  every recording, from its first sample, with its rejected intervals:
+  for a signal that falls faster at light-on than the bleaching baseline
+  can follow. A recording can set its own value in its settings file.
+  The rejections file is not changed. A config with the key does not
+  load in 0.9.0rc1 or earlier.
 
 ### Normalisation
 
@@ -197,6 +203,9 @@ preprocess again under a new derivative name.
   everywhere. For a recording whose channels differ in length, the
   shorter channel has NaN in its first 10 downsampled samples as well as
   at its end.
+- `fp.reject` takes `start_s`, the seconds from the first sample to
+  reject with the intervals (`reject_start_s` of the config), and
+  `fp.rejection.start_interval` gives that interval.
 
 ### Events and templates
 
@@ -252,7 +261,9 @@ preprocess again under a new derivative name.
 
 - `behapy dashboard <root>` sets the rejected intervals, the settings of
   the project (every key of the config but `default_derivative`) and the
-  settings of a recording: its reference window and its fixed steps. A
+  settings of a recording: the seconds rejected at its start, its
+  reference window and its fixed steps. The trace draws the rejected
+  start in grey. A
   box selection on the raw trace rejects an interval, sets the reference
   window or adds a fixed step, as the mode above the trace says; a double
   tap removes an interval or a step.

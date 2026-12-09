@@ -771,10 +771,11 @@ class Dataset:
         (``overrides_path``) and holds a partial preprocess config in
         the dict form (``behapy.config``), for example
         ``{"joint": {"reference_window": [300, 900]}}``,
-        ``{"normalisation": {"isosbestic": "sequential"}}`` or
-        ``{"downsample_factor": 16}``. It may hold any key of the config
-        except ``default_derivative``. Times are in seconds on the clock
-        of the recording, as the rejected intervals are.
+        ``{"normalisation": {"isosbestic": "sequential"}}``,
+        ``{"downsample_factor": 16}`` or ``{"reject_start_s": 10}``. It
+        may hold any key of the config except ``default_derivative``.
+        Times are in seconds on the clock of the recording, as the
+        rejected intervals are.
 
         In ``preprocess`` these values replace those of the config of
         the project for this recording
@@ -907,11 +908,12 @@ class Dataset:
         """Normalise one recording and store the result in a derivative.
 
         The raw recording is downsampled, the samples in its rejected
-        intervals are set to NaN, and each signal channel is normalised
-        with the method that the config gives the type of its reference
-        channel. The config is that of the project with the settings of
-        the recording in it (load_overrides), for the downsampling
-        factor as for the methods and their settings. The result is
+        intervals and in its first ``reject_start_s`` seconds are set to
+        NaN, and each signal channel is normalised with the method that
+        the config gives the type of its reference channel. The config
+        is that of the project with the settings of the recording in it
+        (load_overrides), for the downsampling factor and the start
+        rejection as for the methods and their settings. The result is
         written to ``derivatives/<name>/
         sub-<subject>/ses-<session>/fp/`` as a parquet file, with a
         JSON file beside it that holds what else a
@@ -1015,7 +1017,7 @@ class Dataset:
             config = config.with_overrides(overrides)
         raw = self.load_raw(rec)
         raw = downsample(raw, config.downsample_factor)
-        pre = normalise(reject(raw, intervals), config)
+        pre = normalise(reject(raw, intervals, start_s=config.reject_start_s), config)
         meta = {
             "format_version": FORMAT_VERSION,
             "behapy_version": __version__,

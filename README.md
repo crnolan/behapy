@@ -64,13 +64,14 @@ behapy view <root> [<derivative>]
      disconnects again, or reject the recording before its first event
      and after its last.
    - the **settings of the project**, `etc/preprocess.json`: the
-     downsampling factor, the method for each type of reference channel,
-     and the settings of `detrend` and of the joint fit.
-   - the **settings of the recording**: its reference window (with
-     *Reference window* chosen, a box selection sets it) and its fixed
-     steps (with *Fixed step*, a box selection adds one at its start and
-     a double tap removes the nearest). They apply to that recording
-     only.
+     downsampling factor, the seconds rejected at the start of every
+     recording, the method for each type of reference channel, and the
+     settings of `detrend` and of the joint fit.
+   - the **settings of the recording**: the seconds rejected at its
+     start, its reference window (with *Reference window* chosen, a box
+     selection sets it) and its fixed steps (with *Fixed step*, a box
+     selection adds one at its start and a double tap removes the
+     nearest). They apply to that recording only.
 
    Every change is written at once. *Update normalised data* draws the
    recording normalised as `preprocess` would store it; for a joint fit
@@ -168,6 +169,7 @@ dict form; a key that is absent has its default. For example:
 {
   "default_derivative": "dff",
   "downsample_factor": 64,
+  "reject_start_s": 0,
   "normalisation": {"raw": "detrend", "isosbestic": "joint",
                     "control": "joint", "ratiometric": "joint"},
   "detrend": {"hp_numtaps": 1001, "hp_cutoff": 0.05,
@@ -175,6 +177,12 @@ dict form; a key that is absent has its default. For example:
   "joint": {"reference_window": null, "fixed_steps": [], "gap_step_s": 10.0}
 }
 ```
+
+`reject_start_s` rejects the first seconds of every recording, from its
+first sample, as if they were a rejected interval. It is for a signal
+that falls faster at light-on than the double-exponential baseline can
+follow, which otherwise leaves a dip at the start of dF/F; the
+rejections file is not changed. 0, the default, rejects nothing.
 
 The `joint` section has the settings of `JointSettings` (in
 `behapy.config`): `inverted_sensor`, `control_ranges`,
@@ -187,9 +195,10 @@ on the clock of the recording.
 
 The settings of one recording, `<stem>_preprocess.json`, are a partial
 config of the same form (any key but `default_derivative`), for example
-`{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}`.
-They replace the values of the project for that recording; the other
-keys keep the values of the project. The dashboard writes the reference
+`{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}` or
+`{"reject_start_s": 10}`. They replace the values of the project for
+that recording; the other keys keep the values of the project. The
+dashboard writes the seconds rejected at the start, the reference
 window and the fixed steps, and `Dataset.load_overrides` and
 `Dataset.save_overrides` read and write the file.
 

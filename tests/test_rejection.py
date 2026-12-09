@@ -6,7 +6,9 @@ of light, is tested in test_disconnects.py and
 test_port_disconnects.py.
 
 intervals_to_mask and reject: a ``Raw`` or a frame, with a
-TimedeltaIndex or an index of seconds.
+TimedeltaIndex or an index of seconds. ``reject`` with ``start_s``
+rejects the first seconds of a recording as an interval from its first
+sample would.
 
 The rejections file: Dataset.load_rejections tells a recording without
 a file (None) from one whose file holds no intervals (an empty tree),
@@ -275,6 +277,76 @@ class MaskAndRejectTests(unittest.TestCase):
         # the recording that was given is as it was
         self.assertFalse(raw.data.isna().any().any())
         self.assertEqual(len(raw.data), 9600)
+
+
+class RejectStartTests(unittest.TestCase):
+    """``reject`` with ``start_s``, and ``start_interval``."""
+
+    def test_the_start_is_an_interval_from_the_first_sample(self):
+        tree = IntervalTree.from_tuples([(130.0, 140.0), (400.0, 403.5)])
+        for index in ("timedelta", "seconds"):
+            for start in (0.0, 100.0):
+                raw = _recording(index, drop=None, duration=600.0, start=start)
+                shifted = IntervalTree.from_tuples(
+                    [(i.begin + start, i.end + start) for i in tree]
+                )
+                for start_s in (0.5, 10.0, 10.03, 40.0):
+                    with self.subTest(index=index, start=start, start_s=start_s):
+                        interval = fp.rejection.start_interval(raw, start_s)
+                        self.assertEqual((interval.begin, interval.end), (start, start + start_s))
+                        self.assertIsInstance(interval.begin, float)
+                        # a frame gives the same interval
+                        self.assertEqual(fp.rejection.start_interval(raw.data, start_s), interval)
+                        with_interval = shifted.copy()
+                        with_interval.add(interval)
+                        for trim in (True, False):
+                            pd.testing.assert_frame_equal(
+                                fp.reject(raw, shifted, trim=trim, start_s=start_s).data,
+                                fp.reject(raw, with_interval, trim=trim).data,
+                            )
+                        # the samples up to start_s after the first, both
+                        # ends included, are removed with trim
+                        rejected = fp.reject(raw, shifted, start_s=start_s).data
+                        first = fp.index_seconds(rejected.index)[0] - start
+                        self.assertEqual(first, (np.floor(start_s * FS) + 1) / FS)
+                        self.assertFalse(rejected.iloc[0].isna().any())
+                        # the intervals that were given are as they were
+                        self.assertEqual(len(shifted), 2)
+        # an interval that overlaps the start merges with it
+        raw = _recording(drop=None, duration=600.0)
+        rejected = fp.reject(raw, IntervalTree.from_tuples([(5.0, 20.0)]), start_s=10.0).data
+        self.assertEqual(fp.index_seconds(rejected.index)[0], 20.0625)
+        # an interval that starts less than 1 s after the start does not
+        # take the gap: the start ends where start_s says
+        rejected = fp.reject(raw, IntervalTree.from_tuples([(10.5, 20.0)]), start_s=10.0).data
+        self.assertEqual(fp.index_seconds(rejected.index)[0], 10.0625)
+        self.assertTrue(rejected.loc[pd.to_timedelta(10.5, unit="s"):].iloc[0].isna().all())
+
+    def test_no_start(self):
+        raw = _recording(drop=None, duration=600.0)
+        tree = IntervalTree.from_tuples([(100.0, 103.5)])
+        self.assertIsNone(fp.rejection.start_interval(raw, 0))
+        self.assertIsNone(fp.rejection.start_interval(raw.data.iloc[:0], 10.0))
+        for trim in (True, False):
+            pd.testing.assert_frame_equal(
+                fp.reject(raw, tree, trim=trim, start_s=0).data, fp.reject(raw, tree, trim=trim).data
+            )
+        # a start longer than the recording rejects all of it
+        rejected = fp.reject(raw, tree, start_s=1000.0).data
+        self.assertTrue(rejected.isna().all().all())
+        self.assertEqual(len(rejected), len(raw.data))
+
+    def test_what_start_s_cannot_be(self):
+        raw = _recording(drop=None, duration=60.0)
+        for start_s in (-1.0, float("nan"), float("inf"), None, "10", True):
+            with self.subTest(start_s=start_s):
+                with self.assertRaisesRegex(ValueError, "start_s"):
+                    fp.reject(raw, IntervalTree(), start_s=start_s)
+                with self.assertRaisesRegex(ValueError, "start_s"):
+                    fp.rejection.start_interval(raw, start_s)
+        # it is given by its name
+        with self.assertRaises(TypeError):
+            fp.reject(raw, IntervalTree(), True, 10.0)
 
 
 RECORDING = dict(subject="s1", session="a", task="t", run="1", label="L")
