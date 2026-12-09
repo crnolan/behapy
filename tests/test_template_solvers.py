@@ -340,7 +340,7 @@ def test_level2_matches_dense_pinv(recordings):
     data, events = to_frames(recs)
     st = TS.template_statistics(data, events, WINDOW)
     tpl = TS.solve_templates(st, by="recording").templates
-    res, ic = TS.fit_event_scales(data, events, tpl, return_intercepts=True)
+    res, ic = TS.fit_event_scales(data, events, tpl, return_intercepts=True, non_negative=False)
     for key, (y, on, kind) in recs.items():
         t = {k: (OFFSETS, tpl.loc[key + (k,)].reindex(OFFSETS / FS).to_numpy()) for k in ("a", "b")}
         use, sc, icpt = dense_level2(y, on, kind, t)
@@ -432,6 +432,169 @@ def test_level2_large_cluster_path_matches_dense(recordings):
     np.testing.assert_allclose(normal.scale.to_numpy(), dense.scale.to_numpy(), rtol=1e-8, atol=1e-10)
     np.testing.assert_allclose(normal.cluster_intercept.to_numpy(), dense.cluster_intercept.to_numpy(),
                                rtol=1e-8, atol=1e-10)
+
+
+# --------------------------------------------------------------------------------------------
+# Level 2 with the scales held at zero or above (non_negative)
+# --------------------------------------------------------------------------------------------
+
+
+def signed_recording(rng, duration=1200.0, rate=0.15, noise=0.3, p_negative=0.2):
+    """A recording in which some events respond the other way (negative amplitude) and the noise
+    is large enough for weak responses to fit below zero. One event per sample."""
+    n = int(duration * FS)
+    on = np.unique(np.round(rng.uniform(0.5, duration - 0.5, rng.poisson(rate * duration)) * FS) / FS)
+    kind = rng.choice(np.array(["a", "b"]), on.size)
+    amp = np.exp(rng.normal(0, 0.5, on.size)) * np.where(rng.random(on.size) < p_negative, -1.0, 1.0)
+    y = 0.3 + noise * rng.standard_normal(n)
+    for t0, k, a in zip(on, kind, amp):
+        idx = int(round(t0 * FS)) + OFFSETS
+        m = (idx >= 0) & (idx < n)
+        y[idx[m]] += a * kernel(OFFSETS[m], k)
+    return y, on, kind, amp
+
+
+def true_templates(key):
+    return pd.concat({key + (k,): pd.Series(kernel(OFFSETS, k), index=pd.Index(OFFSETS / FS, name="offset"))
+                      for k in ("a", "b")}, names=[*LEVELS, "event"])
+
+
+def bounded_level2(y, on, kind, templates):
+    """The dense level-2 design of dense_level2, fitted with the scales bounded below by zero and
+    the cluster intercepts free (bounded-variable least squares)."""
+    from scipy.optimize import lsq_linear
+    n = y.size
+    s = np.rint(on * FS).astype(int)
+    use = [i for i, k in enumerate(kind) if k in templates]
+    S = np.zeros((n, len(use)))
+    Ind = np.zeros((n, len(use)), bool)
+    for c, i in enumerate(use):
+        off, v = templates[kind[i]]
+        idx = s[i] + off
+        m = (idx >= 0) & (idx < n)
+        S[idx[m], c] = v[m]
+        Ind[idx[m], c] = True
+    cl = np.r_[0, (~(Ind[:, :-1] & Ind[:, 1:]).any(axis=0)).cumsum()]
+    Q = np.stack([Ind[:, cl == c].any(axis=1) for c in np.unique(cl)], axis=1).astype(float)
+    rows = Ind.any(axis=1) & np.isfinite(y)
+    D = np.hstack([Q[rows], S[rows]])
+    nq = Q.shape[1]
+    lower = np.r_[np.full(nq, -np.inf), np.zeros(len(use))]
+    x = lsq_linear(D, y[rows], bounds=(lower, np.inf), method="bvls", tol=1e-14).x
+    return np.array(use), x[nq:]
+
+
+@pytest.fixture(scope="module")
+def signed():
+    key = ("s", "1")
+    y, on, kind, amp = signed_recording(np.random.default_rng(11))
+    data, events = to_frames({key: (y, on, kind)})
+    tpl = true_templates(key)
+    return y, on, kind, data, events, tpl
+
+
+def test_level2_non_negative_is_bounded_least_squares(signed):
+    y, on, kind, data, events, tpl = signed
+    got = TS.fit_event_scales(data, events, tpl)
+    free = TS.fit_event_scales(data, events, tpl, non_negative=False)
+    use, want = bounded_level2(y, on, kind, {k: (OFFSETS, kernel(OFFSETS, k)) for k in ("a", "b")})
+    scale = got.scale.to_numpy()
+    np.testing.assert_allclose(scale[use], want, rtol=1e-7, atol=1e-9)
+    assert (got.status == "ok").all() and (scale >= 0).all()
+    # the unconstrained fit has negative scales, which are held at zero here
+    held = scale == 0
+    assert held.sum() > 10 and (free.scale.to_numpy() < 0).sum() > 10
+    # not the same as setting negative scales to zero: holding one scale at zero changes the
+    # other scales of its cluster
+    clipped = np.clip(free.scale.to_numpy(), 0, None)
+    assert np.abs(scale - clipped).max() > 1e-3
+    # a cluster whose unconstrained scales are all zero or above keeps them, to the bit
+    negative = free.cluster[free.scale < 0].unique()
+    kept = ~free.cluster.isin(negative).to_numpy()
+    assert kept.sum() > 50
+    np.testing.assert_array_equal(scale[kept], free.scale.to_numpy()[kept])
+    np.testing.assert_array_equal(got.cluster_intercept.to_numpy()[kept], free.cluster_intercept.to_numpy()[kept])
+    # the clusters and the other columns do not depend on the constraint
+    pd.testing.assert_frame_equal(got.drop(columns=["scale", "cluster_intercept"]),
+                                  free.drop(columns=["scale", "cluster_intercept"]))
+
+
+def test_level2_non_negative_large_cluster_path(signed):
+    y, on, kind, data, events, tpl = signed
+    dense = TS.fit_event_scales(data, events, tpl)
+    normal = TS.fit_event_scales(data, events, tpl, max_dense_elements=0)
+    np.testing.assert_allclose(normal.scale.to_numpy(), dense.scale.to_numpy(), rtol=1e-7, atol=1e-9)
+    np.testing.assert_allclose(normal.cluster_intercept.to_numpy(), dense.cluster_intercept.to_numpy(),
+                               rtol=1e-7, atol=1e-9)
+    assert (normal.scale.to_numpy()[dense.scale.to_numpy() == 0] == 0).all()
+
+
+def test_level2_non_negative_intercepts(signed):
+    y, on, kind, data, events, tpl = signed
+    res, ic = TS.fit_event_scales(data, events, tpl, return_intercepts=True)
+    # the intercept of every sample is that of its cluster
+    first = res.groupby("cluster").cluster_intercept.first()
+    assert ic.index.is_unique and np.isin(ic.to_numpy(), first.to_numpy()).all()
+    # an event whose cluster has no other event and whose response goes the other way: scale 0,
+    # and the intercept is the mean of the samples of its window
+    sizes = res.cluster.map(res.cluster.value_counts())
+    alone = np.flatnonzero((sizes.to_numpy() == 1) & (res.scale.to_numpy() == 0))
+    assert alone.size > 0
+    i = alone[0]
+    s = int(round(on[i] * FS))
+    np.testing.assert_allclose(res.cluster_intercept.iloc[i], y[s + OFFSETS].mean(), rtol=1e-12)
+
+
+def test_level2_non_negative_duplicates_split_evenly():
+    """Two same-type events on one sample in a cluster where a scale is held at zero share their
+    summed scale evenly (the minimum-norm solution, as without the constraint)."""
+    key = ("s", "1")
+    rng = np.random.default_rng(5)
+    n = int(60 * FS)
+    y = 0.2 + 0.01 * rng.standard_normal(n)
+    for t0, k, a in ((20.0, "a", -1.0), (21.0, "b", 1.5)):
+        y[int(round(t0 * FS)) + OFFSETS] += a * kernel(OFFSETS, k)
+    tpl = true_templates(key)
+    one, e1 = to_frames({key: (y, np.array([20.0, 21.0]), np.array(["a", "b"]))})
+    two, e2 = to_frames({key: (y, np.array([20.0, 21.0, 21.01]), np.array(["a", "b", "b"]))})
+    free = TS.fit_event_scales(one, e1, tpl, non_negative=False)
+    assert free.scale.iloc[0] < -0.9
+    merged = TS.fit_event_scales(one, e1, tpl)
+    pair = TS.fit_event_scales(two, e2, tpl)
+    assert merged.scale.iloc[0] == 0 and pair.scale.iloc[0] == 0
+    np.testing.assert_allclose(pair.scale.iloc[1:].to_numpy(), merged.scale.iloc[1] / 2, rtol=1e-9)
+    np.testing.assert_allclose(pair.cluster_intercept.to_numpy(), merged.cluster_intercept.iloc[0], rtol=1e-9)
+    # the large-cluster path too
+    normal = TS.fit_event_scales(two, e2, tpl, max_dense_elements=0)
+    np.testing.assert_allclose(normal.scale.to_numpy(), pair.scale.to_numpy(), rtol=1e-7, atol=1e-12)
+
+
+def test_level2_non_negative_scale_not_identified():
+    """An event with one valid sample: its regressor is collinear with the cluster intercept, and
+    the minimum-norm unconstrained solution splits the sample between them, here with a negative
+    scale. Held at zero or above, the minimum-norm solution is scale 0 and the intercept the
+    sample."""
+    key = ("s", "1")
+    y = np.full(100, np.nan)
+    y[45] = -2.0                       # 0.5 s after the event at 4 s, the peak of kernel "a" (1)
+    data, events = to_frames({key: (y, np.array([4.0]), np.array(["a"]))})
+    free = TS.fit_event_scales(data, events, true_templates(key), non_negative=False)
+    np.testing.assert_allclose(free[["scale", "cluster_intercept"]].to_numpy()[0], [-1.0, -1.0])
+    for large in (1 << 22, 0):
+        held = TS.fit_event_scales(data, events, true_templates(key), max_dense_elements=large)
+        assert held.scale.iloc[0] == 0
+        np.testing.assert_allclose(held.cluster_intercept.iloc[0], -2.0, rtol=1e-12)
+
+
+def test_level2_non_negative_keeps_non_negative_fits():
+    # noiseless positive amplitudes are recovered as they are
+    rng = np.random.default_rng(2)
+    y, on, kind, amp = make_recording(rng, noise=0.0, amp_sd=0.4, offset=1.0)
+    data, events = to_frames({("s", "1"): (y, on, kind)})
+    free = TS.fit_event_scales(data, events, true_templates(("s", "1")), non_negative=False)
+    held = TS.fit_event_scales(data, events, true_templates(("s", "1")))
+    pd.testing.assert_frame_equal(held, free, check_exact=True)
+    np.testing.assert_allclose(held.scale.to_numpy(), amp, rtol=1e-8, atol=1e-8)
 
 
 def test_interleaved_recordings_give_same_statistics(recordings):

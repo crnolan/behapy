@@ -232,8 +232,9 @@ window and the fixed steps, and `Dataset.load_overrides` and
   returns a `TemplateFit`; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
   chosen by cross-validation). `fit_event_scales` fits one scale per
-  event on the template of its type, and `two_level_fit` does both and
-  returns a `TwoLevelFit`.
+  event on the template of its type, zero or above unless
+  `non_negative=False`, and `two_level_fit` does both and returns a
+  `TwoLevelFit`.
 
 ## Worked example
 

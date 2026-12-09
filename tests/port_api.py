@@ -31,7 +31,8 @@ the events with ``event_id`` as a column and the templates as a Series named ``b
     template_statistics, solve_templates, fit_event_scales          (level 1 statistics and solve, level 2)
     block_statistics, BlockCV, tree_from_levels, profile_intercept, solve_hierarchy, choose_lambdas
         The solvers of behapy.templates.solvers and behapy.templates.pooling, which keep those
-        conventions.
+        conventions. fit_event_scales is called with non_negative=False: the reference code does
+        not constrain the scales.
     build_templates(data, events, window, pooling=..., levels=..., penalty=..., ...) -> Series
     fit_templates(data, events, templates) -> DataFrame, one row per event
         Adapters, defined below, that call behapy.templates.build_templates and
@@ -57,11 +58,18 @@ from behapy.templates.pooling import (  # noqa: F401
     solve_hierarchy,
     tree_from_levels,
 )
+from behapy.templates import solvers as _solvers
 from behapy.templates.solvers import (  # noqa: F401
-    fit_event_scales,
     solve_templates,
     template_statistics,
 )
+
+
+def fit_event_scales(data, events, templates, **arguments):
+    """behapy.templates.solvers.fit_event_scales without the constraint on the scales (zero or
+    above by default in behapy), which the reference code does not have."""
+    arguments.setdefault("non_negative", False)
+    return _solvers.fit_event_scales(data, events, templates, **arguments)
 
 
 def _rejected_as_nan(data, valid):
@@ -129,5 +137,7 @@ def fit_templates(data, events, templates, valid=None):
         events.set_index("event_id", append=True),
         templates.rename_axis(index={"event": "event_id"}),
         fs=data.attrs["fs"],
+        # the reference code does not constrain the scales
+        non_negative=False,
     )
     return scales.reset_index("event_id")

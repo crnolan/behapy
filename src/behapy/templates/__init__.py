@@ -4,7 +4,8 @@ Level 1 (``build_templates``) fits one response template per event
 type: the data are modelled as the sum, over the events, of the template
 of each event's type placed at the event's onset, plus a constant per
 recording. Level 2 (``fit_event_scales``) gives every event its own
-scale on the template of its type. ``two_level_fit`` runs both.
+scale on the template of its type, zero or above unless
+``non_negative=False``. ``two_level_fit`` runs both.
 
 The argument ``pooling`` of ``build_templates`` says which recordings
 share a template: all of them (``"all"``), those of a group (``Group``),
@@ -207,10 +208,14 @@ class TwoLevelFit:
         scales: The level-2 table, as ``fit_event_scales`` returns it,
             or None when ``two_level_fit`` was called with
             ``per_event=False``.
+        non_negative: Whether the scales were held at zero or above,
+            the argument ``non_negative`` of ``two_level_fit``; None
+            when ``per_event`` was False.
     """
 
     fit: TemplateFit
     scales: Optional[pd.DataFrame]
+    non_negative: Optional[bool] = None
 
 
 def _pooling_value(pooling):
@@ -664,14 +669,31 @@ def fit_event_scales(
     templates: TemplateFit | pd.Series,
     *,
     fs: float,
+    non_negative: bool = True,
 ) -> pd.DataFrame:
     """Level 2: one scale per event on the template of its type.
 
     The regressor of an event is the template of its type placed at the
     sample nearest the event's onset. Events whose regressors share
     samples form a cluster, and every cluster has its own constant. The
-    scales and the constant of a cluster are the minimum-norm
-    least-squares solution on the valid samples of the cluster.
+    scales and the constant of a cluster are the least-squares solution
+    on the valid samples of the cluster, by default with every scale
+    zero or above; where the solution is not unique, the one of minimum
+    norm (two events of one type on one sample share their scale
+    evenly).
+
+    A scale is the size of the event's response in units of the
+    template, so by default a scale is not allowed to turn the template
+    upside down: a response that goes the other way, or none at all,
+    gives the scale 0. The template carries the shape, dips included.
+    The constraint is part of the fit, so holding one scale at zero
+    changes the other scales of its cluster; it is not the same as
+    setting negative scales to zero afterwards. Because the noise of a
+    weak response can push its scale up but not below zero, the scales
+    of weak responses, and their means, are biased upwards: read a scale
+    near 0 as no response, and expect a difference between conditions
+    with weak responses to come out smaller than it is. If events of one
+    type respond in opposite directions, give them types of their own.
 
     Args:
         data: As in ``build_templates``.
@@ -681,6 +703,10 @@ def fit_event_scales(
             those, any of the recording levels. A recording uses the
             templates whose values of those levels equal its own.
         fs: The sampling rate of ``data`` in Hz.
+        non_negative: If True (the default), every scale is zero or
+            above, and a scale of 0 is one held at that bound. If False,
+            the scales are the unconstrained least-squares solution,
+            negative ones included, as in earlier versions.
 
     Returns:
         DataFrame with one row per event of the recordings in ``data``,
@@ -691,8 +717,9 @@ def fit_event_scales(
         rows, the columns below and the index levels of ``events``.
         Columns:
 
-        - ``scale``: factor on the template, without unit; NaN unless
-          ``status`` is ``"ok"``.
+        - ``scale``: factor on the template, without unit; zero or
+          above unless ``non_negative`` is False; NaN unless ``status``
+          is ``"ok"``.
         - ``cluster``: number of the event's cluster within its
           recording, -1 if the event is in none.
         - ``cluster_intercept``: constant of that cluster, in the units
@@ -706,13 +733,18 @@ def fit_event_scales(
           or outside the recording).
 
     Raises:
-        TypeError: If ``fs`` is not given.
+        TypeError: If ``fs`` is not given, or ``non_negative`` is not
+            True or False.
         ValueError: If ``events`` is not an events frame; ``fs`` is not
             a positive number; the recording levels of ``data`` and
             ``events`` differ; or ``templates`` has no index level
             ``event_id``, or a level that is neither a recording level
             nor ``event_id`` or ``offset``.
     """
+    if not isinstance(non_negative, (bool, np.bool_)):
+        raise TypeError(
+            f"non_negative must be True or False, got {non_negative!r}"
+        )
     if isinstance(templates, TemplateFit):
         templates = templates.templates
     names = list(templates.index.names)
@@ -728,6 +760,7 @@ def fit_event_scales(
         events_s,
         templates.rename_axis(index={"event_id": "event"}),
         valid=None,
+        non_negative=bool(non_negative),
     )
     if len(scales) == 0:
         # The solver returns a frame without index names that has two of
@@ -755,6 +788,7 @@ def two_level_fit(
     fs: float,
     pooling,
     per_event: bool = True,
+    non_negative: bool = True,
     **build_templates_arguments,
 ) -> TwoLevelFit:
     """Both levels: templates per event type, then a scale per event.
@@ -772,29 +806,37 @@ def two_level_fit(
         per_event: If True, level 2 is fitted and the result has the
             scale of every event. If False, only the templates are
             fitted.
+        non_negative: As in ``fit_event_scales``: if True (the
+            default), every scale is zero or above. Not used when
+            ``per_event`` is False.
         **build_templates_arguments: The other arguments of
             ``build_templates`` (``intercept``, ``basis``,
             ``min_events``, ``weights``, ``event_types``).
 
     Returns:
-        TwoLevelFit with ``fit``, the result of ``build_templates``, and
-        ``scales`` (None when ``per_event`` is False).
+        TwoLevelFit with ``fit``, the result of ``build_templates``,
+        ``scales`` (None when ``per_event`` is False) and
+        ``non_negative`` (None when ``per_event`` is False).
 
     Raises:
-        TypeError: If ``per_event`` is not True or False, or ``fs`` or
-            ``pooling`` is not given.
+        TypeError: If ``per_event`` or ``non_negative`` is not True or
+            False, or ``fs`` or ``pooling`` is not given.
         ValueError, NotImplementedError: As ``build_templates`` and
             ``fit_event_scales``.
     """
     if not isinstance(per_event, (bool, np.bool_)):
         raise TypeError(f"per_event must be True or False, got {per_event!r}")
+    if not isinstance(non_negative, (bool, np.bool_)):
+        raise TypeError(
+            f"non_negative must be True or False, got {non_negative!r}"
+        )
     fit = build_templates(
         data, events, window, fs=fs, pooling=pooling, **build_templates_arguments
     )
-    scales = None
-    if per_event:
-        scales = fit_event_scales(data, events, fit, fs=fs)
-    return TwoLevelFit(fit=fit, scales=scales)
+    if not per_event:
+        return TwoLevelFit(fit=fit, scales=None, non_negative=None)
+    scales = fit_event_scales(data, events, fit, fs=fs, non_negative=non_negative)
+    return TwoLevelFit(fit=fit, scales=scales, non_negative=bool(non_negative))
 
 
 def event_weights(events: pd.DataFrame, spec: dict) -> tuple:
