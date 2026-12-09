@@ -24,7 +24,12 @@ Level 2: clusters
     ``fit_event_scales`` solves each cluster of events with overlapping windows (connected
     components of their sample supports) on its own: the events' scales plus the cluster
     intercept, by minimum-norm least squares. The full level-2 design is block diagonal over these
-    clusters, so this equals the pseudo-inverse solution of the whole recording.
+    clusters, so this equals the pseudo-inverse solution of the whole recording. With
+    ``non_negative`` (the default) the scales are held at zero or above: a cluster whose
+    least-squares scales are all zero or above keeps them, and any other cluster is solved by
+    non-negative least squares with its intercept free (``_non_negative_dense``,
+    ``_non_negative_normal``). The dense code did not constrain the scales: its estimates are
+    those with ``non_negative=False``.
 
 ``behapy.templates.build_templates`` and ``behapy.templates.fit_templates`` are the functions to
 call; they are built on the ones here.
@@ -54,7 +59,7 @@ from typing import Iterable, Optional, Sequence
 
 import numpy as np
 import pandas as pd
-from scipy import linalg, sparse
+from scipy import linalg, optimize, sparse
 from scipy.interpolate import BSpline
 from scipy.sparse.csgraph import connected_components
 
@@ -687,6 +692,86 @@ def _templates_for(templates: pd.Series, key: tuple, id_names: list, fs: float) 
     return out
 
 
+# A scale held at zero whose gradient is within this fraction of its largest possible size
+# (column norm x norm of the centred data) counts as free in the minimum-norm step of
+# ``_non_negative``: well above rounding, well below any real pull towards a negative scale.
+_FREE_TOL = 1e-8
+
+
+def _nnls(A: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """argmin ||A x - b|| over x >= 0 (Lawson-Hanson; bounded least squares if it does not end)."""
+    if A.shape[1] == 0:
+        return np.zeros(0)
+    try:
+        return optimize.nnls(A, b, maxiter=max(100, 30 * A.shape[1]))[0]
+    except RuntimeError:
+        x = optimize.lsq_linear(A, b, bounds=(0.0, np.inf), method="bvls").x
+        return np.clip(x, 0.0, None)
+
+
+def _non_negative(s, g, col_norm, y_norm, solve_free, intercept_of):
+    """Intercept and scales of one cluster, the scales held at zero or above.
+
+    ``s`` is a non-negative least-squares solution of the scales with the intercept profiled out,
+    and ``g`` the gradient there (``X_c' (y_c - X_c s)``, centred design and data). The fitted
+    values of all solutions are the same; where the solution is not unique (for example two events
+    of one type on one sample, whose regressors are equal), the one of minimum norm is wanted, as
+    without the constraint. All solutions are zero where the gradient is negative, so the minimum-
+    norm least-squares solution on the other columns (``solve_free``, intercept first), if its
+    scales are all zero or above, is the minimum-norm solution with the constraint; else ``s``
+    is returned with the intercept that goes with it (``intercept_of(s)``).
+    """
+    free = np.flatnonzero((s > 0) | (g >= -_FREE_TOL * col_norm * y_norm))
+    beta_free = solve_free(free)
+    if (beta_free[1:] >= 0).all():
+        beta = np.zeros(s.size + 1)
+        beta[0] = beta_free[0]
+        beta[1 + free] = beta_free[1:]
+        return beta
+    return np.r_[intercept_of(s), s]
+
+
+def _non_negative_dense(D: np.ndarray, y: np.ndarray, rcond) -> np.ndarray:
+    """Least squares of ``y`` on ``D`` (constant first) with the scales zero or above."""
+    X = D[:, 1:]
+    Xc = X - X.mean(axis=0)
+    yc = y - y.mean()
+    s = _nnls(Xc, yc)
+    g = Xc.T @ (yc - Xc @ s)
+    return _non_negative(
+        s, g, np.linalg.norm(Xc, axis=0), np.linalg.norm(yc),
+        lambda free: np.linalg.lstsq(D[:, np.r_[0, 1 + free]], y, rcond=rcond)[0],
+        lambda s: float(np.mean(y - X @ s)),
+    )
+
+
+def _non_negative_normal(M: np.ndarray, m: np.ndarray, y: np.ndarray, rcond) -> np.ndarray:
+    """As ``_non_negative_dense`` from the normal equations ``M = D'D``, ``m = D'y`` (large
+    clusters); ``y`` is used only for its centred norm."""
+    n = M[0, 0]
+    a = M[1:, 0]
+    G = M[1:, 1:] - np.outer(a, a) / n
+    h = m[1:] - a * m[0] / n
+    # Non-negative least squares on a square-root factor of G: ||R s - t||^2 = s'Gs - 2h's + c.
+    w, V = linalg.eigh(G, check_finite=False)
+    keep = w > G.shape[0] * np.finfo(float).eps * max(w.max(initial=0.0), 0.0)
+    if keep.any():
+        root = np.sqrt(w[keep])
+        s = _nnls(root[:, None] * V[:, keep].T, (V[:, keep].T @ h) / root)
+    else:
+        s = np.zeros(G.shape[0])
+    g = h - G @ s
+
+    def solve_free(free):
+        k = np.r_[0, 1 + free]
+        return _psd_solve(M[np.ix_(k, k)], m[k], rcond)
+
+    return _non_negative(
+        s, g, np.sqrt(np.clip(np.diag(G), 0.0, None)), np.linalg.norm(y - y.mean()),
+        solve_free, lambda s: float((m[0] - a @ s) / n),
+    )
+
+
 def fit_event_scales(
     data: pd.DataFrame | pd.Series,
     events: pd.DataFrame,
@@ -695,6 +780,7 @@ def fit_event_scales(
     rcond: Optional[float] = None,
     return_intercepts: bool = False,
     max_dense_elements: int = 1 << 22,
+    non_negative: bool = True,
 ):
     """Level 2: one scale per event on its type's template, plus one intercept per cluster.
 
@@ -703,6 +789,12 @@ def fit_event_scales(
     set of events whose regressors share samples; each cluster's samples get their own intercept.
     Clusters do not share samples or parameters, so each is solved on its own (minimum-norm least
     squares on its valid samples), which equals the pseudo-inverse solution of the whole design.
+    With ``non_negative`` the scales are held at zero or above (the intercept is free): a
+    cluster's least-squares solution is kept when its scales are all zero or above, and otherwise
+    the cluster is solved by non-negative least squares, with the minimum-norm solution where it
+    is not unique (whenever the minimum-norm solution on the scales not held at zero has no
+    negative scale). Holding one scale at zero changes the other scales of its cluster, so this
+    is not the same as setting negative scales to zero afterwards.
 
     Args:
         data, events: as ``template_statistics``.
@@ -715,6 +807,8 @@ def fit_event_scales(
         max_dense_elements: clusters whose dense block (samples x (events + 1)) is larger are
             solved from sparse normal equations instead (memory (events + 1)^2 per cluster).
             Same solution up to the conditioning of the normal equations.
+        non_negative: hold the scales at zero or above (default). False gives the unconstrained
+            least-squares scales, as the dense code.
 
     Returns:
         DataFrame with the index of ``events`` and columns event_id, scale, cluster,
@@ -728,6 +822,7 @@ def fit_event_scales(
     fs = float(data.attrs["fs"])
     id_names = _id_names(data)
     parts, icpt_parts = [], {}
+    n_constrained = 0
     for key, d, ev, va, _ in _iter_recordings(data, events, valid):
         if ev is None or len(ev) == 0:
             continue
@@ -799,6 +894,9 @@ def fit_event_scales(
                 D[:, 0] = 1.0
                 np.add.at(D, (srow, scol + 1), cx)
                 beta = np.linalg.lstsq(D, y[us], rcond=rcond)[0]
+                if non_negative and (beta[1:] < 0).any():
+                    beta = _non_negative_dense(D, y[us], rcond)
+                    n_constrained += 1
             else:
                 # Large cluster (dense event streams): sparse design, minimum-norm solve of its
                 # (events + 1)^2 normal equations.
@@ -807,7 +905,12 @@ def fit_event_scales(
                      (np.r_[np.arange(us.size), srow], np.r_[np.zeros(us.size, dtype=np.int64), scol + 1])),
                     shape=(us.size, ue.size + 1),
                 )
-                beta = _psd_solve((D.T @ D).toarray(), D.T @ y[us], None)
+                M = (D.T @ D).toarray()
+                m = D.T @ y[us]
+                beta = _psd_solve(M, m, None)
+                if non_negative and (beta[1:] < 0).any():
+                    beta = _non_negative_normal(M, m, y[us], None)
+                    n_constrained += 1
                 n_large += 1
             scale[ue] = beta[1:]
             cint[ue] = beta[0]
@@ -832,6 +935,12 @@ def fit_event_scales(
             row = np.searchsorted(g, gs[o])
             icpt_parts[key] = pd.Series(np.concatenate(ic_val)[o], index=pd.Index(time[row], name=time.name))
     res = pd.concat(parts) if parts else pd.DataFrame(columns=["event_id", "scale"])
+    if n_constrained:
+        ok = res["status"] == "ok"
+        logger.info(
+            f"{int((ok & (res['scale'] == 0)).sum())} of {int(ok.sum())} event scales are held at "
+            f"zero (non_negative), in {n_constrained} clusters"
+        )
     if not return_intercepts:
         return res
     if icpt_parts:

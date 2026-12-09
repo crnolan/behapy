@@ -486,6 +486,34 @@ class FitEventScalesTests(unittest.TestCase):
         self.assertEqual(want.columns[0], "event_id")
         pd.testing.assert_frame_equal(fit, want.set_index("event_id", append=True), check_exact=True)
 
+    def test_non_negative(self):
+        # noise and amplitudes near zero, so that some scales fit below zero
+        noisy = _noisy(self.data, sd=2.0)
+        held = self._scales(noisy, self.events, self.group)
+        free = fit_event_scales(noisy, self.events, self.group, fs=FS, non_negative=False)
+        explicit = fit_event_scales(noisy, self.events, self.group, fs=FS, non_negative=True)
+        pd.testing.assert_frame_equal(explicit, held, check_exact=True)
+        self.assertGreater((free["scale"] < 0).sum(), 0)
+        self.assertTrue((held["scale"] >= 0).all())
+        # a scale held at zero is 0 (the count differs from that of the negative
+        # scales, because holding one changes the others of its cluster)
+        self.assertGreater((held["scale"] == 0).sum(), 0)
+        # each is the solver with the same argument
+        data, events = _solver_form(noisy, self.events)
+        tpl = self.group.templates.rename_axis(index={"event_id": "event"})
+        for result, non_negative in ((held, True), (free, False)):
+            want = TS.fit_event_scales(data, events, tpl, non_negative=non_negative)
+            pd.testing.assert_frame_equal(result, want.set_index("event_id", append=True), check_exact=True)
+        # without negative scales the two are the same
+        pd.testing.assert_frame_equal(
+            fit_event_scales(self.data, self.events, self.group, fs=FS, non_negative=False),
+            self._scales(self.data, self.events, self.group),
+            check_exact=True,
+        )
+        for value in (None, 0, "false"):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "non_negative must be True or False"):
+                fit_event_scales(self.data, self.events, self.group, fs=FS, non_negative=value)
+
     def test_templates_are_a_fit_or_its_series(self):
         fit = self._scales(self.data, self.events, self.group)
         pd.testing.assert_frame_equal(self._scales(self.data, self.events, self.group.templates), fit)
@@ -1207,8 +1235,29 @@ class TwoLevelFitTests(unittest.TestCase):
             self.data, self.events, WINDOW, fs=FS, pooling=group, per_event=True, weights=self.amp
         )
         pd.testing.assert_frame_equal(explicit.scales, both.scales, check_exact=True)
-        # the result has the two fields only
-        self.assertEqual(sorted(vars(both)), ["fit", "scales"])
+        # the result has three fields, and records that the scales were
+        # held at zero or above
+        self.assertEqual(sorted(vars(both)), ["fit", "non_negative", "scales"])
+        self.assertIs(both.non_negative, True)
+
+    def test_non_negative(self):
+        noisy = _noisy(self.data, sd=2.0)
+        free = two_level_fit(noisy, self.events, WINDOW, fs=FS, pooling="all", non_negative=False)
+        self.assertIs(free.non_negative, False)
+        pd.testing.assert_frame_equal(
+            free.scales, fit_event_scales(noisy, self.events, free.fit, fs=FS, non_negative=False), check_exact=True
+        )
+        self.assertGreater((free.scales["scale"] < 0).sum(), 0)
+        held = two_level_fit(noisy, self.events, WINDOW, fs=FS, pooling="all")
+        self.assertIs(held.non_negative, True)
+        pd.testing.assert_frame_equal(
+            held.scales, fit_event_scales(noisy, self.events, held.fit, fs=FS), check_exact=True
+        )
+        self.assertTrue((held.scales["scale"] >= 0).all())
+        # without level 2, nothing to record
+        self.assertIsNone(two_level_fit(noisy, self.events, WINDOW, fs=FS, pooling="all", per_event=False).non_negative)
+        with self.assertRaisesRegex(TypeError, "non_negative must be True or False"):
+            two_level_fit(noisy, self.events, WINDOW, fs=FS, pooling="all", non_negative=None)
 
     def test_templates_only(self):
         both = two_level_fit(self.data, self.events, WINDOW, fs=FS, pooling="all", per_event=False)
@@ -1364,7 +1413,8 @@ class PortAdapterTests(unittest.TestCase):
         tpl = self.api.build_templates(self.data, self.events, WINDOW, "group", ("subject",))
         got = self.api.fit_templates(self.data, self.events, tpl, valid=self.valid)
         fit = build_templates(self.new_data, self.new_events, WINDOW, fs=FS, pooling=Group(("subject",)))
-        want = fit_event_scales(self.masked, self.new_events, fit, fs=FS)
+        # the reference code does not constrain the scales
+        want = fit_event_scales(self.masked, self.new_events, fit, fs=FS, non_negative=False)
         pd.testing.assert_frame_equal(got, want.reset_index("event_id"), check_exact=True)
         plain = self.api.fit_templates(self.data, self.events, tpl)
         self.assertFalse(plain["n_samples"].equals(got["n_samples"]))

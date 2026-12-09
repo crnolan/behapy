@@ -269,7 +269,8 @@ _LEVEL2 = (
     "its Series of templates; valid is gone: a rejected sample is NaN in the "
     "data. It returns one table with a row per event (scale, cluster, "
     "cluster_intercept, n_samples, status), indexed as the events are: event_id "
-    "is a level of its index, not a column. "
+    "is a level of its index, not a column. The scales are zero or above; "
+    "non_negative=False gives the unconstrained scales of earlier versions. "
 )
 # The same for the functions of behapy.events, whose arguments were
 # levels, event_scales, intercepts and data_fit.
@@ -289,6 +290,8 @@ _EVENTS_LEVEL2 = (
     "its Series of templates, and data_fit is gone. It returns one table with a "
     "row per event (scale, cluster, cluster_intercept, n_samples, status), "
     "indexed as the events are: event_id is a level of its index, not a column. "
+    "The scales are zero or above; non_negative=False gives the unconstrained "
+    "scales of earlier versions. "
 )
 _DENSE_LEVEL1 = (
     "The dense regression is gone: build_templates fits the templates without a "
