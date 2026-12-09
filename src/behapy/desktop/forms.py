@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 # The sections of the config, each in a box of its own, in order
 SECTIONS = (
-    (None, "Downsample"),
+    (None, "Downsample and start"),
     ("normalisation", "Normalisation"),
     ("detrend", "Detrend"),
     ("joint", "Joint fit"),
@@ -39,7 +39,7 @@ def value_text(kind: str, value) -> str:
         return ""
     if kind in _LIST_KINDS:
         return ", ".join(_number(v) for v in value)
-    if kind in ("number", "number or null"):
+    if kind in ("number", "number or null", "seconds"):
         return _number(value)
     return str(value)
 
@@ -67,9 +67,9 @@ def parse_value(kind: str, text: str):
             return int(text)
         except ValueError:
             raise ValueError(f"{text!r} is not a whole number.") from None
-    if kind in ("number", "number or null"):
+    if kind in ("number", "number or null", "seconds"):
         if not text:
-            if kind == "number":
+            if kind != "number or null":
                 raise ValueError("A number is needed.")
             return None
         try:
@@ -242,20 +242,25 @@ class ConfigForm(QtWidgets.QWidget):
 
 
 class RecordingSettingsForm(QtWidgets.QWidget):
-    """The reference window and the fixed steps of the open recording,
-    and what its settings file holds and the config it gets.
+    """The seconds rejected at the start, the reference window and the
+    fixed steps of the open recording, and what its settings file holds
+    and the config it gets.
 
-    The form shows; the window edits: ``windowEdited`` and
-    ``stepsEdited`` say what was typed, and the window hands it to the
-    recording editor, so that the edit can be undone as a gesture can.
+    The form shows; the window edits: ``startEdited``, ``windowEdited``
+    and ``stepsEdited`` say what was typed, and the window hands it to
+    the recording editor, so that the window and the steps can be undone
+    as a gesture can.
 
     Signals:
+        startEdited(object): The seconds rejected at the start, or None
+            to take the setting of the project.
         windowEdited(object): ``(start, end)`` in s, or None to take the
             window of the project.
         stepsEdited(object): The fixed steps in s, a tuple; empty to take
             those of the project.
     """
 
+    startEdited = QtCore.Signal(object)
     windowEdited = QtCore.Signal(object)
     stepsEdited = QtCore.Signal(object)
 
@@ -263,6 +268,9 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         super().__init__(parent)
         self._window = None
         self._steps = ()
+        self._reject_start = None
+        self.reject_start = QtWidgets.QLineEdit()
+        self.reject_start.setPlaceholderText("that of the project")
         self.start = QtWidgets.QLineEdit()
         self.end = QtWidgets.QLineEdit()
         self.steps = QtWidgets.QLineEdit()
@@ -278,12 +286,13 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         self.message.hide()
         self.tree = DictTree()
         form = QtWidgets.QFormLayout()
+        form.addRow("Reject at the start (s)", self.reject_start)
         form.addRow("Reference window start (s)", self.start)
         form.addRow("Reference window end (s)", self.end)
         form.addRow("", self.clear_window)
         form.addRow("Fixed steps (s)", self.steps)
         help_text = QtWidgets.QLabel(
-            "Empty fields take the setting of the project. These two settings are "
+            "Empty fields take the setting of the project. These settings are "
             "saved in the recording's settings file, which keeps its other keys."
         )
         help_text.setWordWrap(True)
@@ -293,6 +302,7 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         layout.addWidget(help_text)
         layout.addWidget(self.automatic)
         layout.addWidget(self.tree, 1)
+        self.reject_start.editingFinished.connect(self._start_typed)
         self.start.editingFinished.connect(self._window_typed)
         self.end.editingFinished.connect(self._window_typed)
         self.steps.editingFinished.connect(self._steps_typed)
@@ -313,6 +323,8 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         self.setEnabled(marks is not None)
         self._window = None if marks is None else marks.reference_window
         self._steps = () if marks is None else marks.fixed_steps
+        self._reject_start = None if marks is None else settings.get("reject_start_s")
+        self.reject_start.setText("" if self._reject_start is None else _number(self._reject_start))
         self.start.setText("" if self._window is None else _number(self._window[0]))
         self.end.setText("" if self._window is None else _number(self._window[1]))
         self.steps.setText(", ".join(_number(s) for s in self._steps))
@@ -329,6 +341,17 @@ class RecordingSettingsForm(QtWidgets.QWidget):
 
     def set_automatic(self, text: str) -> None:
         self.automatic.setText(text)
+
+    def _start_typed(self) -> None:
+        text = self.reject_start.text().strip()
+        try:
+            start_s = None if not text else float(text)
+        except ValueError:
+            self.set_message(f"{text!r} is not a number of seconds.")
+            return
+        self.set_message("")
+        if start_s != self._reject_start:
+            self.startEdited.emit(start_s)
 
     def _window_typed(self) -> None:
         start, end = self.start.text().strip(), self.end.text().strip()

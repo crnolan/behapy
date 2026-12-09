@@ -342,6 +342,44 @@ def test_the_settings_of_the_recording(window, tmp_path):
     assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == [100.5, 200.0]
 
 
+def test_the_start_rejected_by_the_settings(window, tmp_path):
+    dataset = _project(tmp_path, (REC,))
+    w = window(tmp_path)
+    _open(w)
+    first = float(fp.index_seconds(w.editor.raw.data.index)[0])
+    assert w.editor.start_interval() is None
+    assert _spans(w.trace, "Start") == []
+    # the setting of the recording: drawn on every plot of the trace
+    form = w.settings_form
+    _type(form.reject_start, "10")
+    assert dataset.load_overrides(REC) == {"reject_start_s": 10.0}
+    assert form.message.isHidden()
+    assert form.tree.find("Settings file of the recording", "reject_start_s").text(1) == "10"
+    for row in range(len(w.trace.plots)):
+        assert _spans(w.trace, "Start", row) == [(first, first + 10.0)]
+    # a value that the config refuses is not written
+    _type(form.reject_start, "-1")
+    assert "not negative" in form.message.text()
+    assert dataset.load_overrides(REC) == {"reject_start_s": 10.0}
+    _type(form.reject_start, "soon")
+    assert "not a number" in form.message.text()
+    # emptied: that of the project, which is 0
+    _type(form.reject_start, "")
+    assert dataset.load_overrides(REC) == {}
+    assert _spans(w.trace, "Start") == []
+    # the setting of the project, in the config form
+    field = w.config_form.field(None, "reject_start_s")
+    _type(field, "5")
+    assert dataset.load_config().reject_start_s == 5.0
+    assert _spans(w.trace, "Start") == [(first, first + 5.0)]
+    # the preview rejects it, as preprocess does
+    pre = w.editor.preview()
+    signal = pre.data.columns[0]
+    dff = pre.data[signal]
+    seconds = fp.index_seconds(dff.index)
+    assert dff[(seconds >= first) & (seconds <= first + 5.0)].isna().all()
+
+
 def test_a_settings_file_that_does_not_load(window, tmp_path):
     dataset = _project(tmp_path, (REC, REC2))
     dataset.overrides_path(REC).write_text("{not json")

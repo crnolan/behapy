@@ -381,7 +381,8 @@ preprocess again under a new derivative name.
   leaving out the recordings of the values in `exclude_levels`, with
   their events and data, and the events of the types in
   `exclude_types`),
-  `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
+  `ErtRecipe` and `TemplateRecipe` (with `non_negative`) hold the
+  arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
   writes a script that gives the same tables to the last bit.
   `save_analysis(derivative, result, name)` saves the tables as an
@@ -430,9 +431,10 @@ preprocess again under a new derivative name.
   step; a double click keeps an interval or removes a step), saved at
   once, with undo and redo; the config of the project in a form made
   from `CONFIG_FIELDS`, saved as it changes, with a value the config
-  refuses shown and not saved; the reference window and fixed steps of
-  the recording, typed or drawn, with what its settings file holds and
-  the config it gets; a preview, made in a worker process, of what
+  refuses shown and not saved; the seconds rejected at the start of the
+  recording (`reject_start_s`, drawn on the trace), and its reference
+  window and fixed steps, typed or drawn, with what its settings file
+  holds and the config it gets; a preview, made in a worker process, of what
   `preprocess` would store, in the panels of the dashboard linked to the
   trace's time axis, with the marks of a joint fit and its whole fit
   record in a tree (a recording that the chosen derivative stores opens
@@ -464,8 +466,8 @@ preprocess again under a new derivative name.
   and type after them (a step that fails says why); the event-related
   traces, shown as the mean and standard error per type, as a heat map
   of the traces of one type, or as the mean per recording; and the
-  templates with the scales of the events: on top, the templates of the
-  checked types in their colours (the template of all recordings, or
+  templates with the scales of the events (held at zero or above, or
+  not): on top, the templates of the checked types in their colours (the template of all recordings, or
   the mean and standard error of those of the recordings or groups),
   and beside it a panel per level of the fit for the selected type, from
   the groups of the top level down to the recordings, with the template

@@ -634,7 +634,7 @@ RECIPES = {
                         quantity="z", events=EVENTS),
     "group_bspline": TemplateRecipe(
         "sig", (-1.0, 2.0), pooling=Group(("subject",)), basis=("bspline", 8),
-        min_events=1, events=EVENTS,
+        min_events=1, non_negative=False, events=EVENTS,
     ),
     "all_cosine": TemplateRecipe(
         "sig", (-1.0, 2.0), pooling="all", basis=("raised_cosine", 6), per_event=False,
@@ -759,8 +759,9 @@ class RecipeTests(unittest.TestCase):
         fit = recipe.run(self.pre)
         expected = two_level_fit(
             data, events, (-1.0, 2.0), fs=FS, pooling=Group(("subject",)), min_events=1,
-            basis=bspline_basis(np.arange(-10, 20), 8),
+            basis=bspline_basis(np.arange(-10, 20), 8), non_negative=False,
         )
+        self.assertFalse(fit.non_negative)
         for name, table in recipe.tables(fit).items():
             pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
 

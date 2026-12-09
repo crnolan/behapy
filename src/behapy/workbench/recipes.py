@@ -667,6 +667,8 @@ class TemplateRecipe(_Script):
         event_types: As in ``build_templates``; None for all.
         per_event: As in ``two_level_fit``: whether the scale of every
             event is fitted.
+        non_negative: As in ``two_level_fit``: whether the scales are
+            held at zero or above.
         quantity: ``"dff"`` or ``"z"``: ``Derivative.dff`` or
             ``Derivative.z``.
         mixed_methods: As in ``Derivative.dff``.
@@ -681,6 +683,7 @@ class TemplateRecipe(_Script):
     min_events: int = 10
     event_types: tuple | None = None
     per_event: bool = True
+    non_negative: bool = True
     quantity: str = "dff"
     mixed_methods: str = "raise"
     events: EventsRecipe = field(default_factory=EventsRecipe)
@@ -703,6 +706,7 @@ class TemplateRecipe(_Script):
             basis=basis,
             intercept=bool(self.intercept),
             per_event=bool(self.per_event),
+            non_negative=bool(self.non_negative),
             min_events=int(self.min_events),
             event_types=None if self.event_types is None else _names(self.event_types, "event_types"),
         )
@@ -737,6 +741,7 @@ class TemplateRecipe(_Script):
             fs=fs,
             pooling=self.pooling,
             per_event=self.per_event,
+            non_negative=self.non_negative,
             progress=progress,
             intercept=self.intercept,
             basis=self.basis_array(fs),
@@ -790,6 +795,7 @@ class TemplateRecipe(_Script):
             "fs": "fs",
             "pooling": _literal(self.pooling),
             "per_event": _literal(self.per_event),
+            "non_negative": _literal(self.non_negative),
             "intercept": _literal(self.intercept),
             "basis": basis,
             "min_events": _literal(self.min_events),

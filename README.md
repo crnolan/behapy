@@ -124,7 +124,8 @@ extraction.
   open recording, the three modes (Shift and a drag rejects, sets the
   reference window or adds a fixed step; a double click keeps an
   interval or removes a step) with undo and redo, the config of the
-  project and the settings of the recording, a preview of what
+  project and the settings of the recording (the seconds rejected at its
+  start among them, drawn on the trace), a preview of what
   `preprocess` would store (a recording that the chosen derivative
   stores opens with the stored result in the preview; once the marks or
   the settings change, the preview is greyed out until it is made

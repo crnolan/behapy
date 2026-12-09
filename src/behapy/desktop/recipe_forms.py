@@ -527,6 +527,12 @@ class TemplateForm(QtWidgets.QWidget):
         self.event_types = _line("The event types to fit; empty for all")
         self.per_event = QtWidgets.QCheckBox("Fit the scale of every event")
         self.per_event.setChecked(True)
+        self.non_negative = QtWidgets.QCheckBox("Hold the scales at zero or above")
+        self.non_negative.setChecked(True)
+        self.non_negative.setToolTip(
+            "A response that goes the other way, or none, gets the scale 0; off: "
+            "the unconstrained scales, negative ones included"
+        )
         basis = QtWidgets.QHBoxLayout()
         basis.addWidget(self.basis, 1)
         basis.addWidget(QtWidgets.QLabel("functions"))
@@ -542,7 +548,9 @@ class TemplateForm(QtWidgets.QWidget):
         layout.addRow("Fewest events", self.min_events)
         layout.addRow("Event types", self.event_types)
         layout.addRow("", self.per_event)
+        layout.addRow("", self.non_negative)
         self.pooling.currentIndexChanged.connect(self._enable)
+        self.per_event.toggled.connect(self._enable)
         self.basis.currentIndexChanged.connect(self._enable)
         self._enable()
 
@@ -552,6 +560,7 @@ class TemplateForm(QtWidgets.QWidget):
         for field in (self.penalty, self.block_s, self.folds):
             field.setEnabled(pooling == "shrink")
         self.n_basis.setEnabled(self.basis.currentData() is not None)
+        self.non_negative.setEnabled(self.per_event.isChecked())
 
     def pooling_value(self):
         pooling = self.pooling.currentData()
@@ -580,6 +589,7 @@ class TemplateForm(QtWidgets.QWidget):
             "min_events": self.min_events.value(),
             "event_types": types or None,
             "per_event": self.per_event.isChecked(),
+            "non_negative": self.non_negative.isChecked(),
         }
 
     def set_recipe(self, recipe) -> None:
@@ -606,5 +616,6 @@ class TemplateForm(QtWidgets.QWidget):
         self.min_events.setValue(recipe.min_events)
         self.event_types.setText(names_text(recipe.event_types))
         self.per_event.setChecked(recipe.per_event)
+        self.non_negative.setChecked(recipe.non_negative)
         self._enable()
 

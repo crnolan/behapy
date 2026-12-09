@@ -211,6 +211,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.addTab(self._recordings_tab(), "Recordings")
         self.settings_form = RecordingSettingsForm()
+        self.settings_form.startEdited.connect(self._start_typed)
         self.settings_form.windowEdited.connect(self._window_typed)
         self.settings_form.stepsEdited.connect(self._steps_typed)
         self.tabs.addTab(self.settings_form, "Recording settings")
@@ -501,13 +502,15 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.trace.link_x(self.preview)
 
     def draw_marks(self) -> None:
-        """Draw the rejected intervals, the reference window and the fixed
-        steps on the trace."""
+        """Draw the rejected intervals, the start that the config rejects,
+        the reference window and the fixed steps on the trace."""
         editor = self.editor
         if editor is None or not self.trace.plots:
             return
         marks = editor.marks
         self.trace.set_marks("Rejected", marks.rejected)
+        start = editor.start_interval()
+        self.trace.set_marks("Start", [] if start is None else [(start.begin, start.end)])
         self.trace.set_marks(
             "Window", [] if marks.reference_window is None else [marks.reference_window]
         )
@@ -586,6 +589,22 @@ class PreprocessWindow(QtWidgets.QMainWindow):
     def _steps_typed(self, steps) -> None:
         self._edit("set_fixed_steps", steps)
 
+    def _start_typed(self, start_s) -> None:
+        editor = self.editor
+        if editor is None:
+            return
+        try:
+            if start_s is None:
+                editor.update_settings(remove="reject_start_s")
+            else:
+                editor.update_settings({"reject_start_s": start_s})
+        except ValueError as e:
+            self._show_settings()
+            self.settings_form.set_message(f"{e} Nothing was written.")
+            logger.error(f"{editor.recording}: {e}")
+            return
+        self._edited()
+
     def _config_saved(self) -> None:
         self._version += 1
         editor = self.editor
@@ -599,6 +618,8 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             )
             self.config_form.error.show()
             logger.error(f"{editor.recording}: the trace cannot be downsampled: {e}")
+        # the start that the config rejects may have changed
+        self.draw_marks()
         self._show_settings()
         self._update_preview_state()
         self._schedule_status()

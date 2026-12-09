@@ -1391,7 +1391,7 @@ class ConfigFieldsTests(unittest.TestCase):
                 continue
             names += [f"{key}.{k}" for k in value] if isinstance(value, dict) else [key]
         self.assertEqual([f.name for f in CONFIG_FIELDS], names)
-        self.assertEqual(len(CONFIG_FIELDS), 20)
+        self.assertEqual(len(CONFIG_FIELDS), 21)
         for f in CONFIG_FIELDS:
             with self.subTest(field=f.name):
                 self.assertIsInstance(f, ConfigField)
@@ -1423,12 +1423,12 @@ class ConfigFieldsTests(unittest.TestCase):
         # the name of the key
         good = {
             "method": "debleach", "bool": False, "whole": 3, "number": 0.5,
-            "number or null": None, "numbers or null": [0.1, 1.0],
+            "seconds": 10.0, "number or null": None, "numbers or null": [0.1, 1.0],
             "window": [10.0, 20.0], "times": [5.0],
         }
         bad = {
             "method": "fit", "bool": 1, "whole": 1.5, "number": "1",
-            "number or null": "x", "numbers or null": 3.0,
+            "seconds": -1.0, "number or null": "x", "numbers or null": 3.0,
             "window": [20.0, 10.0], "times": 5.0,
         }
         self.assertEqual(

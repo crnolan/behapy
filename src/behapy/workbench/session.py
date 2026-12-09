@@ -292,6 +292,20 @@ class RecordingEditor:
         except ValueError:
             return self.dataset.load_config().downsample_factor
 
+    def start_interval(self):
+        """The start of the recording that ``reject_start_s`` rejects.
+
+        As ``fp.reject`` takes it in ``Dataset.preprocess``, from the
+        config the recording gets; when its settings file does not load,
+        from the config of the project. An ``Interval`` in seconds, or
+        None when nothing is rejected at the start.
+        """
+        try:
+            start_s = self.dataset.effective_config(self.recording).reject_start_s
+        except ValueError:
+            start_s = self.dataset.load_config().reject_start_s
+        return fp.rejection.start_interval(self.raw, start_s)
+
     def refresh_trace(self) -> bool:
         """Make ``trace`` again if the downsampling factor of the
         recording's config has changed, as after a change of the config
