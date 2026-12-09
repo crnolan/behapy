@@ -86,6 +86,13 @@ preprocess again under a new derivative name.
 - `preprocess` writes `dataset_description.json` of a derivative that
   has none (BIDS: a derivative dataset whose source is `rawdata`), and
   keeps one that is there.
+- The JSON file of a stored recording holds the rejected intervals that
+  `preprocess` used (`rejections`) beside its config, and
+  `Dataset.preprocessed_is_stale(rec, name)` says what changed since:
+  `"config"` when the config the recording gets now is another, and
+  `"rejections"` when its rejected intervals are other ones. For a file
+  without the intervals, a rejections file written after it counts as a
+  change.
 - `Dataset.save_analysis(name, tables, source=..., recipe=...,
   script=...)` saves an analysis of a derivative as
   `derivatives/<name>/`: a BIDS derivative of its own, whose description
@@ -418,7 +425,10 @@ preprocess again under a new derivative name.
   the config it gets; a preview, made in a worker process, of what
   `preprocess` would store, in the panels of the dashboard linked to the
   trace's time axis, with the marks of a joint fit and its whole fit
-  record in a tree; and preprocessing of the selected recordings, or of
+  record in a tree (a recording that the chosen derivative stores opens
+  with the stored result there, and the preview, stored or made, is
+  greyed out with a note of what changed once it is no longer what
+  `preprocess` would store); and preprocessing of the selected recordings, or of
   all, into a derivative in a worker, with progress, cancel and the
   counts at the end. The log of the window holds the warnings of its
   jobs.

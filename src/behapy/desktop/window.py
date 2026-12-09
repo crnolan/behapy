@@ -6,8 +6,11 @@ recordings with what each has for preprocessing, the raw trace of the
 open recording with its rejected intervals, reference window and fixed
 steps edited by gestures in three modes (with undo), the config of the
 project and the settings of the recording, a preview of what
-``Dataset.preprocess`` would store with the marks of a joint fit and its
-fit record, and preprocessing of many recordings into a derivative.
+``Dataset.preprocess`` stores with the marks of a joint fit and its fit
+record (what the derivative holds of the recording when it is opened,
+or a preview made from the marks as they are; greyed out once it is not
+what ``preprocess`` would store now), and preprocessing of many
+recordings into a derivative.
 Normalising, for the preview and for the batch, runs in worker processes
 (``JobPool``), so the window never waits for a fit, and either can be
 cancelled.
@@ -47,6 +50,11 @@ from .widgets import DictTree, FrameModel, LogPane, QtLogHandler
 __all__ = ["MODE_HELP", "PreprocessWindow", "legend_html"]
 
 logger = logging.getLogger(__name__)
+
+# the opacity of a preview that is not what preprocess would store now
+_STALE_OPACITY = 0.35
+# what changed since a result was stored, in words
+_CHANGES = {"rejections": "rejected intervals", "config": "settings"}
 
 MODE_NAMES = {
     Mode.REJECT: "Reject",
@@ -130,9 +138,15 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.preview_job = None
         self.batch_job = None
         self.preprocessed = None
+        # the derivative that stores the result in the preview; None for
+        # a preview made here
+        self.stored_from = None
+        # whether the preview is not what preprocess would store now
+        self.preview_stale = False
         # counts the changes that a preview made earlier does not show
         self._version = 0
         self._preview_version = None
+        self._stale_check = None
         self._log_seen: dict = {}
         self._selecting = False
 
@@ -294,8 +308,8 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             "The derivative whose stored results the table shows, and into which "
             "the recordings are preprocessed"
         )
-        self.derivative.lineEdit().editingFinished.connect(self.refresh_status)
-        self.derivative.activated.connect(lambda _: self.refresh_status())
+        self.derivative.lineEdit().editingFinished.connect(self._derivative_changed)
+        self.derivative.activated.connect(lambda _: self._derivative_changed())
         row.addWidget(self.derivative, 1)
         layout.addLayout(row)
 
@@ -367,6 +381,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         derivatives."""
         self.cancel_preview()
         self.session = ProjectSession(root)
+        self._set_preview(None)
         self.project_label.setText(str(self.session.dataset.root))
         self.setWindowTitle(f"behapy: preprocessing {self.session.dataset.root}")
         self.config_form.show_project(self.session.dataset)
@@ -413,6 +428,13 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         finally:
             self._selecting = False
 
+    def _derivative_changed(self) -> None:
+        self.refresh_status()
+        # what the derivative stores of the open recording, unless a
+        # preview made here is up to date
+        if self.stored_from != self._stored_name() and not self._made_here_and_current():
+            self.show_stored()
+
     def _schedule_status(self) -> None:
         self._status_timer.start(300)
 
@@ -443,9 +465,8 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             return False
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-        self.preprocessed = None
         self._version += 1
-        self._preview_version = None
+        self._set_preview(*self._load_stored())
         self._show_recording()
         self._schedule_status()
         return True
@@ -634,24 +655,116 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             self.preview_state.setText(f"The recording does not normalise: {job.error}")
             logger.error(f"The preview of {rec}: {job.error}")
             return
-        self.preprocessed = job.result
-        self._preview_version = version
+        self._set_preview(job.result, version=version)
         if editor.refresh_trace():
             self.draw_trace()
         self._draw_preview()
-        self._update_preview_state()
+
+    def _set_preview(self, pre, stored_from: str | None = None, version: int | None = None) -> None:
+        """What the preview shows: a result stored in the derivative
+        ``stored_from``, or one made here from the marks of ``version``."""
+        self.preprocessed = pre
+        self.stored_from = stored_from if pre is not None else None
+        self._preview_version = version
+        self._stale_check = None
+
+    def _stored_name(self) -> str | None:
+        """The derivative in the box, or the default one; None for none."""
+        if self.session is None:
+            return None
+        return self.derivative_name() or self.session.default_derivative()
+
+    def _load_stored(self) -> tuple:
+        """What the derivative in the box stores of the open recording,
+        and that derivative; (None, None) when it stores nothing."""
+        editor = self.editor
+        name = self._stored_name()
+        if editor is None or name is None:
+            return None, None
+        try:
+            return self.session.dataset.load_preprocessed(editor.recording, name), name
+        except FileNotFoundError:
+            return None, None
+        except Exception as e:
+            logger.warning(
+                f"What {name} stores of {editor.recording} does not load: {type(e).__name__}: {e}"
+            )
+            return None, None
+
+    def show_stored(self) -> bool:
+        """Show in the preview what the derivative in the box stores of the
+        open recording.
+
+        Returns:
+            Whether it stores the recording; the preview is empty when it
+            does not.
+        """
+        self._set_preview(*self._load_stored())
+        self._draw_preview()
+        return self.preprocessed is not None
+
+    def _made_here_and_current(self) -> bool:
+        return (
+            self.preprocessed is not None
+            and self.stored_from is None
+            and self._preview_version == self._version
+        )
+
+    def _stored_may_have_changed(self) -> None:
+        """After a batch: show what the derivative stores now, unless a
+        preview made here is up to date."""
+        if self.editor is not None and not self._made_here_and_current():
+            self.show_stored()
+
+    def _stored_changes(self) -> list:
+        """What changed since the result in the preview was stored
+        (``Dataset.preprocessed_is_stale``), read once per edit."""
+        key = (self._version, self.stored_from)
+        if self._stale_check is None or self._stale_check[0] != key:
+            try:
+                changes = self.session.dataset.preprocessed_is_stale(
+                    self.editor.recording, self.stored_from
+                )
+            except Exception as e:
+                # a config that does not load now, for one
+                logger.warning(
+                    f"{self.editor.recording}: what {self.stored_from} stores cannot be "
+                    f"compared with the marks and the settings now: {type(e).__name__}: {e}"
+                )
+                changes = ["config"]
+            self._stale_check = (key, changes)
+        return self._stale_check[1]
 
     def _update_preview_state(self) -> None:
-        if self.preprocessed is None or (self.preview_job is not None):
+        """Say whether the preview is what preprocess would store now, and
+        grey it out when it is not."""
+        if self.preprocessed is None or self.editor is None:
+            self.preview_stale = False
             return
-        if self._preview_version == self._version:
-            self.preview_state.setStyleSheet("")
-            self.preview_state.setText("The preview is what preprocess would store now.")
+        if self.stored_from is not None:
+            changes = self._stored_changes()
+            stale = bool(changes)
+            if stale:
+                what = " and the ".join(_CHANGES.get(c, c) for c in changes)
+                text = (
+                    f"Stored in {self.stored_from}; the {what} changed since: preprocess "
+                    "it again, or update the preview."
+                )
+            else:
+                text = f"Stored in {self.stored_from}, with the marks and the settings as they are now."
         else:
-            self.preview_state.setStyleSheet(error_style(warning=True))
-            self.preview_state.setText(
+            stale = self._preview_version != self._version
+            text = (
                 "The marks or the settings changed since: update the preview."
+                if stale
+                else "The preview is what preprocess would store now."
             )
+        self.preview_stale = stale
+        for plot in self.preview.plots:
+            plot.setOpacity(_STALE_OPACITY if stale else 1.0)
+        if self.preview_job is None:
+            self.preview_state.setStyleSheet(error_style(warning=True) if stale else "")
+            self.preview_state.setText(text)
 
     def _draw_preview(self) -> None:
         """Draw the panels of ``preprocessed``, the marks of a joint fit
@@ -660,10 +773,12 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.fit_tree.clear()
         pre = self.preprocessed
         if pre is None:
-            self.preview_state.setStyleSheet("")
-            self.preview_state.setText(
-                "" if self.editor is None else "Update the preview to see the recording normalised."
-            )
+            self.preview_stale = False
+            if self.preview_job is None:
+                self.preview_state.setStyleSheet("")
+                self.preview_state.setText(
+                    "" if self.editor is None else "Update the preview to see the recording normalised."
+                )
             self.settings_form.set_automatic("")
             return
         for panel, curves in panel_curves(pre):
@@ -697,6 +812,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         for signal in pre.signals:
             self.fit_tree.add_root(signal, pre.fits.get(signal, {}), expand=2)
         self.settings_form.set_automatic(self._automatic_text(pre))
+        self._update_preview_state()
 
     def _automatic_text(self, pre) -> str:
         editor = self.editor
@@ -754,6 +870,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             self._batch_message(
                 f"Cancelled after {done} recordings; what was written stays.", error=True
             )
+            self._stored_may_have_changed()
             self._update_actions()
             self._schedule_status()
 
@@ -775,9 +892,11 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             if self.derivative_name() != result.derivative:
                 self.derivative.setCurrentText(result.derivative)
             self.refresh_status()
+            self._stored_may_have_changed()
         elif job.state is JobState.FAILED:
             self._batch_message(f"The batch failed: {job.error}", error=True)
             self.refresh_status()
+            self._stored_may_have_changed()
         self._update_actions()
 
     # ------------------------------------------------------------------

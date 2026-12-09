@@ -35,7 +35,7 @@ from intervaltree import IntervalTree  # noqa: E402
 
 import behapy  # noqa: E402
 from behapy import fp  # noqa: E402
-from behapy.dataset import PreprocessStatus, RecordingId  # noqa: E402
+from behapy.dataset import Dataset, PreprocessStatus, RecordingId  # noqa: E402
 from behapy.desktop import main  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
@@ -438,6 +438,66 @@ def test_the_preview_is_what_preprocess_stores(window, tmp_path):
     w.box_select(10.0, 12.0)
     assert "changed since" in w.preview_state.text()
     assert any(source.startswith("preview of") for *_, source in w.log.entries)
+
+
+def test_the_stored_result_in_the_preview(window, tmp_path):
+    derivative = _preprocessed(tmp_path)
+    dataset = Dataset(tmp_path)
+    w = window(tmp_path)
+    assert w.derivative_name() == "d"
+
+    def greyed() -> list:
+        return [p.opacity() < 1 for p in w.preview.plots]
+
+    # a recording opened shows what the derivative stores of it
+    _open(w)
+    stored = derivative.load(REC)
+    assert w.stored_from == "d" and w.preview_job is None
+    np.testing.assert_array_equal(
+        w.preview.curves[("dff", "sig", "dff")].values, stored["sig"]["dff"].to_numpy()
+    )
+    assert w.fit_tree.find("sig", "method").text(1) == "sequential"
+    assert "Stored in d" in w.preview_state.text() and "as they are now" in w.preview_state.text()
+    assert not w.preview_stale and greyed() == [False] * len(w.preview.plots)
+    # an edit of the marks greys it out; undone, it is up to date again
+    w.mode_actions[Mode.REJECT].trigger()
+    w.box_select(10.0, 12.0)
+    assert dataset.preprocessed_is_stale(REC, "d") == ["rejections"]
+    assert w.preview_stale and all(greyed())
+    assert "rejected intervals changed" in w.preview_state.text()
+    w.undo()
+    assert not w.preview_stale and not any(greyed())
+    # a setting of the recording
+    w.mode_actions[Mode.FIXED_STEP].trigger()
+    w.box_select(250.0, 251.0)
+    assert w.preview_stale and all(greyed())
+    assert "settings changed" in w.preview_state.text()
+    # another derivative that does not store it: nothing to show
+    _type(w.derivative.lineEdit(), "e")
+    assert w.preprocessed is None and w.preview.plots == []
+    assert "Update the preview" in w.preview_state.text()
+    _type(w.derivative.lineEdit(), "d")
+    assert w.stored_from == "d" and w.preview_stale
+    # a preview made now is up to date, until the next edit
+    w.update_preview()
+    w.wait_for(w.preview_job[0], 120)
+    assert w.stored_from is None and not w.preview_stale and not any(greyed())
+    assert "what preprocess would store now" in w.preview_state.text()
+    w.mode_actions[Mode.REJECT].trigger()
+    w.box_select(20.0, 22.0)
+    assert w.preview_stale and all(greyed())
+    # preprocessed again: the stored result is shown, up to date
+    w.overwrite.setChecked(True)
+    w.start_batch(selected=True)
+    w.wait_for(w.batch_job, 120)
+    assert w.stored_from == "d" and not w.preview_stale and not any(greyed())
+    np.testing.assert_array_equal(
+        w.preview.curves[("dff", "sig", "dff")].values,
+        dataset.load_preprocessed(REC, "d")["sig"]["dff"].to_numpy(),
+    )
+    # the next recording, stored too
+    _open(w, 1)
+    assert w.editor.recording == REC2 and w.stored_from == "d" and not w.preview_stale
 
 
 def test_a_preview_that_fails_and_one_that_is_cancelled(window, tmp_path):

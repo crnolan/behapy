@@ -125,8 +125,11 @@ extraction.
   reference window or adds a fixed step; a double click keeps an
   interval or removes a step) with undo and redo, the config of the
   project and the settings of the recording, a preview of what
-  `preprocess` would store, and preprocessing of the selected
-  recordings, or of all, into a derivative. A drag without Shift pans
+  `preprocess` would store (a recording that the chosen derivative
+  stores opens with the stored result in the preview; once the marks or
+  the settings change, the preview is greyed out until it is made
+  again), and preprocessing of the selected recordings, or of all, into
+  a derivative. A drag without Shift pans
   and the wheel zooms the time axis. The trace is drawn from a min/max
   pyramid, so recordings of millions of samples pan and zoom smoothly.
 - **Event extraction** runs on a derivative: the signal and `dff` or
@@ -190,7 +193,9 @@ still runs after the project is moved.
   derivatives/<derivative>/
     dataset_description.json           what preprocess made, from rawdata
     sub-<s>/ses-<s>/fp/
-      <stem>.parquet, <stem>.json      a recording as preprocess stored it
+      <stem>.parquet, <stem>.json      a recording as preprocess stored it,
+                                       with the config and the rejected
+                                       intervals it used
   derivatives/<analysis>/              an analysis of a derivative
 ```
 
@@ -300,7 +305,8 @@ gets, that of the project with its settings in it.
   and takes intervals and settings that are not saved yet). It saves an
   analysis of a derivative (`save_analysis`), lists and loads them
   (`analyses`, `load_analysis`), and says which recordings changed since
-  one was saved (`analysis_is_stale`).
+  one was saved (`analysis_is_stale`) and whether a stored recording is
+  what `preprocess` would store now (`preprocessed_is_stale`).
   `RecordingId(subject, session, task, run, label)` names a recording.
 - **`behapy.containers`**: `Raw` is a raw recording (`data`, `fs`,
   `types`, `references`). `Preprocessed` is a normalised one:

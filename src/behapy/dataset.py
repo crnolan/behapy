@@ -198,6 +198,11 @@ class PreprocessStatus(enum.Enum):
         return self is PreprocessStatus.WRITTEN
 
 
+def _interval_list(intervals: IntervalTree) -> list:
+    """Intervals as the sorted list of their [start, end], for a JSON file."""
+    return [[float(i.begin), float(i.end)] for i in sorted(intervals)]
+
+
 def _filters(filters: dict) -> dict:
     """The filters of a listing as strings; TypeError for an unknown name."""
     unknown = [key for key in filters if key not in RecordingId.LEVELS]
@@ -1241,6 +1246,8 @@ class Dataset:
             "references": pre.references,
             "fits": pre.fits,
             "config": pre.config,
+            # the rejected intervals it used (preprocessed_is_stale)
+            "rejections": _interval_list(intervals),
         }
         data_fn.parent.mkdir(parents=True, exist_ok=True)
         self._describe(
@@ -1373,6 +1380,51 @@ class Dataset:
             id=rec,
             config=meta.get("config"),
         )
+
+    def preprocessed_is_stale(self, rec: RecordingId, name: str | None = None) -> list[str]:
+        """What changed since a recording was preprocessed into a derivative.
+
+        ``preprocess`` records the config and the rejected intervals it
+        used in the JSON file of the recording; they are compared with
+        those that ``preprocess`` would use now.
+
+        Args:
+            rec: The recording.
+            name: The derivative; None for the default derivative.
+
+        Returns:
+            Sorted, and empty when the stored result is what
+            ``preprocess`` would store now: ``"config"`` when the config
+            of the project with the settings of the recording in it
+            (``effective_config``) is not the one it was preprocessed
+            with, and ``"rejections"`` when the rejected intervals of the
+            recording are not those it used, or it has no rejections
+            file now. A result that an earlier version of behapy stored
+            does not record its intervals: for it, a rejections file
+            written after it counts as a change.
+
+        Raises:
+            FileNotFoundError, ValueError: As ``load_preprocessed``.
+            ValueError: If the config of the project or the settings of
+                the recording do not load.
+        """
+        name = self._derivative_name(name)
+        meta = self._load_meta(rec, name)
+        changed = []
+        config = json.loads(json.dumps(self.effective_config(rec).to_dict()))
+        if config != meta.get("config"):
+            changed.append("config")
+        intervals = self.load_rejections(rec)
+        if intervals is None:
+            changed.append("rejections")
+        elif "rejections" in meta:
+            if _interval_list(intervals) != meta["rejections"]:
+                changed.append("rejections")
+        else:
+            written = self.preprocessed_path(rec, name, "json").stat().st_mtime
+            if self.rejections_path(rec).stat().st_mtime > written:
+                changed.append("rejections")
+        return changed
 
     def _events_of(self, recordings: list) -> pd.DataFrame:
         """The events of some recordings; no rows for one without an events file."""

@@ -735,6 +735,52 @@ class PreprocessTests(unittest.TestCase):
                 )
                 self.assertEqual(_files(root), stored)
 
+    def test_what_changed_since_it_was_stored(self):
+        with tempfile.TemporaryDirectory() as root:
+            other = RecordingId("s2", "a", "t", "1", "L")
+            dataset = _project(root, (REC, other))
+            dataset.preprocess(REC, "dff")
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), [])
+            # the rejected intervals
+            dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0), (80.0, 81.0)]))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
+            # and the settings of the recording
+            dataset.save_overrides(REC, {"joint": {"fixed_steps": [5.0]}})
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["config", "rejections"])
+            # back as they were: up to date again, whatever the times of
+            # the files
+            dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0)]))
+            dataset.save_overrides(REC, {})
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), [])
+            # the config of the project
+            config = dataset.load_config().to_dict()
+            dataset.save_config(PreprocessConfig.from_dict({**config, "downsample_factor": 2}))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["config"])
+            dataset.save_config(PreprocessConfig.from_dict(config))
+            # no rejections file now
+            dataset.rejections_path(REC).unlink()
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
+            dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0)]))
+            # a result stored by an earlier version does not hold its
+            # intervals: the rejections file written after it counts as
+            # a change
+            meta_fn = dataset.preprocessed_path(REC, "dff", "json")
+            meta = json.loads(meta_fn.read_text())
+            del meta["rejections"]
+            meta_fn.write_text(json.dumps(meta))
+            stored = meta_fn.stat().st_mtime
+            rejections = dataset.rejections_path(REC)
+            os.utime(rejections, (stored - 10, stored - 10))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), [])
+            os.utime(rejections, (stored + 10, stored + 10))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
+            # a recording that is not stored, and the default derivative
+            with self.assertRaises(FileNotFoundError):
+                dataset.preprocessed_is_stale(other, "dff")
+            with self.assertRaises(ValueError):
+                dataset.preprocessed_is_stale(REC)
+            self.assertEqual(Dataset(root, derivative="dff").preprocessed_is_stale(REC), ["rejections"])
+
     def test_the_stored_result_is_the_recording_normalised(self):
         for store in (_write_parquet, _write_channels):
             with self.subTest(store=store.__name__), tempfile.TemporaryDirectory() as root:
@@ -781,7 +827,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(
                 list(meta),
                 ["format_version", "behapy_version", "id", "fs", "n_samples", "duration_s",
-                 "n_valid", "types", "references", "fits", "config"],
+                 "n_valid", "types", "references", "fits", "config", "rejections"],
             )
             self.assertEqual(meta["format_version"], FORMAT_VERSION)
             self.assertEqual(FORMAT_VERSION, 2)
@@ -796,6 +842,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(meta["references"], pre.references)
             self.assertEqual(meta["fits"], pre.fits)
             self.assertEqual(meta["config"], pre.config)
+            self.assertEqual(meta["rejections"], [[50.0, 53.0]])
             self.assertNotIn(b"\r", meta_bytes)
             self.assertNotIn("root", meta)
 
