@@ -274,7 +274,11 @@ preprocess again under a new derivative name.
   `two_level_fit` take `progress=`, a function called as
   `progress(done, total, recording)` after each recording, for a window
   that shows the progress; `extract_erts` shows its `tqdm` bar only
-  without it.
+  without it. With `Shrink(penalty="cv")` the penalty search that follows
+  the recordings calls it after each of its fits, with the string
+  `"penalty search"` in place of the recording and a total that counts
+  every round (`pooling.choose_lambdas` takes `progress=`): its time
+  grows with about the fourth power of the number of event types.
 - `build_templates` and `fit_templates` of `behapy.events` are
   `build_templates` and `fit_event_scales` of `behapy.templates`, whose
   solver functions are under `behapy.templates.solvers` and
@@ -469,7 +473,8 @@ preprocess again under a new derivative name.
   stands out in the panels to its right. Under them, the events placed
   and skipped, the scales and their distribution, and what the fit
   used. The forms of the runs fold away to give the views the width. A run takes
-  place in a worker process, with progress and cancel. The data, the
+  place in a worker process, with progress, the time left at its pace so
+  far, and cancel. The data, the
   events and the saved analyses are panes one above the other on the
   left; each tab of results on the right has the form of its run beside
   the view.

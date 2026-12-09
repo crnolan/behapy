@@ -487,7 +487,7 @@ def _shrunk_templates(
                 "give a shorter block_s or the penalties"
             )
         penalties, cv_error, _ = _pl.choose_lambdas(
-            _pl.BlockCV(blocks, int(folds), types=types), tree
+            _pl.BlockCV(blocks, int(folds), types=types), tree, progress=progress
         )
     Ap, bp, _, a, n, sy = _pl.profile_intercept(stats.A, stats.b, stats.yy)
     col_type = np.repeat(np.arange(len(types)), stats.n_coef)
@@ -619,8 +619,11 @@ def build_templates(
             It is called as the statistics of the recordings are
             accumulated. With ``Shrink`` they are accumulated once per
             time block, so ``done`` and ``total`` count recordings times
-            blocks (twice over when a type is left out), and the choice
-            of the penalties (``penalty="cv"``) comes after the last call.
+            blocks (twice over when a type is left out). The choice of
+            the penalties (``penalty="cv"``) comes next, and calls it
+            after each of its held-out errors with ``recording`` the
+            string ``"penalty search"``: a count of its own, of at most
+            ``total`` (``pooling.choose_lambdas``).
 
     Returns:
         TemplateFit. Its ``templates`` is the Series of the templates.

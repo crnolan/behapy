@@ -160,6 +160,25 @@ def test_mixed_inf_and_zero_with_empty_columns():
         assert np.max(np.abs(sol.beta[r] - ref)) < 1e-6 * np.abs(x).max()
 
 
+def test_inverse_of_empty_rows_is_the_pseudo_inverse():
+    """Rows of zeros (event types that a recording has no event of, without a penalty) keep the
+    inverse of the stack on its Cholesky path, and give the pseudo-inverse."""
+    from unittest import mock
+
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((3, 6, 9))
+    M = X @ np.swapaxes(X, -1, -2)
+    M[0][2, :] = 0
+    M[0][:, 2] = 0
+    M[2][[1, 4], :] = 0
+    M[2][:, [1, 4]] = 0
+    with mock.patch.object(np.linalg, "pinv", side_effect=AssertionError("pinv")):
+        inv = PL._inv_psd(M)
+    for i in range(3):
+        np.testing.assert_allclose(inv[i], np.linalg.pinv(M[i], hermitian=True), rtol=1e-9, atol=1e-12)
+    assert np.all(inv[0][2] == 0) and np.all(inv[2][:, [1, 4]] == 0)
+
+
 def test_cv_heldout_rss_matches_residuals(cohort):
     data, ev, bs = cohort
     cv = PL.BlockCV(bs, n_folds=2)

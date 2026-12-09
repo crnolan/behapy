@@ -38,6 +38,7 @@ import behapy  # noqa: E402
 from behapy import fp  # noqa: E402
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId  # noqa: E402
 from behapy.desktop import main  # noqa: E402
+from behapy.desktop import analysis as analysis_module  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
 from behapy.desktop.recipe_forms import (  # noqa: E402
@@ -725,6 +726,26 @@ def test_the_event_types_left_out(analysis, tmp_path):
     items()["llp"].setCheckState(0, checked)
     assert w.events_recipe() == type(EVENTS)(STEPS)
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
+
+
+def test_the_time_left_of_a_run(analysis, tmp_path, monkeypatch):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    clock = [100.0]
+    monkeypatch.setattr(analysis_module.time, "monotonic", lambda: clock[0])
+    rec = ("s1", "a", "t", "1", "RDMS")
+    # nothing for the first 10 s of a count
+    assert w._time_left(1, 40, rec) == ""
+    clock[0] = 105.0
+    assert w._time_left(2, 40, rec) == ""
+    # then the rest at the pace so far: 10 done in 30 s, 29 left
+    clock[0] = 130.0
+    assert w._time_left(11, 40, rec) == ", about 1 min left"
+    # the penalty search is a count of its own
+    assert w._time_left(1, 573, "penalty search") == ""
+    clock[0] = 130.0 + 20 * 25.0
+    assert w._time_left(21, 573, "penalty search") == ", about 3 h 50 min left"
+    assert analysis_module._duration(20) == "under a minute"
 
 
 def test_the_recordings_left_out(analysis, tmp_path):

@@ -1405,6 +1405,27 @@ class ProgressTests(unittest.TestCase):
         plain = build_templates(self.data, self.events, WINDOW, fs=FS, pooling=pooling)
         pd.testing.assert_series_equal(fit.templates, plain.templates, check_exact=True)
 
+    def test_shrink_counts_the_fits_of_the_penalty_search(self):
+        pooling = Shrink(("subject",), penalty="cv", block_s=300.0, folds=2)
+        fit, calls = self._with_calls(
+            lambda progress: build_templates(
+                self.data, self.events, WINDOW, fs=FS, pooling=pooling, progress=progress
+            )
+        )
+        # the statistics of the recordings in each block, then the search
+        self.assertEqual(
+            calls[:8], [(i + 1, 8, key) for i, key in enumerate(self.keys + self.keys)]
+        )
+        search = calls[8:]
+        edges, types = 2, len(fit.event_types)
+        total = 1 + 2 * edges * types * len(PL.DEFAULT_GRID)
+        self.assertEqual(search, [(i + 1, total, "penalty search") for i in range(len(search))])
+        # one round at least, two at most
+        self.assertGreaterEqual(len(search), 1 + edges * types * len(PL.DEFAULT_GRID))
+        plain = build_templates(self.data, self.events, WINDOW, fs=FS, pooling=pooling)
+        pd.testing.assert_series_equal(fit.templates, plain.templates, check_exact=True)
+        self.assertEqual(fit.penalties, plain.penalties)
+
     def test_fit_event_scales_and_two_level_fit(self):
         fit = _rec(self.data, self.events)
         scales, calls = self._with_calls(

@@ -346,7 +346,10 @@ gets, that of the project with its settings in it.
   returns a `TemplateFit`; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
   chosen by cross-validation, which also returns the templates of the
-  groups it shrinks towards). `fit_event_scales` fits one scale per
+  groups it shrinks towards; the search for the penalties fits the model
+  up to a few hundred times, and its time grows with about the fourth
+  power of the number of event types, so leave out the types that you do
+  not model). `fit_event_scales` fits one scale per
   event on the template of its type, zero or above unless
   `non_negative=False`, and `two_level_fit` does both and returns a
   `TwoLevelFit`.

@@ -19,6 +19,7 @@ changed since, and one can be opened again.
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, replace
 
@@ -113,6 +114,16 @@ def _windows(recipe, types: list) -> dict | None:
     return {name: tuple(window) for name in fitted}
 
 
+def _duration(seconds: float) -> str:
+    """A time to wait, to the minute: "under a minute", "4 min", "2 h 5 min"."""
+    minutes = round(seconds / 60)
+    if minutes < 1:
+        return "under a minute"
+    if minutes < 60:
+        return f"{minutes} min"
+    return f"{minutes // 60} h {minutes % 60} min"
+
+
 def _n(n: int, word: str) -> str:
     """A number of things: 1 recording, 2 recordings."""
     return f"{n} {word}{'' if n == 1 else 's'}"
@@ -176,6 +187,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._own_pool = pool is None
         self.pool = JobPool(1) if pool is None else pool
         self.job = None
+        # (the count, its start, done at its start) of the pace of a run
+        self._pace = None
         # what the views show: recipe, tables, the result of a run (None
         # for a saved analysis), the derivative, and the saved name
         self.shown: dict | None = None
@@ -938,10 +951,26 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         job = self.pool.submit(recipe.run, derivative, progress=PROGRESS)
         job.label = f"{recipe.title} in {derivative.name}"
         self.job = (job, recipe, derivative)
+        self._pace = None
         self.progress.setRange(0, 0)
         self._message(f"{recipe.title}: starting in a worker process…")
         self._update_actions()
         return True
+
+    def _time_left(self, done: int, total: int, item) -> str:
+        """", about 5 min left": the time the rest of the count takes at
+        its pace so far; "" for the first 10 s of a count. A count starts
+        again when its total or the kind of its items changes."""
+        now = time.monotonic()
+        count = (total, isinstance(item, str))
+        if self._pace is None or self._pace[0] != count or done < self._pace[2]:
+            self._pace = (count, now, done)
+            return ""
+        _, start, first = self._pace
+        elapsed = now - start
+        if elapsed < 10 or done <= first:
+            return ""
+        return f", about {_duration(elapsed / (done - first) * (total - done))} left"
 
     def cancel(self) -> None:
         """Stop the run, if any."""
@@ -958,7 +987,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             done, total, item = job.progress
             self.progress.setRange(0, max(total, 1))
             self.progress.setValue(done)
-            self._message(f"{recipe.title}: {done} of {total}, {item}")
+            left = self._time_left(done, total, item)
+            if isinstance(item, str):
+                # a stage after the recordings, such as the penalty search
+                # of a shrinkage fit, which may end before its total
+                left = left.replace("about", "up to about")
+                self._message(f"{recipe.title}: {item}, {done} of at most {total}{left}")
+            else:
+                self._message(f"{recipe.title}: {done} of {total}, {item}{left}")
         if not job.finished:
             return
         self.job = None
