@@ -611,6 +611,8 @@ def test_the_forms_give_the_recipes_back(analysis, tmp_path):
         if not hasattr(recipe, "signal"):
             continue
         w.steps = list(recipe.events.steps)
+        w.excluded_types = set(recipe.events.exclude_types)
+        w.set_excluded_levels(recipe.events.levels())
         w.quantity_box.setCurrentText(recipe.quantity)
         kind = "templates" if isinstance(recipe, TemplateRecipe) else "erts"
         (w.template_form if kind == "templates" else w.ert_form).set_recipe(recipe)
@@ -671,29 +673,34 @@ def test_the_event_types_left_out(analysis, tmp_path):
     counts = raw.value_counts()
     types = sorted(set(raw))
     assert w.raw_types() == types
+    group = w.tree_group("event_id")
 
     def items() -> dict:
-        return {
-            w.type_list.item(i).data(role): w.type_list.item(i)
-            for i in range(w.type_list.count())
-        }
+        # the tree is made again when the types left out are set
+        group = w.tree_group("event_id")
+        return {group.child(i).data(0, role): group.child(i) for i in range(group.childCount())}
 
     # the types of the events files, each with its number of events, all kept
+    assert w.include_tree.topLevelItem(0) is group and group.isExpanded()
+    assert group.text(0) == f"Event types ({len(types)})"
     assert list(items()) == types
-    assert [item.text() for item in items().values()] == [f"{n}  ({counts[n]})" for n in types]
-    assert all(item.checkState() == checked for item in items().values())
+    assert [item.text(0) for item in items().values()] == [f"{n}  ({counts[n]} events)" for n in types]
+    assert all(item.checkState(0) == checked for item in items().values())
+    assert group.checkState(0) == checked
     assert w.events_recipe() == type(EVENTS)()
-    # None and All
-    w.set_excluded_types(w.raw_types())
-    assert all(item.checkState() == unchecked for item in items().values())
+    # the box of the group unchecks all of them, and checks them again
+    group.setCheckState(0, unchecked)
+    assert all(item.checkState(0) == unchecked for item in items().values())
+    assert w.excluded_types == set(types)
     assert w.events_message.text().startswith("0 events")
-    w.set_excluded_types(())
+    group.setCheckState(0, checked)
     assert w.excluded_types == set()
     for step in STEPS:
         w.add_step(step)
     # unchecked: its events are left out before the steps
-    items()["llp"].setCheckState(unchecked)
+    items()["llp"].setCheckState(0, unchecked)
     assert w.excluded_types == {"llp"}
+    assert group.checkState(0) == QtCore.Qt.CheckState.PartiallyChecked
     recipe = w.events_recipe()
     assert recipe == type(EVENTS)(STEPS, exclude_types=["llp"])
     events = recipe.run(pre)
@@ -715,9 +722,59 @@ def test_the_event_types_left_out(analysis, tmp_path):
     w.set_excluded_types({"llp", "gone"})
     assert w.events_recipe().exclude_types == ("llp",)
     # checked again
-    items()["llp"].setCheckState(checked)
+    items()["llp"].setCheckState(0, checked)
     assert w.events_recipe() == type(EVENTS)(STEPS)
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
+
+
+def test_the_recordings_left_out(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    role = QtCore.Qt.ItemDataRole.UserRole
+    unchecked = QtCore.Qt.CheckState.Unchecked
+    for step in STEPS:
+        w.add_step(step)
+    # the names with more than one value, each value with its recordings
+    assert w.level_values() == {"subject": ["s1", "s2"], "label": ["LDMS", "RDMS"]}
+    assert w.tree_group("session") is None
+    subjects = w.tree_group("subject")
+    assert subjects.text(0) == "subject (2)" and not subjects.isExpanded()
+    assert [subjects.child(i).text(0) for i in range(2)] == ["s1  (1 recording)", "s2  (1 recording)"]
+    # one left out: its events and its data
+    assert subjects.child(1).data(0, role) == "s2"
+    subjects.child(1).setCheckState(0, unchecked)
+    assert w.excluded_levels == {"subject": {"s2"}}
+    recipe = w.events_recipe()
+    assert recipe == type(EVENTS)(STEPS, exclude_levels={"subject": "s2"})
+    assert "1 recordings of 'sig' at 10 Hz" in w.data_message.text() or (
+        "1 recording" in w.data_message.text()
+    )
+    assert "(1 left out under Events)" in w.data_message.text()
+    events = recipe.run(pre)
+    assert set(events.index.get_level_values("subject")) == {"s1"}
+    assert w.events_message.text().endswith(" 1 recording left out.")
+    pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(events))
+    view = w.recording_view
+    assert [view.recording.itemData(i) for i in range(view.recording.count())] == [REC]
+    job = _run(w, "erts")
+    assert job.state is JobState.DONE
+    erts = w.shown["tables"]["erts"]
+    assert set(erts.index.get_level_values("subject")) == {"s1"}
+    pd.testing.assert_frame_equal(erts, w.recipe("erts").run(pre), check_exact=True)
+    # every recording left out
+    w.set_excluded_levels({"label": ["LDMS", "RDMS"]})
+    assert "No recording that is kept" in w.data_message.text()
+    assert not w.run("erts")
+    # saved with the analysis, and opened again with it
+    saved = dataclasses.replace(w.recipe("erts"), events=recipe)
+    saved.save_analysis(pre, saved.run(pre), "without-s2")
+    w.set_excluded_levels({})
+    assert w.events_recipe().exclude_levels == ()
+    assert w.open_analysis("without-s2")
+    assert w.excluded_levels == {"subject": {"s2"}}
+    assert subjects is not w.tree_group("subject")
+    assert w.tree_group("subject").child(1).checkState(0) == unchecked
+    assert w.recipe("erts") == saved
 
 
 def test_recordings_of_different_methods(analysis, tmp_path):
@@ -789,9 +846,10 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     assert other.open_analysis("ana")
     assert other.recipe("erts") == recipe
     assert other.excluded_types == {"rlp"}
-    assert other.type_list.findItems("rlp", QtCore.Qt.MatchFlag.MatchStartsWith)[0].checkState() == (
-        QtCore.Qt.CheckState.Unchecked
-    )
+    group = other.tree_group("event_id")
+    states = {group.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole): group.child(i).checkState(0)
+              for i in range(group.childCount())}
+    assert states["rlp"] == QtCore.Qt.CheckState.Unchecked and states["llp"] == QtCore.Qt.CheckState.Checked
     pd.testing.assert_frame_equal(other.shown["tables"]["erts"], expected, check_exact=True)
     assert "the saved analysis 'ana'" in other.shown_label.text()
     assert sorted(other.ert_view.mean_curves) == ["REWmag", "pel"]

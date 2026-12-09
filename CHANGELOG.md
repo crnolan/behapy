@@ -206,6 +206,9 @@ preprocess again under a new derivative name.
   `Dataset.derivative` a `Derivative`: `der.dff(signal)` and
   `der.z(signal)` in place of a selection from `dff`, `der.recordings`
   with one row per recording and signal, `der.fs(signal)`, `der.events`.
+  `der.without(subject="s3", task=["a", "b"])` is the derivative without
+  the recordings that have one of those values, and without their
+  events.
 - The stored columns are `(signal, quantity)`, where they were
   `(signal, channel, quantity)`. The dF/F of every method is `dff`: the
   joint fit and `debleach` stored it as `g_est`. `raw_fit` of the signal
@@ -371,7 +374,9 @@ preprocess again under a new derivative name.
   progress (`PROGRESS` stands for the callback), keeps their log records
   and warnings per job, and cancels a job by ending its worker.
 - `EventsRecipe` (steps `Relabel`, `FindEvents`, `SelectTypes`, after
-  leaving out the events of the types in `exclude_types`),
+  leaving out the recordings of the values in `exclude_levels`, with
+  their events and data, and the events of the types in
+  `exclude_types`),
   `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
   writes a script that gives the same tables to the last bit.
@@ -445,9 +450,12 @@ preprocess again under a new derivative name.
   derivative: the data (the derivative, the signal, dF/F or z, and the
   error of `Derivative.dff` when the recordings were normalised with
   different methods, with the choice to analyse them together); the
-  event types of the events files with their numbers of events, each
-  checked to keep it or unchecked to leave its events out before the
-  steps; the
+  event types of the events files with their numbers of events, and the
+  values of each recording level that has more than one (subject,
+  session, task, run, label) with their numbers of recordings, in one
+  tree, each checked to keep it or unchecked to leave it out before the
+  steps: a type with its events, a value with its recordings, their
+  events and their data; the
   events recipe, its steps made in forms and the events per recording
   and type after them (a step that fails says why); the event-related
   traces, shown as the mean and standard error per type, as a heat map

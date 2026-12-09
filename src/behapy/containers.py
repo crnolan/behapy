@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
@@ -353,6 +354,53 @@ class Derivative:
         errors are those of ``dff``; the Series is named ``z``.
         """
         return self._series(signal, mixed_methods, "z")
+
+    def without(self, **levels) -> "Derivative":
+        """The derivative without some of its recordings.
+
+        Args:
+            levels: For any of the five names of a recording, one value
+                or several, as in ``without(subject="s3", task=["a",
+                "b"])``. A recording that has one of them is left out,
+                with its events.
+
+        Returns:
+            A Derivative of the same project and name that holds the
+            other recordings and their events. A value that no recording
+            has leaves out nothing. ``Dataset.derivative`` with filters
+            keeps recordings by their names; this leaves them out.
+
+        Raises:
+            TypeError: For a name that is not one of the five, or a value
+                that is not a string.
+        """
+        from .dataset import RecordingId
+
+        unknown = [name for name in levels if name not in RecordingId.LEVELS]
+        if unknown:
+            raise TypeError(
+                f"Unknown name(s) {', '.join(map(repr, unknown))}; recordings are "
+                f"named by {', '.join(RecordingId.LEVELS)}."
+            )
+        values = {
+            name: (value,) if isinstance(value, str) else tuple(value)
+            for name, value in levels.items()
+        }
+        for name, given in values.items():
+            if not all(isinstance(v, str) for v in given):
+                raise TypeError(f"The values of {name} must be strings, not {levels[name]!r}.")
+
+        def kept(index: pd.MultiIndex) -> np.ndarray:
+            keep = np.ones(len(index), dtype=bool)
+            for name, given in values.items():
+                keep &= ~index.get_level_values(name).isin(given)
+            return keep
+
+        return replace(
+            self,
+            recordings=self.recordings.loc[kept(self.recordings.index)],
+            events=self.events.loc[kept(self.events.index)],
+        )
 
     def __repr__(self):
         n = len(self.recordings.index.droplevel("signal").unique())

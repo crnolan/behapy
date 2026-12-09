@@ -7,9 +7,10 @@ calls with the same arguments, importing only behapy, numpy and pandas,
 so that what the app computes can be computed again without it, to the
 last bit.
 
-- ``EventsRecipe``: the events of the derivative, without the event
-  types it leaves out (``exclude_types``), changed by its steps in
-  order: ``Relabel`` (rename event types by the value of a recording
+- ``EventsRecipe``: the events of the derivative, without the
+  recordings it leaves out (``exclude_levels``, which the other recipes
+  leave out of their data too) and the event types it leaves out
+  (``exclude_types``), changed by its steps in order: ``Relabel`` (rename event types by the value of a recording
   level, as ``examples/analyse.py`` does by recording site),
   ``FindEvents`` (``behapy.events.find_events``) and ``SelectTypes``.
 - ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
@@ -136,6 +137,28 @@ def _names(value, name: str) -> tuple:
     if not all(isinstance(n, str) for n in names):
         raise TypeError(f"{name} must be names of event types, not {value!r}.")
     return names
+
+
+def _level_pairs(value) -> tuple:
+    """Recordings left out, as sorted (name, value) pairs."""
+    if isinstance(value, dict):
+        value = [
+            (name, v) for name, given in value.items()
+            for v in ((given,) if isinstance(given, str) else given)
+        ]
+    pairs = []
+    for pair in value:
+        if not (isinstance(pair, (tuple, list)) and len(pair) == 2):
+            raise TypeError(f"exclude_levels must be (name, value) pairs, not {value!r}.")
+        name, v = pair
+        if name not in RecordingId.LEVELS:
+            raise TypeError(
+                f"{name!r} is not a name of a recording; they are {', '.join(RecordingId.LEVELS)}."
+            )
+        if not isinstance(v, str):
+            raise TypeError(f"The value of {name} left out must be a string, not {v!r}.")
+        pairs.append((name, v))
+    return tuple(sorted(set(pairs)))
 
 
 def _set(obj, **values):
@@ -439,10 +462,18 @@ class EventsRecipe(_Script):
         exclude_types: Event types of the events files whose events are
             left out before the steps, sorted. A name that the events do
             not hold leaves out nothing.
+        exclude_levels: The recordings left out, by the values of their
+            names: ``(name, value)`` pairs, sorted, such as
+            ``(("subject", "s3"),)``; a dict of a name to one value or
+            several is taken too. A recording that has one of them is
+            left out: its events here, and its data in the ``ErtRecipe``
+            or ``TemplateRecipe`` that has these events
+            (``Derivative.without``).
     """
 
     steps: tuple = ()
     exclude_types: tuple = ()
+    exclude_levels: tuple = ()
 
     def __post_init__(self):
         steps = tuple(self.steps)
@@ -450,14 +481,29 @@ class EventsRecipe(_Script):
             if not isinstance(step, STEPS):
                 raise TypeError(f"A step of an events recipe is one of {[s.__name__ for s in STEPS]}, not {step!r}.")
         excluded = tuple(sorted(set(_names(self.exclude_types, "exclude_types"))))
-        _set(self, steps=steps, exclude_types=excluded)
+        _set(self, steps=steps, exclude_types=excluded,
+             exclude_levels=_level_pairs(self.exclude_levels))
+
+    def levels(self) -> dict:
+        """``exclude_levels`` as the arguments of ``Derivative.without``."""
+        out = {}
+        for name, value in self.exclude_levels:
+            out.setdefault(name, []).append(value)
+        return out
+
+    def kept(self, derivative: Derivative) -> Derivative:
+        """The derivative without the recordings left out."""
+        return derivative.without(**self.levels()) if self.exclude_levels else derivative
 
     @property
     def title(self) -> str:
         return "The events of the events recipe"
 
     def apply(self, events: pd.DataFrame) -> pd.DataFrame:
-        """The events without the types left out, after each step in turn."""
+        """The events without the recordings and the types left out, after
+        each step in turn."""
+        for name, value in self.exclude_levels:
+            events = events.loc[events.index.get_level_values(name) != value]
         if self.exclude_types:
             events = events.loc[~events.index.get_level_values("event_id").isin(self.exclude_types)]
         for step in self.steps:
@@ -477,7 +523,11 @@ class EventsRecipe(_Script):
         return {}
 
     def _lines(self) -> list:
-        lines = ["events = pre.events"]
+        lines = []
+        if self.exclude_levels:
+            arguments = ", ".join(f"{name}={_literal(tuple(values))}" for name, values in self.levels().items())
+            lines += ["# the recordings left out, with their events", f"pre = pre.without({arguments})"]
+        lines += ["events = pre.events"]
         if self.exclude_types:
             lines += [
                 "# the event types left out",
@@ -567,6 +617,8 @@ class ErtRecipe(_Script):
             derivative: The derivative.
             progress: As in ``extract_erts``.
         """
+        # without the recordings that the events recipe leaves out
+        derivative = self.events.kept(derivative)
         data = _data(derivative, self.signal, self.quantity, self.mixed_methods)
         events = self.events.run(derivative)
         return extract_erts(
@@ -673,6 +725,8 @@ class TemplateRecipe(_Script):
             derivative: The derivative.
             progress: As in ``two_level_fit``.
         """
+        # without the recordings that the events recipe leaves out
+        derivative = self.events.kept(derivative)
         data = _data(derivative, self.signal, self.quantity, self.mixed_methods)
         fs = derivative.fs(self.signal)
         events = self.events.run(derivative)

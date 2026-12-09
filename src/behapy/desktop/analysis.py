@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import astuple
+from dataclasses import astuple, replace
 
 import numpy as np
 import pandas as pd
@@ -113,6 +113,23 @@ def _windows(recipe, types: list) -> dict | None:
     return {name: tuple(window) for name in fitted}
 
 
+def _n(n: int, word: str) -> str:
+    """A number of things: 1 recording, 2 recordings."""
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _group_state(group: QtWidgets.QTreeWidgetItem) -> None:
+    """Check a group of the tree when all of it is checked, partly when some is."""
+    states = {group.child(i).checkState(0) for i in range(group.childCount())}
+    if states <= {QtCore.Qt.CheckState.Checked}:
+        state = QtCore.Qt.CheckState.Checked
+    elif QtCore.Qt.CheckState.Checked in states:
+        state = QtCore.Qt.CheckState.PartiallyChecked
+    else:
+        state = QtCore.Qt.CheckState.Unchecked
+    group.setCheckState(0, state)
+
+
 def _fit_info(fit) -> dict:
     """What a ``TemplateFit`` holds besides its tables."""
     info = {
@@ -152,8 +169,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.dataset: Dataset | None = None
         self.derivative = None
         self.steps: list = []
-        # the event types of the events files whose events are left out
+        # the event types of the events files whose events are left out,
+        # and the values of the names of the recordings left out, by name
         self.excluded_types: set = set()
+        self.excluded_levels: dict = {}
         self._own_pool = pool is None
         self.pool = JobPool(1) if pool is None else pool
         self.job = None
@@ -365,26 +384,22 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
         label = QtWidgets.QLabel(
-            "The event types of the events files, with their number of events. "
-            "Uncheck one to leave its events out of the analysis."
+            "What the analysis takes: the event types of the events files, and the "
+            "recordings by their names. Uncheck one to leave it out; a recording left "
+            "out goes with its events and its data."
         )
         label.setWordWrap(True)
         layout.addWidget(label)
-        self.type_list = QtWidgets.QListWidget()
-        self.type_list.setToolTip("The event types as the events files name them, before the steps")
-        self.type_list.itemChanged.connect(self._type_checked)
-        layout.addWidget(self.type_list, 1)
-        row = QtWidgets.QHBoxLayout()
-        for text, checked in (("All", True), ("None", False)):
-            button = QtWidgets.QPushButton(text)
-            button.clicked.connect(
-                lambda _=False, checked=checked: self.set_excluded_types(
-                    () if checked else self.raw_types()
-                )
-            )
-            row.addWidget(button)
-        row.addStretch(1)
-        layout.addLayout(row)
+        self.include_tree = QtWidgets.QTreeWidget()
+        self.include_tree.setHeaderHidden(True)
+        self.include_tree.setToolTip(
+            "The event types as the events files name them, before the steps, and the "
+            "values of the names of the recordings. A check box of a group checks or "
+            "unchecks all of it."
+        )
+        self.include_tree.itemChanged.connect(self._include_changed)
+        # the tree takes most of the room that the pane is given
+        layout.addWidget(self.include_tree, 2)
         label = QtWidgets.QLabel("The events kept go through these steps in order.")
         label.setWordWrap(True)
         layout.addWidget(label)
@@ -512,6 +527,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"behapy: event extraction {self.dataset.root}")
         self.steps = []
         self.excluded_types = set()
+        self.excluded_levels = {}
         self._show(None)
         self.refresh()
         logger.info(f"Opened the project {self.dataset.root} for event extraction.")
@@ -565,16 +581,15 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self.signal_box.setCurrentText(signal)
             self.recordings_model.set_frame(self.derivative.recordings)
             self.recordings_table.resizeColumnsToContents()
-            keys = dict.fromkeys(key[:5] for key in self.derivative.recordings.index)
-            self.recording_view.set_recordings([RecordingId(*key) for key in keys])
+            self._show_recordings()
         else:
             self.recordings_model.set_frame(None)
             self.recording_view.set_recordings([])
             if self.dataset is not None and not name:
                 self._data_error("The project has no derivative of preprocessed recordings.")
         self.signal_box.blockSignals(False)
+        self._fill_tree()
         self.check_data()
-        self._fill_types()
         self.update_events()
 
     def _data_changed(self) -> None:
@@ -604,19 +619,26 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if not signal:
             self._data_error("The derivative has no signal.")
             return False
-        rows = self.derivative.recordings.xs(signal, level="signal")
+        # the recordings that the Events pane keeps
+        derivative = self.kept_derivative()
+        n_out = self._n_recordings(self.derivative) - self._n_recordings(derivative)
+        out = f" ({n_out} left out under Events)" if n_out else ""
+        if signal not in derivative.signals:
+            self._data_error(f"No recording that is kept has the signal {signal!r}{out}.")
+            return False
+        rows = derivative.recordings.xs(signal, level="signal")
         problems = []
         methods = sorted(set(rows["method"]))
         if len(methods) > 1 and self.mixed_methods() == "raise":
             try:
                 # it checks the methods before it reads any recording
-                self.derivative.dff(signal, mixed_methods="raise")
+                derivative.dff(signal, mixed_methods="raise")
             except ValueError as e:
                 problems.append(
                     f"{e} Tick the box above to analyse them together."
                 )
         try:
-            fs = self.derivative.fs(signal)
+            fs = derivative.fs(signal)
         except ValueError as e:
             problems.append(str(e))
             fs = None
@@ -626,19 +648,56 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.data_message.setStyleSheet("")
         self.data_message.setText(
             f"{len(rows)} recordings of {signal!r} at {fs:g} Hz, normalised with "
-            f"{', '.join(methods)}."
+            f"{', '.join(methods)}{out}."
         )
         return True
+
+    @staticmethod
+    def _n_recordings(derivative) -> int:
+        return len(derivative.recordings.index.droplevel("signal").unique())
+
+    def _show_recordings(self) -> None:
+        """List the recordings kept under the trace."""
+        derivative = self.kept_derivative()
+        keys = [] if derivative is None else dict.fromkeys(key[:5] for key in derivative.recordings.index)
+        self.recording_view.set_recordings([RecordingId(*key) for key in keys])
 
     # ------------------------------------------------------------------
     # The events recipe
 
     def events_recipe(self) -> EventsRecipe:
-        """The steps, and the event types left out that the events hold."""
-        excluded = self.excluded_types
+        """The steps, and the event types and the recordings left out that
+        the derivative holds."""
+        types, levels = self.excluded_types, self.excluded_levels
         if self.derivative is not None:
-            excluded = excluded & set(self.raw_types())
-        return EventsRecipe(self.steps, exclude_types=excluded)
+            types = types & set(self.raw_types())
+            held = self._all_values()
+            levels = {name: values & held.get(name, set()) for name, values in levels.items()}
+        return EventsRecipe(
+            self.steps, exclude_types=types,
+            exclude_levels={name: sorted(values) for name, values in levels.items() if values},
+        )
+
+    def kept_derivative(self):
+        """The derivative without the recordings left out, or None."""
+        if self.derivative is None:
+            return None
+        return self.events_recipe().kept(self.derivative)
+
+    def _recording_index(self) -> pd.MultiIndex:
+        return self.derivative.recordings.index.droplevel("signal").unique()
+
+    def _all_values(self) -> dict:
+        index = self._recording_index()
+        return {name: set(index.get_level_values(name)) for name in RecordingId.LEVELS}
+
+    def level_values(self) -> dict:
+        """The values of each name of the recordings of the derivative that
+        has more than one, sorted: those that can be left out."""
+        if self.derivative is None:
+            return {}
+        values = {name: sorted(v) for name, v in self._all_values().items()}
+        return {name: v for name, v in values.items() if len(v) > 1}
 
     def raw_types(self) -> list:
         """The event types of the events files of the derivative, sorted."""
@@ -646,47 +705,113 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             return []
         return sorted(set(self.derivative.events.index.get_level_values("event_id")))
 
-    def _fill_types(self) -> None:
-        """List the event types of the derivative, checked unless left out."""
-        self.type_list.blockSignals(True)
-        self.type_list.clear()
+    def _fill_tree(self) -> None:
+        """List the event types and the names of the recordings, each value
+        checked unless it is left out."""
+        tree = self.include_tree
+        tree.blockSignals(True)
+        tree.clear()
         if self.derivative is not None:
             counts = self.derivative.events.index.get_level_values("event_id").value_counts()
-            for name in self.raw_types():
-                item = QtWidgets.QListWidgetItem(f"{name}  ({counts[name]})")
-                item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
-                item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(
-                    QtCore.Qt.CheckState.Unchecked
-                    if name in self.excluded_types
-                    else QtCore.Qt.CheckState.Checked
+            types = self.raw_types()
+            group = self._add_group(
+                "event_id", f"Event types ({len(types)})",
+                [(name, f"{name}  ({_n(counts[name], 'event')})") for name in types],
+                self.excluded_types,
+            )
+            group.setExpanded(True)
+            index = self._recording_index()
+            for name, values in self.level_values().items():
+                n = index.get_level_values(name).value_counts()
+                self._add_group(
+                    name, f"{name} ({len(values)})",
+                    [(value, f"{value}  ({_n(n[value], 'recording')})") for value in values],
+                    self.excluded_levels.get(name, set()),
                 )
-                self.type_list.addItem(item)
-        self.type_list.blockSignals(False)
+        tree.blockSignals(False)
 
-    def _type_checked(self, item: QtWidgets.QListWidgetItem) -> None:
-        name = item.data(QtCore.Qt.ItemDataRole.UserRole)
-        if item.checkState() == QtCore.Qt.CheckState.Checked:
-            self.excluded_types.discard(name)
+    def _add_group(self, key: str, text: str, values: list, excluded: set):
+        group = QtWidgets.QTreeWidgetItem(self.include_tree, [text])
+        group.setData(0, QtCore.Qt.ItemDataRole.UserRole, key)
+        group.setFlags(group.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+        for value, label in values:
+            item = QtWidgets.QTreeWidgetItem(group, [label])
+            item.setData(0, QtCore.Qt.ItemDataRole.UserRole, value)
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                0, QtCore.Qt.CheckState.Unchecked if value in excluded else QtCore.Qt.CheckState.Checked
+            )
+        _group_state(group)
+        return group
+
+    def tree_group(self, key: str):
+        """The item of the tree of the event types (``"event_id"``) or of a
+        name of the recordings, or None."""
+        for i in range(self.include_tree.topLevelItemCount()):
+            item = self.include_tree.topLevelItem(i)
+            if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == key:
+                return item
+        return None
+
+    def _include_changed(self, item: QtWidgets.QTreeWidgetItem) -> None:
+        """A check box of the tree: a group checks or unchecks all of it."""
+        self.include_tree.blockSignals(True)
+        try:
+            group = item.parent()
+            if group is None:
+                state = item.checkState(0)
+                if state == QtCore.Qt.CheckState.PartiallyChecked:
+                    state = QtCore.Qt.CheckState.Checked
+                for i in range(item.childCount()):
+                    item.child(i).setCheckState(0, state)
+                group = item
+            _group_state(group)
+        finally:
+            self.include_tree.blockSignals(False)
+        key = group.data(0, QtCore.Qt.ItemDataRole.UserRole)
+        held = {group.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole) for i in range(group.childCount())}
+        out = {
+            group.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole)
+            for i in range(group.childCount())
+            if group.child(i).checkState(0) != QtCore.Qt.CheckState.Checked
+        }
+        # a value of another derivative stays left out
+        if key == "event_id":
+            self.excluded_types = (self.excluded_types - held) | out
+            self.update_events()
         else:
-            self.excluded_types.add(name)
+            self.excluded_levels[key] = (self.excluded_levels.get(key, set()) - held) | out
+            self._recordings_changed()
+
+    def _recordings_changed(self) -> None:
+        self._show_recordings()
+        self.check_data()
         self.update_events()
 
     def set_excluded_types(self, types) -> None:
         """Leave out the events of these types of the events files, and
         keep those of the others."""
         self.excluded_types = set(types)
-        self._fill_types()
+        self._fill_tree()
         self.update_events()
+
+    def set_excluded_levels(self, levels: dict) -> None:
+        """Leave out the recordings that have these values of their names
+        (a dict of a name to one value or several), with their events and
+        their data, and keep the others."""
+        self.excluded_levels = {
+            name: {values} if isinstance(values, str) else set(values)
+            for name, values in levels.items()
+        }
+        self._fill_tree()
+        self._recordings_changed()
 
     def _types_before(self, index: int) -> list:
         if self.derivative is None:
             return []
         try:
-            recipe = self.events_recipe()
-            events = EventsRecipe(self.steps[:index], exclude_types=recipe.exclude_types).run(
-                self.derivative
-            )
+            recipe = replace(self.events_recipe(), steps=tuple(self.steps[:index]))
+            events = recipe.run(self.derivative)
         except Exception:
             return []
         return sorted(set(events.index.get_level_values("event_id")))
@@ -705,8 +830,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.events_message.setText("")
             self.update_recording_view()
             return
-        excluded = self.events_recipe().exclude_types
-        events = EventsRecipe(exclude_types=excluded).apply(self.derivative.events)
+        recipe = self.events_recipe()
+        excluded = recipe.exclude_types
+        events = replace(recipe, steps=()).apply(self.derivative.events)
         for n, step in enumerate(self.steps, start=1):
             try:
                 events = step.apply(events)
@@ -721,9 +847,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self._events_now = events
             self.events_message.setStyleSheet("")
             left_out = f" ({', '.join(excluded)} left out)" if excluded else ""
+            n_out = self._n_recordings(self.derivative) - self._n_recordings(recipe.kept(self.derivative))
+            recordings = f" {_n(n_out, 'recording')} left out." if n_out else ""
             self.events_message.setText(
                 f"{len(events)} events of {events.index.get_level_values('event_id').nunique()} "
-                f"types{left_out}."
+                f"types{left_out}.{recordings}"
             )
         self.counts_model.set_frame(event_counts(events))
         self.counts_table.resizeColumnsToContents()
@@ -846,7 +974,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 "result": job.result,
                 "derivative": derivative,
                 "analysis": None,
-                "fs": derivative.fs(recipe.signal),
+                "fs": recipe.events.kept(derivative).fs(recipe.signal),
                 "info": _fit_info(job.result.fit) if isinstance(recipe, TemplateRecipe) else None,
             })
         self._update_actions()
@@ -1127,13 +1255,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.quantity_box.setCurrentText(recipe.quantity)
             self.mixed.setChecked(recipe.mixed_methods == "allow")
             self.steps = list(recipe.events.steps)
-            self.set_excluded_types(recipe.events.exclude_types)
+            self.excluded_types = set(recipe.events.exclude_types)
+            self.set_excluded_levels(recipe.events.levels())
             form = self.ert_form if isinstance(recipe, ErtRecipe) else self.template_form
             form.set_recipe(recipe)
         fs = None
         if derivative is not None and recipe is not None and hasattr(recipe, "signal"):
             try:
-                fs = derivative.fs(recipe.signal)
+                fs = recipe.events.kept(derivative).fs(recipe.signal)
             except (KeyError, ValueError):
                 fs = None
         self._show({

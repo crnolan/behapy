@@ -617,6 +617,10 @@ RECIPES = {
     # the latency of a magazine entry from the pellet before it, in bins
     # a raw type left out, before the steps
     "events_without_llp": EventsRecipe(STEPS, exclude_types=["llp", "nothing"]),
+    # a recording left out, with its data
+    "erts_without_s2": ErtRecipe(
+        "sig", (-1, 2), events=EventsRecipe(STEPS, exclude_levels={"subject": ["s2"]}),
+    ),
     "events_in_bins": EventsRecipe([
         FindEvents("mag", "pel", direction="backward", bins=(0, 1, 10), labels=("near", "far")),
         FindEvents("mag", "pel", direction="backward", bins=2, labels=("early", "late")),
@@ -711,6 +715,32 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(len(left_out), 0)
         with self.assertRaises(TypeError):
             EventsRecipe(exclude_types=[1])
+        # a recording left out: its events, and its data
+        recipe = RECIPES["erts_without_s2"]
+        self.assertEqual(recipe.events.exclude_levels, (("subject", "s2"),))
+        self.assertEqual(recipe.events.levels(), {"subject": ["s2"]})
+        self.assertEqual(recipe.events, EventsRecipe(STEPS, exclude_levels=[("subject", "s2")]))
+        both = EventsRecipe(exclude_levels={"task": "x", "subject": ("s2", "s1")})
+        self.assertEqual(both.exclude_levels, (("subject", "s1"), ("subject", "s2"), ("task", "x")))
+        self.assertEqual(both.levels(), {"subject": ["s1", "s2"], "task": ["x"]})
+        # a value that no recording has leaves out nothing
+        pd.testing.assert_frame_equal(
+            EventsRecipe(STEPS, exclude_levels={"task": "x"}).run(self.pre), EVENTS.run(self.pre),
+            check_exact=True,
+        )
+        without = self.pre.without(subject="s2")
+        pd.testing.assert_frame_equal(
+            recipe.events.run(self.pre), EVENTS.run(without), check_exact=True
+        )
+        erts = recipe.run(self.pre)
+        self.assertEqual(set(erts.index.get_level_values("subject")), {"s1"})
+        pd.testing.assert_frame_equal(
+            erts, ErtRecipe("sig", (-1, 2), events=EVENTS).run(without), check_exact=True
+        )
+        self.assertIn("pre = pre.without(subject=('s2',))", recipe.to_script(self.pre))
+        for bad in ([("colour", "x")], [("subject", 2)], ["subject"], {"subject": [None]}):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                EventsRecipe(exclude_levels=bad)
 
     def test_the_runs_are_the_calls_of_the_api(self):
         from behapy.events import extract_erts
@@ -802,7 +832,10 @@ class RecipeTests(unittest.TestCase):
                 "args": {
                     "signal": "sig", "window": [-1.0, 2.0], "method": None,
                     "baseline_window": None, "quantity": "dff", "mixed_methods": "raise",
-                    "events": {"type": "EventsRecipe", "args": {"steps": [], "exclude_types": []}},
+                    "events": {
+                        "type": "EventsRecipe",
+                        "args": {"steps": [], "exclude_types": [], "exclude_levels": []},
+                    },
                 },
             },
         )

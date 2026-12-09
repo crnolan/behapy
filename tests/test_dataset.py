@@ -1117,6 +1117,33 @@ class LoadPreprocessedTests(unittest.TestCase):
             # the other recording loads
             self.assertEqual(dataset.load_preprocessed(other, "dff").id, other)
 
+    def test_a_derivative_without_some_recordings(self):
+        recs = [REC, RecordingId("s2", "a", "t", "1", "L"), RecordingId("s3", "b", "t", "1", "L")]
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, recs)
+            for rec in recs:
+                dataset.preprocess(rec, "dff")
+                _write_events(root, rec)
+            der = dataset.derivative("dff")
+            without = der.without(subject="s2", session=["b", "nothing"])
+            self.assertIsInstance(without, Derivative)
+            self.assertIs(without.dataset, dataset)
+            self.assertEqual(without.name, "dff")
+            # the recordings and the events of the others, as a filter keeps them
+            kept = dataset.derivative("dff", subject="s1")
+            pd.testing.assert_frame_equal(without.recordings, kept.recordings)
+            pd.testing.assert_frame_equal(without.events, kept.events)
+            pd.testing.assert_series_equal(without.dff("sig"), kept.dff("sig"))
+            # the derivative itself is as it was
+            self.assertEqual(len(der.recordings), 3)
+            # nothing left out, and every one
+            pd.testing.assert_frame_equal(der.without(task="x").recordings, der.recordings)
+            self.assertEqual(len(der.without(task="t").recordings), 0)
+            self.assertEqual(len(der.without(task="t").events), 0)
+            for bad in ({"colour": "x"}, {"subject": 1}, {"subject": ["s1", None]}):
+                with self.subTest(bad=bad), self.assertRaises(TypeError):
+                    der.without(**bad)
+
     def test_derivative_returns_a_derivative(self):
         recs = [RecordingId("s2", "a", "t", "1", "L"), REC]
         with tempfile.TemporaryDirectory() as root:

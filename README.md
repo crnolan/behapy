@@ -133,8 +133,10 @@ extraction.
   and the wheel zooms the time axis. The trace is drawn from a min/max
   pyramid, so recordings of millions of samples pan and zoom smoothly.
 - **Event extraction** runs on a derivative: the signal and `dff` or
-  `z`; the event types of the events files, each with its number of
-  events, checked to keep it or unchecked to leave its events out; the
+  `z`; the event types of the events files and the values of the
+  recording levels (subject, session and so on), each checked to keep it
+  or unchecked to leave it out (a value goes with its recordings, their
+  events and their data); the
   events recipe, steps that rename event types by a recording
   level, find events by the events around them (`find_events`) or keep
   some types, with the events per recording and type after them; the
