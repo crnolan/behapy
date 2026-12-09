@@ -401,7 +401,8 @@ preprocess again under a new derivative name.
   opens the desktop app, a Qt
   (PySide6) window on the workbench that needs PySide6 and pyqtgraph,
   with a tab for preprocessing and one for event extraction on the same
-  project. The preprocessing tab does what the dashboard does, on the
+  project. Its plots follow the light or dark mode of the system, and
+  change when it does. The preprocessing tab does what the dashboard does, on the
   same files: the table of the
   recordings with what each has for preprocessing (rejections file and
   intervals, settings, a problem with its config, and the method of each

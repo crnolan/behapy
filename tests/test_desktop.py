@@ -56,6 +56,7 @@ from behapy.workbench import (  # noqa: E402
     recipe_from_dict,
     recipe_to_dict,
 )
+from behapy.desktop import theme as themes  # noqa: E402
 from behapy.desktop.views import TemplateView, type_color  # noqa: E402
 from behapy.workbench import summaries  # noqa: E402
 from behapy.workbench.panels import joint_marks  # noqa: E402
@@ -811,6 +812,61 @@ def _raster(view, events, types):
     return drawn, expected
 
 
+def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    app = QtWidgets.QApplication.instance()
+    theme = themes.theme()
+    trace = w.recording_view.trace
+    template_view = w.template_view
+    offsets = [0.0, 0.1]
+    index = pd.MultiIndex.from_tuples(
+        [(s, "x", o) for s in ("s1", "s2") for o in offsets], names=["subject", "event_id", "offset"]
+    )
+    template_view.set_tables({"templates": pd.DataFrame({"template": [1.0, 2.0, 3.0, 4.0]}, index=index)})
+
+    def drawn():
+        """The background of the plots, the pen of an axis, the trace and
+        the dashed template of a panel."""
+        return (
+            template_view.top_plot.backgroundBrush().color().name(),
+            trace.layout_widget.backgroundBrush().color().name(),
+            template_view.top_plot.getPlotItem().getAxis("left").pen().color().getRgb()[:3],
+            trace.plots[-1].getAxis("left").textPen().color().getRgb()[:3],
+            trace.curves["trace"].item.opts["pen"].color().name(),
+            template_view.references[0].opts["pen"].color().name(),
+        )
+
+    light = themes.LIGHT
+    assert not themes.is_dark() and not theme.dark
+    assert drawn() == ("#ffffff", "#ffffff", light.foreground, light.foreground, light.trace, light.ink)
+    original = QtGui.QPalette(app.palette())
+    changes = []
+    theme.changed.connect(lambda: changes.append(themes.is_dark()))
+    try:
+        app.setPalette(QtGui.QPalette(QtGui.QColor("#202020")))
+        qtbot.waitUntil(lambda: theme.dark, timeout=5000)
+        dark = themes.colors()
+        assert dark.dark and QtGui.QColor(dark.background).lightness() < 128
+        assert drawn() == (dark.background, dark.background, dark.foreground, dark.foreground,
+                           dark.trace, dark.ink)
+        # black is white, and an error reads on the dark
+        assert type_color(6) == dark.ink and type_color(1) == "#D55E00"
+        assert themes.error_style() == f"color: {dark.error}"
+        # a plot made now is dark too
+        later = TemplateView()
+        qtbot.addWidget(later)
+        assert later.top_plot.backgroundBrush().color().name() == dark.background
+    finally:
+        app.setPalette(original)
+        qtbot.waitUntil(lambda: not theme.dark, timeout=5000)
+    assert changes == [True, False]
+    assert drawn() == ("#ffffff", "#ffffff", light.foreground, light.foreground, light.trace, light.ink)
+    assert type_color(6) == "#000000"
+
+
 def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
@@ -960,7 +1016,7 @@ def test_only_public_names_of_the_core_and_the_workbench():
     }
     assert set(found) == {
         "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
-        "recipe_forms.py", "trace.py", "views.py", "widgets.py", "window.py",
+        "recipe_forms.py", "theme.py", "trace.py", "views.py", "widgets.py", "window.py",
     }
     assert {k: v for k, v in found.items() if v} == {}
 

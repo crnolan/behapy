@@ -11,6 +11,7 @@ from PySide6 import QtCore, QtWidgets
 from behapy.config import CONFIG_FIELDS, ConfigField, PreprocessConfig
 from behapy.dataset import Dataset
 
+from .theme import error_style
 from .widgets import DictTree
 
 __all__ = ["ConfigForm", "RecordingSettingsForm", "parse_value", "value_text"]
@@ -26,7 +27,6 @@ SECTIONS = (
 )
 # The kinds whose value is a list; an empty field is null for a window
 _LIST_KINDS = ("numbers or null", "window", "times")
-_ERROR_STYLE = "color: #c00000"
 
 
 def _number(value) -> str:
@@ -113,7 +113,7 @@ class ConfigForm(QtWidgets.QWidget):
         self._loading = False
         self.error = QtWidgets.QLabel()
         self.error.setWordWrap(True)
-        self.error.setStyleSheet(_ERROR_STYLE)
+        self.error.setStyleSheet(error_style())
         self.error.hide()
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(self.error)
@@ -274,7 +274,7 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         self.automatic.setWordWrap(True)
         self.message = QtWidgets.QLabel()
         self.message.setWordWrap(True)
-        self.message.setStyleSheet(_ERROR_STYLE)
+        self.message.setStyleSheet(error_style())
         self.message.hide()
         self.tree = DictTree()
         form = QtWidgets.QFormLayout()

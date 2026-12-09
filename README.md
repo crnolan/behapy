@@ -148,6 +148,9 @@ extraction.
   left; on the right, the tab of the traces and the tab of the templates
   each have the form of their run beside the view.
 
+The plots follow the light or dark mode of the system, and change when
+it does.
+
 Previews, batches and runs take place in worker processes, with progress
 and cancel, so the window never waits for a fit. A result is saved as an
 analysis of the project, or exported into a folder as parquet or CSV

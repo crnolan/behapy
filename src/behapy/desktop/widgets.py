@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .theme import colors
+
 __all__ = ["DictTree", "FrameModel", "LogPane", "QtLogHandler", "cell_text"]
 
 # A list or array of numbers is shown on one line up to this length
@@ -193,9 +195,6 @@ class QtLogHandler(logging.Handler):
             self.handleError(record)
 
 
-_LEVEL_COLORS = {logging.WARNING: "#b35c00", logging.ERROR: "#c00000", logging.CRITICAL: "#c00000"}
-
-
 class LogPane(QtWidgets.QPlainTextEdit):
     """The log of the window: its own records and those of its jobs."""
 
@@ -213,7 +212,8 @@ class LogPane(QtWidgets.QPlainTextEdit):
         stamp = time.strftime("%H:%M:%S", time.localtime(created))
         where = f" [{source}]" if source else ""
         text = f"{stamp} {logging.getLevelName(level)}{where} {logger}: {message}"
-        color = _LEVEL_COLORS.get(level)
+        c = colors()
+        color = {logging.WARNING: c.warning, logging.ERROR: c.error, logging.CRITICAL: c.error}.get(level)
         fmt = QtGui.QTextCharFormat()
         if color:
             fmt.setForeground(QtGui.QColor(color))

@@ -40,6 +40,7 @@ from behapy.workbench.panels import (
 )
 
 from .forms import ConfigForm, RecordingSettingsForm
+from .theme import error_style, theme
 from .trace import TraceView, channel_color
 from .widgets import DictTree, FrameModel, LogPane, QtLogHandler
 
@@ -77,7 +78,6 @@ _STATUS_HEADERS = {
     "stored": "stored",
     "methods": "methods",
 }
-_ERROR_STYLE = "color: #c00000"
 # how often the window reads what the workers sent, in ms
 POLL_MS = 100
 
@@ -93,7 +93,7 @@ def legend_html(groups, title: str, note: str = "") -> str:
             f'<span style="color:{style["color"]}; font-weight:bold">{swatch}</span> '
             f'{style["label"]}{" (" + style["dash"] + ")" if style["line"] else ""}'
         )
-    note = f' <span style="color:#666">{note}</span>' if note else ""
+    note = f' <span style="color:#888">{note}</span>' if note else ""
     return f"<b>{title}</b> " + " &nbsp; ".join(items) + note
 
 
@@ -149,6 +149,8 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self._status_timer.timeout.connect(self.refresh_status)
 
         self.resize(1500, 950)
+        # the plots follow the light or dark mode of the app
+        theme().watch(self)
         if root is not None:
             self.open_project(root)
 
@@ -397,7 +399,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             status = self.session.status(name)
         except ValueError as e:
             self.batch_state.setText(f"The derivative {name!r}: {e}")
-            self.batch_state.setStyleSheet(_ERROR_STYLE)
+            self.batch_state.setStyleSheet(error_style())
             status = self.session.status(None)
         current = self.session.recording
         self._selecting = True
@@ -628,7 +630,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         if editor is None or editor.recording != rec:
             return
         if job.state is JobState.FAILED:
-            self.preview_state.setStyleSheet(_ERROR_STYLE)
+            self.preview_state.setStyleSheet(error_style())
             self.preview_state.setText(f"The recording does not normalise: {job.error}")
             logger.error(f"The preview of {rec}: {job.error}")
             return
@@ -646,7 +648,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             self.preview_state.setStyleSheet("")
             self.preview_state.setText("The preview is what preprocess would store now.")
         else:
-            self.preview_state.setStyleSheet("color: #b35c00")
+            self.preview_state.setStyleSheet(error_style(warning=True))
             self.preview_state.setText(
                 "The marks or the settings changed since: update the preview."
             )
@@ -756,7 +758,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             self._schedule_status()
 
     def _batch_message(self, text: str, error: bool = False) -> None:
-        self.batch_state.setStyleSheet(_ERROR_STYLE if error else "")
+        self.batch_state.setStyleSheet(error_style() if error else "")
         self.batch_state.setText(text)
 
     def _batch_changed(self, job) -> None:

@@ -31,6 +31,8 @@ from behapy.templates import Group, Shrink
 from behapy.workbench import FindEvents, Relabel, SelectTypes
 from behapy.workbench.recipes import BASES
 
+from .theme import error_style
+
 __all__ = [
     "ErtForm",
     "FindEventsForm",
@@ -52,7 +54,6 @@ __all__ = [
     "window_text",
 ]
 
-_ERROR_STYLE = "color: #c00000"
 _POOLINGS = {
     "recording": "One template per recording",
     "all": "One template for all recordings",
@@ -412,7 +413,7 @@ class StepDialog(QtWidgets.QDialog):
         self.step = None
         self.error = QtWidgets.QLabel()
         self.error.setWordWrap(True)
-        self.error.setStyleSheet(_ERROR_STYLE)
+        self.error.setStyleSheet(error_style())
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok
             | QtWidgets.QDialogButtonBox.StandardButton.Cancel

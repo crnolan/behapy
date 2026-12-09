@@ -42,6 +42,7 @@ from behapy.workbench.summaries import event_counts, template_fit
 
 from . import export as _export
 from .recipe_forms import ErtForm, StepDialog, TemplateForm, describe_step
+from .theme import error_style, theme
 from .views import ErtView, RecordingView, TemplateView
 from .widgets import FrameModel, LogPane, QtLogHandler
 
@@ -49,7 +50,6 @@ __all__ = ["AnalysisWindow"]
 
 logger = logging.getLogger(__name__)
 
-_ERROR_STYLE = "color: #c00000"
 _STEP_NAMES = {
     "Relabel": "Rename by a recording level…",
     "FindEvents": "Find events…",
@@ -178,6 +178,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.timer.timeout.connect(self.poll)
         self.timer.start(POLL_MS)
         self.resize(1500, 950)
+        # the plots follow the light or dark mode of the app
+        theme().watch(self)
+        theme().changed.connect(self.refresh_colors)
         if root is not None:
             self.open_project(root)
 
@@ -299,6 +302,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # a few lines of the log, so that the panes and the views have the height
         self.resizeDocks([dock], [110], QtCore.Qt.Orientation.Vertical)
         self._update_actions()
+
+    def refresh_colors(self) -> None:
+        """Draw the views again in the colours of the mode of the app."""
+        self.ert_view.refresh_colors()
+        self.template_view.refresh_colors()
+        self.update_recording_view()
 
     def fold_forms(self, folded: bool) -> None:
         """Hide the forms of the runs beside the views, or show them."""
@@ -552,7 +561,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.recording_view.choose(RecordingId(*self.recordings_model.key(row)[:5]))
 
     def _data_error(self, text: str) -> None:
-        self.data_message.setStyleSheet(_ERROR_STYLE)
+        self.data_message.setStyleSheet(error_style())
         self.data_message.setText(text)
 
     def mixed_methods(self) -> str:
@@ -630,7 +639,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             try:
                 events = step.apply(events)
             except Exception as e:  # the message of find_events is shown
-                self.events_message.setStyleSheet(_ERROR_STYLE)
+                self.events_message.setStyleSheet(error_style())
                 self.events_message.setText(
                     f"Step {n} fails: {type(e).__name__}: {e} The counts are those "
                     f"before it."
@@ -709,7 +718,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         )
 
     def _message(self, text: str, error: bool = False) -> None:
-        self.state.setStyleSheet(_ERROR_STYLE if error else "")
+        self.state.setStyleSheet(error_style() if error else "")
         self.state.setText(text)
 
     def run(self, kind: str) -> bool:
@@ -922,7 +931,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     # Saving, export and the saved analyses
 
     def _save_message(self, text: str, error: bool = False) -> None:
-        self.save_state.setStyleSheet(_ERROR_STYLE if error else "")
+        self.save_state.setStyleSheet(error_style() if error else "")
         self.save_state.setText(text)
 
     def save_analysis(self, name: str | None = None) -> bool:

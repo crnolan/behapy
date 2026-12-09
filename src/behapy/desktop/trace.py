@@ -24,6 +24,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from behapy.workbench.panels import MARK_STYLES
 
+from .theme import colors, restyle
+
 __all__ = ["LinesItem", "PyramidCurve", "SpansItem", "TraceView", "channel_color"]
 
 LEFT = QtCore.Qt.MouseButton.LeftButton
@@ -48,8 +50,9 @@ def channel_color(channel: str) -> str:
     """One colour for each channel name, the same in every plot."""
     if channel not in _CHANNEL_COLORS:
         n = len(_CHANNEL_COLORS)
-        _CHANNEL_COLORS[channel] = _PALETTE[n] if n < len(_PALETTE) else "#000000"
-    return _CHANNEL_COLORS[channel]
+        _CHANNEL_COLORS[channel] = _PALETTE[n] if n < len(_PALETTE) else ""
+    # past the palette, black, or white in dark mode
+    return _CHANNEL_COLORS[channel] or colors().ink
 
 
 def _rgba(color: str, alpha: float) -> tuple:
@@ -299,7 +302,7 @@ class TraceView(QtWidgets.QWidget):
         super().__init__(parent)
         self.gestures = gestures
         self.layout_widget = pg.GraphicsLayoutWidget()
-        self.layout_widget.setBackground("w")
+        self.layout_widget.setBackground(colors().background)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.layout_widget)
@@ -332,7 +335,7 @@ class TraceView(QtWidgets.QWidget):
         plot.getAxis("left").setWidth(AXIS_WIDTH)
         plot.showGrid(x=True, y=True, alpha=0.15)
         if legend:
-            plot.addLegend(offset=(5, 5), labelTextSize="8pt", brush=(255, 255, 255, 190))
+            plot.addLegend(offset=(5, 5), labelTextSize="8pt", brush=colors().legend)
         if self.plots:
             plot.setXLink(self.plots[0])
             # the time axis is labelled under the last plot only
@@ -343,6 +346,7 @@ class TraceView(QtWidgets.QWidget):
         vb.setAutoVisible(y=True)
         vb.enableAutoRange(axis=pg.ViewBox.YAxis, enable=self._fit_y)
         vb.sigXRangeChanged.connect(self._range_changed)
+        restyle(self.layout_widget)
         vb.sigResized.connect(lambda vb: self._range_changed(vb, vb.viewRange()[0]))
         band = SpansItem("gray", 0.25)
         band.setZValue(-5)

@@ -25,6 +25,7 @@ from behapy.workbench.summaries import (
     template_top,
 )
 
+from .theme import colors, restyle
 from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
 
@@ -38,18 +39,20 @@ _SHOWS = ("Mean ± SEM per event type", "Traces of one type (heat map)", "Mean p
 
 
 def type_color(n: int) -> str:
-    """The colour of the n-th type of a list."""
-    return _PALETTE[n % len(_PALETTE)]
+    """The colour of the n-th type of a list: black is white in dark mode."""
+    color = _PALETTE[n % len(_PALETTE)]
+    return colors().ink if color == "#000000" else color
 
 
 def _plot_widget(y_label: str) -> pg.PlotWidget:
-    widget = pg.PlotWidget(background="w")
+    widget = pg.PlotWidget(background=colors().background)
     plot = widget.getPlotItem()
     plot.showGrid(x=True, y=True, alpha=0.2)
     plot.setLabel("bottom", "Time from the event", units="s")
     plot.setLabel("left", y_label)
     plot.getAxis("left").setWidth(AXIS_WIDTH)
     plot.addLine(x=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.PenStyle.DashLine))
+    restyle(widget)
     return widget
 
 
@@ -97,9 +100,9 @@ class ErtView(QtWidgets.QWidget):
         self.info.setWordWrap(True)
 
         self.mean_plot = _plot_widget("Mean")
-        self.mean_plot.getPlotItem().addLegend(brush=(255, 255, 255, 190))
+        self.mean_plot.getPlotItem().addLegend(brush=colors().legend)
         self.heatmap = pg.GraphicsLayoutWidget()
-        self.heatmap.setBackground("w")
+        self.heatmap.setBackground(colors().background)
         self.heatmap_plot = self.heatmap.addPlot()
         self.heatmap_plot.setLabel("bottom", "Time from the event", units="s")
         self.heatmap_plot.setLabel("left", "Event")
@@ -108,8 +111,9 @@ class ErtView(QtWidgets.QWidget):
         self.heatmap_plot.addItem(self.image)
         self.colorbar = pg.ColorBarItem(colorMap=pg.colormap.get("CET-D1"), interactive=False)
         self.colorbar.setImageItem(self.image, insert_in=self.heatmap_plot)
+        restyle(self.heatmap)
         self.recording_plot = _plot_widget("Mean")
-        self.recording_plot.getPlotItem().addLegend(brush=(255, 255, 255, 190))
+        self.recording_plot.getPlotItem().addLegend(brush=colors().legend)
         self.stack = QtWidgets.QStackedWidget()
         for widget in (self.mean_plot, self.heatmap, self.recording_plot):
             self.stack.addWidget(widget)
@@ -167,6 +171,11 @@ class ErtView(QtWidgets.QWidget):
             f"{n_events} events of {len(types)} types, {column} at {fs:g} Hz."
             if types else "The traces hold no event."
         )
+        self._draw_means()
+        self._draw_type()
+
+    def refresh_colors(self) -> None:
+        """Draw the curves again in the colours of the mode of the app."""
         self._draw_means()
         self._draw_type()
 
@@ -362,9 +371,7 @@ class TemplateView(QtWidgets.QWidget):
             item = QtWidgets.QListWidgetItem(name)
             item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(QtCore.Qt.CheckState.Checked)
-            pixmap = QtGui.QPixmap(12, 12)
-            pixmap.fill(QtGui.QColor(self.color(name)))
-            item.setIcon(QtGui.QIcon(pixmap))
+            item.setIcon(self._swatch(name))
             self.types.addItem(item)
         if types:
             self.types.setCurrentRow(0)
@@ -398,9 +405,23 @@ class TemplateView(QtWidgets.QWidget):
         return (f"on top, the mean ± SEM of the templates of the {n} "
                 f"{'recordings' if recordings else 'groups'}.")
 
+    def _swatch(self, name: str) -> QtGui.QIcon:
+        pixmap = QtGui.QPixmap(12, 12)
+        pixmap.fill(QtGui.QColor(self.color(name)))
+        return QtGui.QIcon(pixmap)
+
     def color(self, name: str) -> str:
         """The colour of an event type."""
         return type_color(self.order.index(name)) if name in self.order else _PALETTE[-1]
+
+    def refresh_colors(self) -> None:
+        """Draw the curves again in the colours of the mode of the app."""
+        for i in range(self.types.count()):
+            item = self.types.item(i)
+            item.setIcon(self._swatch(item.text()))
+        self._draw_top()
+        self._style_panels()
+        self._show_scales()
 
     def checked_types(self) -> list:
         return [
@@ -469,7 +490,7 @@ class TemplateView(QtWidgets.QWidget):
         self.panel_plots, self.panel_curves, self.references = [], [], []
         name = self.selected_type()
         for i, panel in enumerate(self.panels):
-            widget = pg.PlotWidget(background="w")
+            widget = pg.PlotWidget(background=colors().background)
             plot = widget.getPlotItem()
             plot.showGrid(x=True, y=True, alpha=0.2)
             plot.setTitle(f"{panel.title}: {len(panel.curves)}", size="9pt")
@@ -498,10 +519,9 @@ class TemplateView(QtWidgets.QWidget):
                 curve.sigClicked.connect(lambda *_, i=i, row=row: self.pick(i, row))
                 plot.addItem(curve)
                 curves.append(curve)
-            reference = pg.PlotDataItem(
-                pen=pg.mkPen((0, 0, 0), width=2, style=QtCore.Qt.PenStyle.DashLine)
-            )
+            reference = pg.PlotDataItem()
             plot.addItem(reference)
+            restyle(widget)
             self.references.append(reference)
             self.panel_curves.append(curves)
             self.panel_plots.append(widget)
@@ -558,6 +578,7 @@ class TemplateView(QtWidgets.QWidget):
             # the template the curves belong to: that on top, or the
             # curve picked in the panel to the left
             reference = self.references[i]
+            reference.setPen(pg.mkPen(colors().ink, width=2, style=QtCore.Qt.PenStyle.DashLine))
             if i == 0 and self.top is not None:
                 of_type = self.top.xs(self.selected_type(), level="event_id")
                 reference.setData(of_type.index.to_numpy(), of_type["mean"].to_numpy())
@@ -594,9 +615,7 @@ class TemplateView(QtWidgets.QWidget):
 
 
 EVENTS_AS = ("Raster above the trace", "Spans on the trace", "No events")
-_TRACE_COLOR = "#707070"
 _RASTER_ROW = 16  # pixels per event type
-_FIT_COLOR = "#000000"
 
 
 class RecordingView(QtWidgets.QWidget):
@@ -765,10 +784,10 @@ class RecordingView(QtWidgets.QWidget):
         row = self.trace.add_plot(label, legend=True)
         plot = self.trace.plots[row]
         seconds = index_seconds(trace.index)
-        self.trace.add_curve(row, "trace", seconds, trace.to_numpy(dtype=float), _TRACE_COLOR,
+        self.trace.add_curve(row, "trace", seconds, trace.to_numpy(dtype=float), colors().trace,
                              name=label)
         if fit is not None:
-            self.trace.add_curve(row, "fit", seconds, fit.to_numpy(dtype=float), _FIT_COLOR,
+            self.trace.add_curve(row, "fit", seconds, fit.to_numpy(dtype=float), colors().ink,
                                  name=fit_label, width=2.0)
         if shown == "spans":
             onsets = index_seconds(events.index.get_level_values("onset"))
