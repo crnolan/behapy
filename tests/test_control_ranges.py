@@ -1166,7 +1166,7 @@ REMOVED_UI_PARAMETERS = (
     "exp_fit_points", "exp_fit_function",
 )
 UI_SETTINGS = (
-    "downsample_factor", "raw", "isosbestic", "control", "ratiometric",
+    "downsample_factor", "reject_start_s", "raw", "isosbestic", "control", "ratiometric",
     "detrend_hp_numtaps", "detrend_hp_cutoff", "detrend_scale",
     "detrend_lp_numtaps", "detrend_lp_cutoff",
     "joint_inverted_sensor", "joint_control_ranges", "joint_control_min_samples",
@@ -1367,7 +1367,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIs(visuals.PreprocessConfig, PreprocessConfig)
         panel = visuals.PreprocessConfigPanel
         self.assertFalse(hasattr(panel, "joint_fit_noise_scale"))
-        # twenty settings, and none of an option that no longer exists
+        # twenty-one settings, and none of an option that no longer exists
         self.assertEqual(
             sorted(name for name in panel.param if name not in ("name", "bidsroot", "error")),
             sorted(UI_SETTINGS),

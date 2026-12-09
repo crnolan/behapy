@@ -2,12 +2,15 @@
 
 ``find_disconnects`` marks the stretches of a recording in which the
 fibre, or one of its channels, has lost its light. ``intervals_to_mask``
-and ``reject`` apply rejected intervals to a recording.
+and ``reject`` apply rejected intervals to a recording, and
+``start_interval`` gives the interval of its first seconds, which
+``reject`` can reject with them.
 
 The rejections file of a recording is read and written through
 ``behapy.dataset.Dataset``.
 """
 import logging
+import numbers
 from dataclasses import replace
 
 import numpy as np
@@ -357,8 +360,47 @@ def intervals_to_mask(signal, intervals: IntervalTree) -> pd.Series:
     return pd.Series(mask, index=index)
 
 
-def reject(signal, intervals: IntervalTree, trim: bool = True):
+def start_interval(signal, start_s: float):
+    """The interval of the first ``start_s`` seconds of a recording.
+
+    Args:
+        signal: A ``behapy.containers.Raw``, or a frame (or Series) of
+            samples. The index is a TimedeltaIndex or an index of
+            seconds.
+        start_s: Seconds from the first sample; finite and not
+            negative.
+
+    Returns:
+        ``Interval(t0, t0 + start_s)`` in seconds on the clock of the
+        recording, where ``t0`` is the time of its first sample; None
+        when ``start_s`` is 0 or the recording has no samples.
+
+    Raises:
+        ValueError: If ``start_s`` is negative or not a finite number.
+    """
+    if not (
+        isinstance(start_s, numbers.Real)
+        and not isinstance(start_s, bool)
+        and np.isfinite(start_s)
+        and start_s >= 0
+    ):
+        raise ValueError(
+            f"start_s must be a finite number of seconds that is not negative, not {start_s!r}"
+        )
+    frame = signal.data if isinstance(signal, Raw) else signal
+    if start_s == 0 or len(frame.index) == 0:
+        return None
+    t0 = float(np.min(index_seconds(frame.index)))
+    return Interval(t0, t0 + float(start_s))
+
+
+def reject(signal, intervals: IntervalTree, trim: bool = True, *, start_s: float = 0.0):
     """Replace the samples in the rejected intervals with NaN.
+
+    The first ``start_s`` seconds of the recording are rejected with
+    the intervals (``start_interval``): the samples from the first one
+    to ``start_s`` seconds after it, both included. ``intervals`` is
+    not changed.
 
     If ``trim`` is true, the rows before the first and after the last
     row that holds a value are removed.
@@ -373,12 +415,21 @@ def reject(signal, intervals: IntervalTree, trim: bool = True):
         intervals: The intervals to reject, in seconds on the clock of
             the recording.
         trim: Whether to remove leading and trailing rows of NaN.
+        start_s: Seconds at the start of the recording to reject; 0
+            rejects none.
 
     Returns:
         A copy of ``signal`` with the samples of the intervals replaced
         with NaN: a ``Raw`` for a ``Raw``, a frame for a frame.
+
+    Raises:
+        ValueError: If ``start_s`` is negative or not a finite number.
     """
     frame = signal.data if isinstance(signal, Raw) else signal
+    start = start_interval(frame, start_s)
+    if start is not None:
+        intervals = intervals.copy()
+        intervals.add(start)
     mask = intervals_to_mask(frame, intervals)
     rejected = frame.where(mask, np.nan)
     # Trim NaNs from the start and end of the recording

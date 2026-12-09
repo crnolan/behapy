@@ -47,6 +47,7 @@ OTHER = RecordingId("s2", "a", "t", "1", "L")
 DEFAULTS = {
     "default_derivative": None,
     "downsample_factor": 64,
+    "reject_start_s": 0.0,
     "normalisation": {
         "raw": "detrend",
         "isosbestic": "joint",
@@ -77,6 +78,7 @@ DEFAULTS = {
 OTHER_VALUES = {
     "default_derivative": "dff",
     "downsample_factor": 16,
+    "reject_start_s": 12.5,
     "normalisation": {
         "raw": "debleach",
         "isosbestic": "sequential",
@@ -270,11 +272,18 @@ class PreprocessConfigTests(unittest.TestCase):
         self.assertEqual(_typed(partial), _typed(expected))
         # numpy numbers are kept as the Python numbers they equal
         from_numpy = PreprocessConfig.from_dict(
-            {"downsample_factor": np.int64(8), "detrend": {"hp_cutoff": np.float64(0.1)}}
+            {"downsample_factor": np.int64(8), "reject_start_s": np.float64(2.5),
+             "detrend": {"hp_cutoff": np.float64(0.1)}}
         ).to_dict()
         self.assertEqual(
-            _typed([from_numpy["downsample_factor"], from_numpy["detrend"]["hp_cutoff"]]),
-            _typed([8, 0.1]),
+            _typed([from_numpy["downsample_factor"], from_numpy["reject_start_s"],
+                    from_numpy["detrend"]["hp_cutoff"]]),
+            _typed([8, 2.5, 0.1]),
+        )
+        # seconds given as a whole number stay whole
+        self.assertEqual(
+            _typed(PreprocessConfig.from_dict({"reject_start_s": 10}).to_dict()["reject_start_s"]),
+            _typed(10),
         )
 
     def test_what_the_config_does_not_have_raises_and_is_named(self):
@@ -346,6 +355,14 @@ class PreprocessConfigTests(unittest.TestCase):
             ("downsample_factor", "16"),
             ("downsample_factor", True),
             ("downsample_factor", None),
+            ("reject_start_s", -1),
+            ("reject_start_s", -0.5),
+            ("reject_start_s", "10"),
+            ("reject_start_s", None),
+            ("reject_start_s", True),
+            ("reject_start_s", float("inf")),
+            ("reject_start_s", float("nan")),
+            ("reject_start_s", [10]),
             ("detrend.hp_numtaps", 1001.0),
             ("detrend.hp_numtaps", True),
             ("detrend.hp_cutoff", "0.05"),
@@ -381,6 +398,9 @@ class PreprocessConfigTests(unittest.TestCase):
         # ranges are not checked here: the array functions check them
         PreprocessConfig.from_dict({"joint": {"n_starts": 0, "min_step": -1}})
         PreprocessConfig.from_dict({"downsample_factor": 0})
+        # no start, or more than a recording holds: the recording says
+        PreprocessConfig.from_dict({"reject_start_s": 0})
+        PreprocessConfig.from_dict({"reject_start_s": 1e9})
 
     def test_with_overrides(self):
         config = PreprocessConfig.from_dict({"joint": {"seed": 5, "gap_step_s": None}})
@@ -393,7 +413,8 @@ class PreprocessConfigTests(unittest.TestCase):
         self.assertEqual(_typed(changed.to_dict()["joint"]), _typed(expected))
         self.assertEqual(len(expected), 10)
         self.assertEqual((changed.joint.seed, changed.joint.gap_step_s), (5, None))
-        for key in ("default_derivative", "downsample_factor", "normalisation", "detrend"):
+        for key in ("default_derivative", "downsample_factor", "reject_start_s",
+                    "normalisation", "detrend"):
             self.assertEqual(changed.to_dict()[key], config.to_dict()[key])
         # the config it was called on is as it was
         self.assertEqual(json.dumps(config.to_dict()), before)
@@ -402,12 +423,16 @@ class PreprocessConfigTests(unittest.TestCase):
         changed = config.with_overrides(
             {
                 "downsample_factor": 16,
+                "reject_start_s": 10,
                 "default_derivative": "dff",
                 "normalisation": {"isosbestic": "sequential"},
                 "detrend": {"scale": False},
             }
         )
         self.assertEqual(changed.downsample_factor, 16)
+        self.assertEqual(changed.reject_start_s, 10)
+        # and back to none
+        self.assertEqual(changed.with_overrides({"reject_start_s": 0}).reject_start_s, 0)
         self.assertEqual(changed.default_derivative, "dff")
         self.assertEqual(
             changed.normalisation,
@@ -736,6 +761,7 @@ class OverridesTests(unittest.TestCase):
             self.assertEqual(dataset.load_overrides(REC), {})
             overrides = {
                 "downsample_factor": 16,
+                "reject_start_s": 10,
                 "normalisation": {"isosbestic": "sequential"},
                 "detrend": {"scale": False},
                 "joint": {"reference_window": [300, 900], "fixed_steps": [700, 100.5]},
@@ -769,6 +795,7 @@ class OverridesTests(unittest.TestCase):
             "joint.reference_window": {"joint": {"reference_window": [900, 300]}},
             "joint.fixed_steps": {"joint": {"fixed_steps": "100"}},
             "downsample_factor": {"downsample_factor": 1.5},
+            "reject_start_s": {"reject_start_s": -10},
         }
         with tempfile.TemporaryDirectory() as root:
             dataset = Dataset(root)
@@ -844,6 +871,41 @@ class OverridesTests(unittest.TestCase):
             self.assertEqual(
                 (own.config["downsample_factor"], other.config["downsample_factor"]), (2, 1)
             )
+
+    def test_the_start_rejected_for_the_project_and_for_one_recording(self):
+        third = RecordingId("s3", "a", "t", "1", "L")
+        recordings = (REC, OTHER, third)
+        project = {"downsample_factor": 1, "reject_start_s": 10,
+                   "normalisation": {"isosbestic": "sequential"}}
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, recordings, config=project)
+            dataset.save_overrides(REC, {"reject_start_s": 30.5})
+            dataset.save_overrides(third, {"reject_start_s": 0})
+            rejections = {rec: dataset.load_rejections(rec) for rec in recordings}
+            for rec in recordings:
+                self.assertIs(dataset.preprocess(rec, "dff"), PreprocessStatus.WRITTEN)
+            stored = {rec: dataset.load_preprocessed(rec, "dff") for rec in recordings}
+            # the samples up to the end of the start, both ends included,
+            # are trimmed; recording 3 sets none
+            first = {rec: fp.index_seconds(pre.data.index)[0] for rec, pre in stored.items()}
+            self.assertAlmostEqual(first[REC], 30.6)
+            self.assertAlmostEqual(first[OTHER], 10.1)
+            self.assertEqual(first[third], 0.0)
+            self.assertEqual(
+                [len(stored[rec].data) for rec in recordings], [2000 - 306, 2000 - 101, 2000]
+            )
+            # the value used is in the config of each stored recording
+            self.assertEqual(
+                [stored[rec].config["reject_start_s"] for rec in recordings], [30.5, 10, 0]
+            )
+            # the rejected interval of each recording is rejected as before,
+            # and its rejections file is as it was
+            for rec in recordings:
+                dff = stored[rec].data["sig", "dff"]
+                t = fp.index_seconds(dff.index)
+                self.assertTrue(dff[(t >= 50.0) & (t <= 53.0)].isna().all())
+                self.assertEqual(int(dff.isna().sum()), 31)
+                self.assertEqual(dataset.load_rejections(rec), rejections[rec])
 
     def test_settings_of_the_joint_fit_keep_the_other_values_of_the_project(self):
         project = {
@@ -1126,6 +1188,7 @@ class DashboardConfigTests(unittest.TestCase):
         moves = [
             # one of each card: the widget, its new value, section and key
             ("downsample_factor", 4, None, "downsample_factor"),
+            ("reject_start_s", 10.0, None, "reject_start_s"),
             ("control", "detrend", "normalisation", "control"),
             ("detrend_hp_cutoff", 0.2, "detrend", "hp_cutoff"),
             ("joint_control_max_coefficient", None, "joint", "control_max_coefficient"),
@@ -1187,7 +1250,11 @@ class DashboardConfigTests(unittest.TestCase):
             self.assertEqual(fitted[-1].fits["sig"]["method"], "sequential")
             self.assertEqual(fitted[-1].config, panel.config.to_dict())
             self.assertIs(dashboard.normalised, fitted[-1])
-            self.assertEqual(len(dashboard.normalised.data), 500)   # downsampled by 4
+            # downsampled by 4, and the first 10 s rejected
+            times = fp.index_seconds(dashboard.raw_recording.data.index)
+            self.assertEqual(len(times), 500)
+            self.assertEqual(len(dashboard.normalised.data), int((times > times[0] + 10.0).sum()))
+            self.assertGreater(fp.index_seconds(dashboard.normalised.data.index)[0], 10.0)
 
     def test_the_widgets_show_the_file(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1196,7 +1263,8 @@ class DashboardConfigTests(unittest.TestCase):
             panel = self.visuals.PreprocessDashboard(root).preprocess_config
             self.assertEqual(_files(root), first)
             shown = {
-                "downsample_factor": 16, "raw": "debleach", "isosbestic": "sequential",
+                "downsample_factor": 16, "reject_start_s": 12.5,
+                "raw": "debleach", "isosbestic": "sequential",
                 "control": "detrend", "ratiometric": "debleach",
                 "detrend_hp_numtaps": 301, "detrend_hp_cutoff": 1, "detrend_scale": False,
                 "detrend_lp_numtaps": 201, "detrend_lp_cutoff": 2.5,
@@ -1230,6 +1298,11 @@ class DashboardConfigTests(unittest.TestCase):
             panel.joint_reference_window = [100.0, 50.0]
             self.assertIn("'joint.reference_window'", panel.error)
             self.assertEqual(panel.joint_reference_window, [50.0, 150.0])
+            self.assertEqual(panel.config, config)
+            self.assertEqual(_files(root), first)
+            panel.reject_start_s = -5.0
+            self.assertIn("'reject_start_s'", panel.error)
+            self.assertEqual(panel.reject_start_s, 0.0)
             self.assertEqual(panel.config, config)
             self.assertEqual(_files(root), first)
             # the next value that loads is saved, and clears the message
@@ -1295,7 +1368,7 @@ class DashboardConfigTests(unittest.TestCase):
             self.assertFalse(hasattr(self.visuals.PreprocessConfigPanel, name), name)
         # one class of that name in the package: that of behapy.config
         self.assertIs(self.visuals.PreprocessConfig, PreprocessConfig)
-        self.assertEqual(len(self.visuals.PreprocessConfigPanel._SETTINGS), 20)
+        self.assertEqual(len(self.visuals.PreprocessConfigPanel._SETTINGS), 21)
         # the four selectors take their choices from the registry
         panel = self.visuals.PreprocessConfigPanel()
         self.assertEqual(

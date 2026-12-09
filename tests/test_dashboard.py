@@ -298,6 +298,28 @@ class TraceTests(unittest.TestCase):
         dashboard.on_reset_intervals()
         self.assertEqual(self._drawn("Rejected"), [])
 
+    def test_the_rejected_start_follows_the_project_and_the_recording(self):
+        dashboard, dataset = self.dashboard, self.dataset
+        self.assertEqual(self._drawn("Start"), [])
+        # the setting of the project
+        dashboard.preprocess_config.reject_start_s = 10.0
+        self.assertEqual(self._drawn("Start"), [(0.0, 10.0)])
+        # that of the recording wins, also when it is 0
+        dashboard.recording_settings.reject_start_s = 25.0
+        self.assertEqual(self._drawn("Start"), [(0.0, 25.0)])
+        dashboard.recording_settings.reject_start_s = 0.0
+        self.assertEqual(self._drawn("Start"), [])
+        self.assertEqual(dataset.load_overrides(REC), {"reject_start_s": 0.0})
+        # emptied, the recording takes the project's again
+        dashboard.recording_settings.reject_start_s = None
+        self.assertEqual(self._drawn("Start"), [(0.0, 10.0)])
+        self.assertFalse(dataset.overrides_path(REC).exists())
+        # the start is no rejected interval: the file and a double tap
+        # leave it alone
+        dashboard.on_double_tap(5.0)
+        self.assertEqual(dataset.load_rejections(REC), IntervalTree.from_tuples([(50.0, 53.0)]))
+        self.assertEqual(self._drawn("Start"), [(0.0, 10.0)])
+
 
 @unittest.skipIf(visuals is None, "the dashboard needs panel and holoviews")
 class RecordingSettingsTests(unittest.TestCase):
@@ -339,6 +361,25 @@ class RecordingSettingsTests(unittest.TestCase):
         # emptied, each setting is removed, and the other keys stay
         settings.fixed_steps = []
         settings.param.update(reference_start=None, reference_end=None)
+        self.assertEqual(dataset.load_overrides(REC), other)
+
+    def test_the_start_rejected_in_one_recording(self):
+        dataset = self.dataset
+        other = {"downsample_factor": 1, "joint": {"n_starts": 2}}
+        dataset.save_overrides(REC, other)
+        settings = _open(self.root).recording_settings
+        self.assertIsNone(settings.reject_start_s)
+        settings.reject_start_s = 12.5
+        self.assertEqual(dataset.load_overrides(REC), {**other, "reject_start_s": 12.5})
+        self.assertEqual(_open(self.root).recording_settings.reject_start_s, 12.5)
+        # a value that the config refuses is not written
+        settings.reject_start_s = -1.0
+        self.assertIn("'reject_start_s'", settings.message)
+        self.assertIn("Nothing was written", settings.message)
+        self.assertEqual(dataset.load_overrides(REC), {**other, "reject_start_s": 12.5})
+        # emptied, it goes, and the other keys stay
+        settings.reject_start_s = None
+        self.assertEqual(settings.message, "")
         self.assertEqual(dataset.load_overrides(REC), other)
 
     def test_the_file_goes_when_nothing_is_left(self):
@@ -511,6 +552,31 @@ class NormalisedTests(unittest.TestCase):
                     self.assertFalse(
                         np.array_equal(with_settings["sig"]["dff"], drawn["sig"]["dff"])
                     )
+
+    def test_the_rejected_start_is_normalised_as_preprocess_stores_it(self):
+        for name, config, own in (
+            ("project", dict(JOINT, reject_start_s=10.0), None),
+            ("recording", JOINT, 20.0),
+            ("downsampled", dict(JOINT, downsample_factor=4, reject_start_s=10.0), 5.0),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                dataset = _project(root, config=config)
+                dashboard = _open(root)
+                if own is not None:
+                    dashboard.recording_settings.reject_start_s = own
+                drawn = dashboard.update_normalised()
+                self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.WRITTEN)
+                self.assert_same(drawn, dataset.load_preprocessed(REC, "dff"))
+                start_s = config.get("reject_start_s", 0.0) if own is None else own
+                times = fp.index_seconds(drawn.data.index)
+                self.assertGreater(times[0], start_s)
+                self.assertLess(times[0], start_s + 1.0)
+                self.assertEqual(drawn.config["reject_start_s"], start_s)
+                # the trace still draws the start
+                trace = fp.index_seconds(dashboard.raw_recording.data.index)
+                self.assertEqual(trace[0], 0.0)
+                start = [e for e in dashboard.marks_overlay() if e.group == "Start"][0]
+                self.assertEqual([tuple(r) for r in start.array()], [(0.0, start_s)])
 
     def test_a_downsample_factor_of_the_recording_redraws_the_trace(self):
         with tempfile.TemporaryDirectory() as root:
@@ -708,9 +774,10 @@ class PageTests(unittest.TestCase):
         parts = list(left)
         fields = [len(list(part.select(visuals._OptionalFloatInput))) for part in parts]
         tables = [isinstance(part, pn.widgets.Tabulator) for part in parts]
-        self.assertEqual(sorted(fields), [0] * (len(parts) - 1) + [2])
+        # (the start, and the two ends of the reference window)
+        self.assertEqual(sorted(fields), [0] * (len(parts) - 1) + [3])
         self.assertEqual(tables.count(True), 1)
-        self.assertLess(fields.index(2), tables.index(True))
+        self.assertLess(fields.index(3), tables.index(True))
         # what the mode does, under its buttons
         self.assertEqual(set(visuals.MODE_HELP), set(visuals.SELECTION_MODES))
         helps = [
