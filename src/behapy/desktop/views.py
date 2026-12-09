@@ -384,7 +384,7 @@ class TemplateView(QtWidgets.QWidget):
 
 EVENTS_AS = ("Raster above the trace", "Spans on the trace", "No events")
 _TRACE_COLOR = "#707070"
-_RASTER_ROW = 18  # pixels per event type
+_RASTER_ROW = 16  # pixels per event type
 _FIT_COLOR = "#000000"
 
 
@@ -452,7 +452,7 @@ class RecordingView(QtWidgets.QWidget):
         layout.addLayout(row)
         layout.addWidget(self.info)
         layout.addWidget(self.trace, 1)
-        self.setMinimumHeight(320)
+        self.setMinimumHeight(260)
         self.set_fit_available(False, False)
 
     def set_recordings(self, recordings: list) -> None:

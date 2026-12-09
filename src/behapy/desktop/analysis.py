@@ -190,16 +190,24 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.open_action = toolbar.addAction("Open project…", self._choose_project)
         toolbar.addAction("Read the project again", self.refresh)
 
-        self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._data_tab(), "Data")
-        self.tabs.addTab(self._events_tab(), "Events")
-        self.ert_form = ErtForm()
-        self.tabs.addTab(self._run_tab(self.ert_form, "erts", "Run the traces"), "Event-related traces")
-        self.template_form = TemplateForm()
-        self.tabs.addTab(self._run_tab(self.template_form, "templates", "Run the templates"), "Templates")
-        self.tabs.addTab(self._saved_tab(), "Saved analyses")
+        # the left side: the data, the events and the saved analyses, one
+        # pane above the other
+        self.panes = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.panes.setChildrenCollapsible(False)
+        for pane, title in (
+            (self._data_tab(), "Data"),
+            (self._events_tab(), "Events"),
+            (self._saved_tab(), "Saved analyses"),
+        ):
+            box = QtWidgets.QGroupBox(title)
+            box_layout = QtWidgets.QVBoxLayout(box)
+            box_layout.setContentsMargins(4, 4, 4, 4)
+            box_layout.addWidget(pane)
+            self.panes.addWidget(box)
+        self.panes.setSizes([330, 370, 220])
 
-        # the right side: the run, the views, saving and export
+        # the right side: the run, the views with the form of each run
+        # beside them, saving and export
         self.progress = QtWidgets.QProgressBar()
         self.progress.setTextVisible(False)
         self.cancel_button = QtWidgets.QPushButton("Cancel")
@@ -212,9 +220,15 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.script = QtWidgets.QPlainTextEdit()
         self.script.setReadOnly(True)
         self.script.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.ert_form = ErtForm()
+        self.template_form = TemplateForm()
+        self.ert_tab = self._result_tab(self.ert_view, self.ert_form, "erts", "Run the traces")
+        self.template_tab = self._result_tab(
+            self.template_view, self.template_form, "templates", "Run the templates"
+        )
         self.results = QtWidgets.QTabWidget()
-        self.results.addTab(self.ert_view, "Traces")
-        self.results.addTab(self.template_view, "Templates")
+        self.results.addTab(self.ert_tab, "Event-related traces")
+        self.results.addTab(self.template_tab, "Templates")
         self.results.addTab(self.script, "Script")
         self.shown_label = QtWidgets.QLabel("Nothing is shown yet.")
         self.shown_label.setWordWrap(True)
@@ -249,9 +263,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         split.addWidget(self.results)
         split.addWidget(self.recording_view)
-        split.setStretchFactor(0, 1)
-        split.setStretchFactor(1, 1)
-        split.setSizes([500, 420])
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        split.setSizes([540, 360])
         layout.addWidget(split, 1)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.name, 1)
@@ -264,10 +278,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         layout.addWidget(self.save_state)
 
         main = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        main.addWidget(self.tabs)
+        main.addWidget(self.panes)
         main.addWidget(right)
         main.setStretchFactor(1, 1)
-        main.setSizes([520, 980])
+        main.setSizes([430, 1070])
         self.setCentralWidget(main)
 
         self.log = LogPane()
@@ -275,6 +289,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         dock.setObjectName("analysis log")
         dock.setWidget(self.log)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        # a few lines of the log, so that the panes and the views have the height
+        self.resizeDocks([dock], [110], QtCore.Qt.Orientation.Vertical)
         self._update_actions()
 
     def _data_tab(self) -> QtWidgets.QWidget:
@@ -361,16 +377,38 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         layout.addWidget(table, 1)
         return tab
 
-    def _run_tab(self, form, kind: str, text: str) -> QtWidgets.QWidget:
-        tab = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(tab)
+    def _result_tab(self, view, form, kind: str, text: str) -> QtWidgets.QWidget:
+        """A tab of the results: the view, and the form of its run beside it."""
+        # long choices are cut in a narrow form rather than widening it
+        for box in form.findChildren(QtWidgets.QComboBox):
+            box.setSizeAdjustPolicy(
+                QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            box.setMinimumContentsLength(14)
+        pane = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(pane)
+        layout.setContentsMargins(4, 0, 0, 0)
         layout.addWidget(form)
         button = QtWidgets.QPushButton(text)
         button.clicked.connect(lambda: self.run(kind))
         setattr(self, f"run_{kind}_button", button)
         layout.addWidget(button)
         layout.addStretch(1)
-        return tab
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(pane)
+        # the form is never cut at the side; it scrolls when it is too high
+        scroll.setMinimumWidth(
+            pane.minimumSizeHint().width() + scroll.verticalScrollBar().sizeHint().width()
+        )
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        split.addWidget(view)
+        split.addWidget(scroll)
+        split.setStretchFactor(0, 1)
+        split.setSizes([800, 300])
+        return split
 
     def _saved_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
@@ -730,10 +768,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             fs = shown.get("fs") or _fs_of(tables["erts"])
             if fs is not None:
                 self.ert_view.set_erts(tables["erts"], fs)
-            self.results.setCurrentWidget(self.ert_view)
+            self.results.setCurrentWidget(self.ert_tab)
         elif isinstance(recipe, TemplateRecipe) or "templates" in tables:
             self.template_view.set_tables(tables, shown.get("info"))
-            self.results.setCurrentWidget(self.template_view)
+            self.results.setCurrentWidget(self.template_tab)
         script = shown.get("script")
         if script is None and recipe is not None and shown["derivative"] is not None:
             script = recipe.to_script(shown["derivative"])

@@ -431,7 +431,10 @@ preprocess again under a new derivative name.
   templates with the scales of the events, shown per type with the
   template of each recording or group, the events placed and skipped,
   the scales and their distribution, and what the fit used. A run takes
-  place in a worker process, with progress and cancel.
+  place in a worker process, with progress and cancel. The data, the
+  events and the saved analyses are panes one above the other on the
+  left; each tab of results on the right has the form of its run beside
+  the view.
 - Under the views, the trace of one recording (chosen in a list, or by a
   click in the table of the recordings) is drawn with its events, as a
   raster above the trace (a row per type) or as spans on it (the window

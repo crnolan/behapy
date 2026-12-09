@@ -140,7 +140,10 @@ extraction.
   or group, the events placed and skipped, and the scales with their
   distribution. Under them, the trace of one recording is drawn with
   its events, as a raster above it or as spans on it, and with the fit
-  of the templates, each scaled by its event's fit or not.
+  of the templates, each scaled by its event's fit or not. The data, the
+  events and the saved analyses are panes one above the other on the
+  left; on the right, the tab of the traces and the tab of the templates
+  each have the form of their run beside the view.
 
 Previews, batches and runs take place in worker processes, with progress
 and cancel, so the window never waits for a fit. A result is saved as an
