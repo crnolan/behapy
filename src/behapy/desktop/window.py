@@ -43,7 +43,7 @@ from behapy.workbench.panels import (
 )
 
 from .forms import ConfigForm, RecordingSettingsForm
-from .theme import error_style, theme
+from .theme import STALE_OPACITY, error_style, theme
 from .trace import TraceView, channel_color
 from .widgets import DictTree, FrameModel, LogPane, QtLogHandler
 
@@ -51,8 +51,6 @@ __all__ = ["MODE_HELP", "PreprocessWindow", "legend_html"]
 
 logger = logging.getLogger(__name__)
 
-# the opacity of a preview that is not what preprocess would store now
-_STALE_OPACITY = 0.35
 # what changed since a result was stored, in words
 _CHANGES = {"rejections": "rejected intervals", "config": "settings"}
 
@@ -782,7 +780,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             )
         self.preview_stale = stale
         for plot in self.preview.plots:
-            plot.setOpacity(_STALE_OPACITY if stale else 1.0)
+            plot.setOpacity(STALE_OPACITY if stale else 1.0)
         if self.preview_job is None:
             self.preview_state.setStyleSheet(error_style(warning=True) if stale else "")
             self.preview_state.setText(text)

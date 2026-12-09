@@ -17,7 +17,9 @@ from dataclasses import dataclass, replace
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-__all__ = ["Colors", "Theme", "colors", "error_style", "is_dark", "restyle", "theme"]
+__all__ = [
+    "STALE_OPACITY", "Colors", "Theme", "colors", "error_style", "is_dark", "restyle", "theme",
+]
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,10 @@ def colors() -> Colors:
         return LIGHT
     base = QtWidgets.QApplication.instance().palette().color(QtGui.QPalette.ColorRole.Base)
     return replace(DARK, background=base.name())
+
+
+# the opacity of a plot that is out of date
+STALE_OPACITY = 0.35
 
 
 def error_style(warning: bool = False) -> str:

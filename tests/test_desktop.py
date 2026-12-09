@@ -962,7 +962,7 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
     form.penalty.setText("30, inf")
     form.block_s.setValue(60.0)
-    form.event_types.setText("REWmag, pel")
+    form.event_types.set_names(["REWmag", "pel"])
     assert w.recipe("templates") == recipe
     job = _run(w, "templates")
     assert job.state is JobState.DONE
@@ -1054,6 +1054,129 @@ def _raster(view, events, types):
         for name in sorted(set(names))
     }
     return drawn, expected
+
+
+def _types_listed(form) -> list:
+    """The event types of the template form, each with whether it is
+    checked."""
+    items = form.event_types.list
+    return [
+        (items.item(i).text(), items.item(i).checkState() == QtCore.Qt.CheckState.Checked)
+        for i in range(items.count())
+    ]
+
+
+def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    form = w.template_form
+
+    def after(steps):
+        events = type(EVENTS)(steps).run(pre)
+        return sorted(set(events.index.get_level_values("event_id")))
+
+    # the raw types, all checked: every type is fitted
+    assert _types_listed(form) == [(name, True) for name in w.raw_types()]
+    assert form.values()["event_types"] is None
+    w.add_step(STEPS[0])
+    relabelled = after(STEPS[:1])
+    assert _types_listed(form) == [(name, True) for name in relabelled]
+    # one unchecked: the others are fitted, in the order of their names
+    form.event_types.list.item(relabelled.index("pel")).setCheckState(QtCore.Qt.CheckState.Unchecked)
+    rest = tuple(name for name in relabelled if name != "pel")
+    assert form.values()["event_types"] == rest
+    assert w.recipe("templates").event_types == rest
+    # the types that a step adds come checked; the one unchecked stays so
+    w.add_step(STEPS[1])
+    added = after(STEPS[:2])
+    assert {"REWmag", "NOREWmag"} <= set(added) - set(relabelled)
+    assert _types_listed(form) == [(name, name != "pel") for name in added]
+    assert form.values()["event_types"] == tuple(name for name in added if name != "pel")
+    # and leave with it
+    w.remove_step(1)
+    assert _types_listed(form) == [(name, name != "pel") for name in relabelled]
+    # none checked: nothing runs, and the form says why
+    form.event_types.none_button.click()
+    assert not any(checked for _, checked in _types_listed(form))
+    with pytest.raises(ValueError, match="Check at least one event type"):
+        form.values()
+    assert not w.run("templates")
+    assert "Check at least one event type" in w.state.text()
+    form.event_types.all_button.click()
+    assert form.values()["event_types"] is None
+    # the types of a recipe keep its order; one the events do not have
+    # stays while it is checked, marked
+    form.event_types.set_names(["pel", "mag", "gone"])
+    listed = _types_listed(form)
+    assert listed[:3] == [("pel", True), ("mag", True), ("gone (no events)", True)]
+    assert all(not checked for _, checked in listed[3:])
+    assert form.values()["event_types"] == ("pel", "mag", "gone")
+    form.event_types.list.item(2).setCheckState(QtCore.Qt.CheckState.Unchecked)
+    assert form.values()["event_types"] == ("pel", "mag")
+    w.add_step(STEPS[1])
+    assert "gone (no events)" not in [text for text, _ in _types_listed(form)]
+
+
+def test_a_result_out_of_date_is_greyed_out(analysis, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    form.event_types.set_names(["REWmag", "pel"])
+    form.min_events.setValue(1)
+    assert _run(w, "templates").state is JobState.DONE
+    view = w.template_view
+    plots = [view.top_plot.getPlotItem()] + [widget.getPlotItem() for widget in view.panel_plots]
+
+    def stale(changes):
+        assert w.stale_changes("templates") == changes
+        if changes:
+            assert view.stale_text.startswith("Out of date: the ")
+            assert view.stale.isVisibleTo(view)
+            assert all(plot.opacity() == themes.STALE_OPACITY for plot in plots)
+        else:
+            assert view.stale_text is None and not view.stale.isVisibleTo(view)
+            assert all(plot.opacity() == 1.0 for plot in plots)
+
+    stale([])
+    # the events: a raw type left out
+    w.set_excluded_types(["rlp"])
+    stale(["events"])
+    assert "the events changed since these templates ran" in view.stale_text
+    w.set_excluded_types([])
+    stale([])
+    # the run form: a value, one that does not read, and the types
+    form.window.setText("-1, 3")
+    stale(["form"])
+    assert "the run form changed" in view.stale_text
+    form.window.setText("-1")
+    stale(["form"])
+    form.window.setText("-1.0, 2.0")
+    stale([])
+    form.event_types.all_button.click()
+    stale(["form"])
+    form.event_types.set_names(["REWmag", "pel"])
+    stale([])
+    # the data, and two at once
+    quantity = w.quantity_box.currentText()
+    w.quantity_box.setCurrentText("dff" if quantity == "z" else "z")
+    stale(["data"])
+    form.window.setText("-1, 3")
+    stale(["data", "form"])
+    assert "the data and the run form changed" in view.stale_text
+    w.quantity_box.setCurrentText(quantity)
+    form.window.setText("-1.0, 2.0")
+    stale([])
+    # the view of the traces shows no result, so it is not greyed out
+    assert w.stale_changes("erts") == [] and w.ert_view.stale_text is None
+    # a saved analysis opened again is up to date
+    assert w.save_analysis("tpl")
+    w.wait_for_analyses()
+    other = analysis(tmp_path)
+    assert other.open_analysis("tpl")
+    assert other.stale_changes("templates") == []
+    assert other.template_view.stale_text is None
 
 
 def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
@@ -1165,7 +1288,7 @@ def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path
     form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
     form.penalty.setText("30, inf")
     form.block_s.setValue(60.0)
-    form.event_types.setText("REWmag, pel")
+    form.event_types.set_names(["REWmag", "pel"])
     assert w.recipe("templates") == recipe
     assert _run(w, "templates").state is JobState.DONE
     tables = w.shown["tables"]
