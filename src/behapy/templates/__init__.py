@@ -41,7 +41,7 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
-from ..events import check_events
+from ..events import _checked_progress, check_events
 from . import pooling as _pl
 from . import solvers as _sv
 from .solvers import bspline_basis, raised_cosine_basis
@@ -182,6 +182,15 @@ class TemplateFit:
         cv_error: With ``Shrink`` and ``penalty="cv"``, the held-out
             mean squared error of the chosen penalties, in squared units
             of the data. None otherwise.
+        group_templates: With ``Shrink``, the templates of the groups
+            of the tree, towards which those of the recordings are
+            shrunk: a list with one Series per grouping level of
+            ``pooling.levels``, from the recording upwards, and then
+            the template of all recordings, the root of the tree. Each
+            is named ``template`` and indexed by the names of its level
+            (none for the root), ``event_id`` and ``offset``, and
+            sorted by its index; with ``levels=()`` the list holds the
+            root alone. None otherwise.
     """
 
     templates: pd.Series
@@ -196,6 +205,7 @@ class TemplateFit:
     event_types: list
     penalties: Optional[list] = None
     cv_error: Optional[float] = None
+    group_templates: Optional[list] = None
 
 
 @dataclass
@@ -386,7 +396,7 @@ def _as_lists(penalties: Optional[list]) -> Optional[list]:
 
 
 def _shrunk_templates(
-    data, events, window, fs, shrink: Shrink, weights, event_types
+    data, events, window, fs, shrink: Shrink, weights, event_types, progress=None
 ) -> TemplateFit:
     """Templates per recording, shrunk along the tree of ``shrink.levels``.
 
@@ -430,6 +440,7 @@ def _shrunk_templates(
             event_types=list(types),
             penalties=_as_lists(penalties),
             cv_error=None,
+            group_templates=[_own_names(pd.Series(dtype=float)) for _ in range(len(tree_levels) + 1)],
         )
 
     if len(data) == 0:
@@ -444,6 +455,7 @@ def _shrunk_templates(
             event_scales=weights,
             valid=None,
             event_types=types,
+            progress=progress,
         )
 
     blocks = statistics(types)
@@ -475,11 +487,12 @@ def _shrunk_templates(
                 "give a shorter block_s or the penalties"
             )
         penalties, cv_error, _ = _pl.choose_lambdas(
-            _pl.BlockCV(blocks, int(folds), types=types), tree
+            _pl.BlockCV(blocks, int(folds), types=types), tree, progress=progress
         )
     Ap, bp, _, a, n, sy = _pl.profile_intercept(stats.A, stats.b, stats.yy)
     col_type = np.repeat(np.arange(len(types)), stats.n_coef)
-    beta = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type).beta
+    solution = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type)
+    beta = solution.beta
     offsets_s = stats.offsets / stats.fs
     if stats.id_names:
         templates = _pl.templates_series(
@@ -495,6 +508,15 @@ def _shrunk_templates(
     # and the event types in the order of ``types``; the result is
     # sorted by its index, as that of the other values of pooling is.
     templates = templates.sort_index()
+    # the templates of the groups of each level, and of the root
+    group_templates = []
+    level_keys = _pl.level_keys(stats.keys, stats.id_names, tree_levels)
+    for names, keys, nodes in zip(tree_levels, level_keys, solution.nodes):
+        group_templates.append(
+            _own_names(_pl.templates_series(nodes, keys, names, types, offsets_s).sort_index())
+        )
+    root = _pl.templates_series(solution.nodes[-1], [(0,)], ["all"], types, offsets_s)
+    group_templates.append(_own_names(root.droplevel("all").sort_index()))
     n_events, n_unmatched = _counts(stats)
     return TemplateFit(
         templates=_own_names(templates),
@@ -513,6 +535,7 @@ def _shrunk_templates(
         event_types=list(types),
         penalties=_as_lists(penalties),
         cv_error=cv_error,
+        group_templates=group_templates,
     )
 
 
@@ -528,6 +551,7 @@ def build_templates(
     min_events: int = 10,
     weights: Optional[pd.Series] = None,
     event_types: Optional[Iterable] = None,
+    progress=None,
 ) -> TemplateFit:
     """Level 1: one response template per event type.
 
@@ -587,6 +611,19 @@ def build_templates(
             ignored. None fits all types in ``events``, sorted. With
             ``Shrink``, a type of which no event has a data sample in
             any recording is left out, and a warning names it.
+        progress: None, or a function called as ``progress(done, total,
+            recording)`` after each recording: ``done`` recordings of
+            ``total``, and ``recording`` the tuple of the values of its
+            recording levels (``()`` for data without any). An exception
+            that it raises ends the call.
+            It is called as the statistics of the recordings are
+            accumulated. With ``Shrink`` they are accumulated once per
+            time block, so ``done`` and ``total`` count recordings times
+            blocks (twice over when a type is left out). The choice of
+            the penalties (``penalty="cv"``) comes next, and calls it
+            after each of its held-out errors with ``recording`` the
+            string ``"penalty search"``: a count of its own, of at most
+            ``total`` (``pooling.choose_lambdas``).
 
     Returns:
         TemplateFit. Its ``templates`` is the Series of the templates.
@@ -608,6 +645,7 @@ def build_templates(
             a basis.
     """
     pooling = _pooling_value(pooling)
+    progress = _checked_progress(progress)
     data_s, events_s, weights_s = _for_solvers(data, events, fs, weights)
     if isinstance(pooling, Shrink):
         if not intercept or basis is not None:
@@ -616,7 +654,7 @@ def build_templates(
                 "and is not available with a basis"
             )
         return _shrunk_templates(
-            data_s, events_s, window, fs, pooling, weights_s, event_types
+            data_s, events_s, window, fs, pooling, weights_s, event_types, progress
         )
     if pooling == "all":
         by = None
@@ -642,6 +680,7 @@ def build_templates(
         valid=None,
         event_types=event_types,
         basis=basis,
+        progress=progress,
     )
     solution = _sv.solve_templates(
         stats, by=by, min_events=min_events, intercept=intercept
@@ -670,6 +709,7 @@ def fit_event_scales(
     *,
     fs: float,
     non_negative: bool = True,
+    progress=None,
 ) -> pd.DataFrame:
     """Level 2: one scale per event on the template of its type.
 
@@ -707,6 +747,11 @@ def fit_event_scales(
             above, and a scale of 0 is one held at that bound. If False,
             the scales are the unconstrained least-squares solution,
             negative ones included, as in earlier versions.
+        progress: None, or a function called as ``progress(done, total,
+            recording)`` after each recording: ``done`` recordings of
+            ``total``, and ``recording`` the tuple of the values of its
+            recording levels (``()`` for data without any). An exception
+            that it raises ends the call.
 
     Returns:
         DataFrame with one row per event of the recordings in ``data``,
@@ -754,6 +799,7 @@ def fit_event_scales(
             "the recording levels), as TemplateFit.templates is; their index "
             f"levels are {names}"
         )
+    progress = _checked_progress(progress)
     data_s, events_s, _ = _for_solvers(data, events, fs)
     scales = _sv.fit_event_scales(
         data_s,
@@ -761,6 +807,7 @@ def fit_event_scales(
         templates.rename_axis(index={"event_id": "event"}),
         valid=None,
         non_negative=bool(non_negative),
+        progress=progress,
     )
     if len(scales) == 0:
         # The solver returns a frame without index names that has two of
@@ -789,6 +836,7 @@ def two_level_fit(
     pooling,
     per_event: bool = True,
     non_negative: bool = True,
+    progress=None,
     **build_templates_arguments,
 ) -> TwoLevelFit:
     """Both levels: templates per event type, then a scale per event.
@@ -809,6 +857,8 @@ def two_level_fit(
         non_negative: As in ``fit_event_scales``: if True (the
             default), every scale is zero or above. Not used when
             ``per_event`` is False.
+        progress: As in ``build_templates``, passed to both calls, so
+            that ``done`` counts the recordings again for level 2.
         **build_templates_arguments: The other arguments of
             ``build_templates`` (``intercept``, ``basis``,
             ``min_events``, ``weights``, ``event_types``).
@@ -831,11 +881,14 @@ def two_level_fit(
             f"non_negative must be True or False, got {non_negative!r}"
         )
     fit = build_templates(
-        data, events, window, fs=fs, pooling=pooling, **build_templates_arguments
+        data, events, window, fs=fs, pooling=pooling, progress=progress,
+        **build_templates_arguments,
     )
     if not per_event:
         return TwoLevelFit(fit=fit, scales=None, non_negative=None)
-    scales = fit_event_scales(data, events, fit, fs=fs, non_negative=non_negative)
+    scales = fit_event_scales(
+        data, events, fit, fs=fs, non_negative=non_negative, progress=progress
+    )
     return TwoLevelFit(fit=fit, scales=scales, non_negative=bool(non_negative))
 
 

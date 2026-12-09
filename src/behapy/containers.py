@@ -8,6 +8,9 @@
 - ``Derivative``: one derivative of a project, as ``Dataset.derivative``
   returns it: the table of its recordings, their events, and the dF/F of
   all recordings of a signal.
+- ``Analysis``: an analysis of a derivative saved in the project, as
+  ``Dataset.load_analysis`` returns it: its recipe, its tables, the
+  script that makes them, and what it was made from.
 
 Nothing here is kept in ``DataFrame.attrs``: the sampling rate, the
 types and references of the channels and the fit records are fields.
@@ -16,15 +19,16 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
     from .dataset import Dataset, RecordingId
 
-__all__ = ["Raw", "Preprocessed", "Derivative", "OldFormatError", "QUANTITIES"]
+__all__ = ["Raw", "Preprocessed", "Derivative", "Analysis", "OldFormatError", "QUANTITIES"]
 
 # The quantities that a preprocessed recording can hold for a signal, in
 # the order of its columns. A method writes those it produces.
@@ -351,9 +355,101 @@ class Derivative:
         """
         return self._series(signal, mixed_methods, "z")
 
+    def without(self, **levels) -> "Derivative":
+        """The derivative without some of its recordings.
+
+        Args:
+            levels: For any of the five names of a recording, one value
+                or several, as in ``without(subject="s3", task=["a",
+                "b"])``. A recording that has one of them is left out,
+                with its events.
+
+        Returns:
+            A Derivative of the same project and name that holds the
+            other recordings and their events. A value that no recording
+            has leaves out nothing. ``Dataset.derivative`` with filters
+            keeps recordings by their names; this leaves them out.
+
+        Raises:
+            TypeError: For a name that is not one of the five, or a value
+                that is not a string.
+        """
+        from .dataset import RecordingId
+
+        unknown = [name for name in levels if name not in RecordingId.LEVELS]
+        if unknown:
+            raise TypeError(
+                f"Unknown name(s) {', '.join(map(repr, unknown))}; recordings are "
+                f"named by {', '.join(RecordingId.LEVELS)}."
+            )
+        values = {
+            name: (value,) if isinstance(value, str) else tuple(value)
+            for name, value in levels.items()
+        }
+        for name, given in values.items():
+            if not all(isinstance(v, str) for v in given):
+                raise TypeError(f"The values of {name} must be strings, not {levels[name]!r}.")
+
+        def kept(index: pd.MultiIndex) -> np.ndarray:
+            keep = np.ones(len(index), dtype=bool)
+            for name, given in values.items():
+                keep &= ~index.get_level_values(name).isin(given)
+            return keep
+
+        return replace(
+            self,
+            recordings=self.recordings.loc[kept(self.recordings.index)],
+            events=self.events.loc[kept(self.events.index)],
+        )
+
     def __repr__(self):
         n = len(self.recordings.index.droplevel("signal").unique())
         return (
             f"Derivative({self.name!r} of {self.dataset!r}: {n} recordings, "
             f"signals {self.signals})"
+        )
+
+
+@dataclass(eq=False)
+class Analysis:
+    """An analysis of a derivative, saved in the project.
+
+    ``Dataset.save_analysis`` writes it to ``derivatives/<name>/`` and
+    ``Dataset.load_analysis`` reads it back.
+
+    Args:
+        name: The name of the analysis, the name of its folder.
+        source: The name of the derivative it analysed.
+        tables: Its outputs, frames by name; empty when it was loaded
+            without them.
+        table_names: The names of its tables, sorted.
+        recipe: The arguments of the calls that made it, in a form JSON
+            holds (the recipes of ``behapy.workbench`` give theirs with
+            ``recipe_to_dict``), or None.
+        script: A Python script that makes the tables again, or None.
+        recordings: The recordings of the source that it read, sorted.
+        fingerprints: The SHA-256 of the stored files of each of those
+            recordings and of its events file, by recording, when it was
+            saved: ``Dataset.analysis_is_stale`` compares them with the
+            files as they are.
+        configs: The config each of those recordings was preprocessed
+            with (``Preprocessed.config``), by recording.
+        behapy_version: The version of behapy that saved it.
+    """
+
+    name: str
+    source: str
+    tables: dict
+    table_names: list
+    recipe: dict | None
+    script: str | None
+    recordings: list
+    fingerprints: dict
+    configs: dict
+    behapy_version: str
+
+    def __repr__(self):
+        return (
+            f"Analysis({self.name!r} of {self.source!r}: tables {self.table_names}, "
+            f"{len(self.recordings)} recordings)"
         )

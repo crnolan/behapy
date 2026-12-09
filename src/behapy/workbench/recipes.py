@@ -1,0 +1,917 @@
+"""Recipes: the event-extraction half of the workbench, as data.
+
+A recipe holds the arguments of the calls of an analysis, and nothing
+else. ``run(derivative)`` makes the calls on a ``Derivative``, and
+``to_script(derivative)`` writes a Python script that makes the same
+calls with the same arguments, importing only behapy, numpy and pandas,
+so that what the app computes can be computed again without it, to the
+last bit.
+
+- ``EventsRecipe``: the events of the derivative, without the
+  recordings it leaves out (``exclude_levels``, which the other recipes
+  leave out of their data too) and the event types it leaves out
+  (``exclude_types``), changed by its steps in order: ``Relabel`` (rename event types by the value of a recording
+  level, as ``examples/analyse.py`` does by recording site),
+  ``FindEvents`` (``behapy.events.find_events``) and ``SelectTypes``.
+- ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
+  one signal, with the events of its events recipe.
+- ``TemplateRecipe``: ``behapy.templates.two_level_fit`` (the templates
+  of ``build_templates``, then the scales of ``fit_event_scales``) on the
+  dF/F or the z of one signal, with the events of its events recipe.
+
+``tables(result)`` gives the outputs of a recipe as frames by name: the
+script writes each to ``<name>.parquet`` in its output folder.
+``save_analysis(derivative, result, name)`` saves them as an
+analysis of the project (``Dataset.save_analysis``), with the recipe
+and its script.
+
+``recipe_to_dict`` and ``recipe_from_dict`` give a recipe as a value
+that JSON holds, and back: the form in which an analysis keeps it.
+"""
+
+from __future__ import annotations
+
+import math
+import numbers
+from dataclasses import dataclass, field, fields
+
+import numpy as np
+import pandas as pd
+
+from behapy import __version__
+from behapy.containers import Derivative
+from behapy.dataset import RecordingId
+from behapy.events import extract_erts, find_events
+from behapy.templates import (
+    Group,
+    Shrink,
+    TwoLevelFit,
+    bspline_basis,
+    raised_cosine_basis,
+    two_level_fit,
+)
+
+__all__ = [
+    "BASES",
+    "EventsRecipe",
+    "ErtRecipe",
+    "FindEvents",
+    "QUANTITIES",
+    "Relabel",
+    "SelectTypes",
+    "TemplateRecipe",
+    "recipe_from_dict",
+    "recipe_to_dict",
+]
+
+# The quantities of a signal that a recipe can analyse: the methods of
+# Derivative of the same names
+QUANTITIES = ("dff", "z")
+# The bases of a template, by name: the functions of behapy.templates
+BASES = {"bspline": bspline_basis, "raised_cosine": raised_cosine_basis}
+
+
+# ----------------------------------------------------------------------
+# Values and code
+
+
+def _literal(value) -> str:
+    """Python code for a value of a recipe, that gives the value back."""
+    if value is None or isinstance(value, (bool, str)):
+        return repr(value)
+    if isinstance(value, numbers.Integral):
+        return repr(int(value))
+    if isinstance(value, numbers.Real):
+        value = float(value)
+        if math.isnan(value):
+            return 'float("nan")'
+        if math.isinf(value):
+            return 'float("inf")' if value > 0 else '-float("inf")'
+        return repr(value)
+    if isinstance(value, tuple):
+        items = [_literal(v) for v in value]
+        return "(" + ", ".join(items) + ("," if len(items) == 1 else "") + ")"
+    if isinstance(value, list):
+        return "[" + ", ".join(_literal(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_literal(k)}: {_literal(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, (Group, Shrink)):
+        arguments = ", ".join(f"{f.name}={_literal(getattr(value, f.name))}" for f in fields(value))
+        return f"{type(value).__name__}({arguments})"
+    raise TypeError(f"A recipe cannot hold {value!r}.")
+
+
+def _call(target: str, function: str, positional, keywords: dict) -> list:
+    """The lines of ``target = function(*positional, **keywords)``."""
+    arguments = [*positional, *(f"{k}={v}" for k, v in keywords.items())]
+    return [f"{target} = {function}(", *(f"    {a}," for a in arguments), ")"]
+
+
+def _number(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(f"{name} must be a number, not {value!r}.")
+    return float(value)
+
+
+def _pair(value, name: str) -> tuple:
+    """``(start, end)`` in seconds, as floats."""
+    try:
+        start, end = value
+    except (TypeError, ValueError):
+        raise TypeError(f"{name} must be (start, end) in seconds, not {value!r}.") from None
+    return (_number(start, name), _number(end, name))
+
+
+def _window(value, name: str):
+    """One window, or one per event type in a dict."""
+    if isinstance(value, dict):
+        return {str(k): _pair(v, f"{name}[{k!r}]") for k, v in value.items()}
+    return _pair(value, name)
+
+
+def _names(value, name: str) -> tuple:
+    """One name or several, as a tuple of strings."""
+    if isinstance(value, str):
+        return (value,)
+    names = tuple(value)
+    if not all(isinstance(n, str) for n in names):
+        raise TypeError(f"{name} must be names of event types, not {value!r}.")
+    return names
+
+
+def _level_pairs(value) -> tuple:
+    """Recordings left out, as sorted (name, value) pairs."""
+    if isinstance(value, dict):
+        value = [
+            (name, v) for name, given in value.items()
+            for v in ((given,) if isinstance(given, str) else given)
+        ]
+    pairs = []
+    for pair in value:
+        if not (isinstance(pair, (tuple, list)) and len(pair) == 2):
+            raise TypeError(f"exclude_levels must be (name, value) pairs, not {value!r}.")
+        name, v = pair
+        if name not in RecordingId.LEVELS:
+            raise TypeError(
+                f"{name!r} is not a name of a recording; they are {', '.join(RecordingId.LEVELS)}."
+            )
+        if not isinstance(v, str):
+            raise TypeError(f"The value of {name} left out must be a string, not {v!r}.")
+        pairs.append((name, v))
+    return tuple(sorted(set(pairs)))
+
+
+def _set(obj, **values):
+    for key, value in values.items():
+        object.__setattr__(obj, key, value)
+
+
+# ----------------------------------------------------------------------
+# The events
+
+
+@dataclass(frozen=True)
+class Relabel:
+    """Rename event types by the value of one recording level.
+
+    For example ``Relabel("label", {"RDMS": {"rlp": "ipsilp", "llp":
+    "contralp"}, "LDMS": {"rlp": "contralp", "llp": "ipsilp"}})`` names
+    the lever presses by the side of the recording site. An event of a
+    recording whose value has no entry, or of a type that the entry does
+    not name, keeps its type.
+
+    Attributes:
+        level: The recording level, such as ``"label"``.
+        names: For each value of the level, the new name of each event
+            type that is renamed.
+    """
+
+    level: str
+    names: dict
+
+    def __post_init__(self):
+        if self.level not in RecordingId.LEVELS:
+            raise ValueError(f"level must be one of {RecordingId.LEVELS}, not {self.level!r}.")
+        _set(self, names={str(k): {str(a): str(b) for a, b in v.items()} for k, v in self.names.items()})
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        events = events.reset_index("event_id")
+        events["event_id"] = [
+            self.names.get(value, {}).get(event, event)
+            for value, event in zip(events.index.get_level_values(self.level), events["event_id"])
+        ]
+        return events.set_index("event_id", append=True).sort_index()
+
+    def code(self, n: int) -> list:
+        names = f"names_{n}"
+        return [
+            f"# event types renamed by the value of {self.level!r}",
+            f"{names} = {_literal(self.names)}",
+            'events = events.reset_index("event_id")',
+            'events["event_id"] = [',
+            f"    {names}.get(value, {{}}).get(event, event)",
+            "    for value, event in zip(",
+            f'        events.index.get_level_values({self.level!r}), events["event_id"]',
+            "    )",
+            "]",
+            'events = events.set_index("event_id", append=True).sort_index()',
+        ]
+
+
+@dataclass(frozen=True)
+class FindEvents:
+    """``behapy.events.find_events``, the events it finds added as a new type.
+
+    The attributes are the arguments of ``find_events``, but
+    ``tolerance``, which is in seconds here (as a window is) and a
+    Timedelta there. A step adds what it finds to the events, so it
+    needs ``concatenate_as`` or ``bins``. What ``find_events`` takes
+    today is checked here: ``add_inverse_as`` needs one reference type,
+    and ``bins`` (a number of bins, or their edges in seconds) needs a
+    label for each bin.
+    """
+
+    reference: tuple
+    source: tuple
+    reject: tuple = ()
+    direction: str = "forward"
+    allow_exact_matches: bool = True
+    tolerance: float | None = None
+    concatenate_as: str | None = None
+    add_inverse_as: str | None = None
+    bins: int | tuple | None = None
+    labels: tuple | None = None
+
+    def __post_init__(self):
+        if self.concatenate_as is None and self.bins is None:
+            raise ValueError(
+                "A step of an events recipe adds the events it finds to the "
+                "events: give concatenate_as or bins."
+            )
+        if self.direction not in ("forward", "backward"):
+            raise ValueError(f"direction must be 'forward' or 'backward', not {self.direction!r}.")
+        reference = _names(self.reference, "reference")
+        if self.add_inverse_as is not None and len(reference) != 1:
+            raise ValueError("add_inverse_as needs one reference event type.")
+        bins, labels = self.bins, self.labels
+        if bins is not None:
+            if isinstance(bins, numbers.Integral) and not isinstance(bins, bool) and bins > 0:
+                bins, n_bins = int(bins), int(bins)
+            elif isinstance(bins, (str, numbers.Number)):
+                raise ValueError("bins must be a number of bins, or their edges in seconds.")
+            else:
+                bins = tuple(_number(b, "bins") for b in bins)
+                n_bins = len(bins) - 1
+            if labels is None or len(labels) != n_bins:
+                raise ValueError("bins needs labels: one name for each bin.")
+            labels = tuple(str(x) for x in labels)
+        _set(
+            self,
+            reference=reference,
+            source=_names(self.source, "source"),
+            reject=_names(self.reject, "reject"),
+            allow_exact_matches=bool(self.allow_exact_matches),
+            tolerance=None if self.tolerance is None else _number(self.tolerance, "tolerance"),
+            bins=bins,
+            labels=labels,
+        )
+
+    def _keywords(self) -> dict:
+        """The arguments of find_events but the events, those that are not
+        their defaults; ``tolerance`` in seconds. One reference or source
+        type is given as its name and several as a list, and the other
+        names as lists, as ``find_events`` takes them."""
+        keywords = {"reference": self.reference, "source": self.source}
+        for f in fields(self)[2:]:
+            value = getattr(self, f.name)
+            if value != f.default:
+                keywords[f.name] = value
+        for name in ("reference", "source"):
+            if len(keywords[name]) == 1:
+                keywords[name] = keywords[name][0]
+        return {k: list(v) if isinstance(v, tuple) else v for k, v in keywords.items()}
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        keywords = self._keywords()
+        if "tolerance" in keywords:
+            keywords["tolerance"] = pd.to_timedelta(keywords["tolerance"], unit="s")
+        return find_events(events, **keywords)
+
+    def code(self, n: int) -> list:
+        keywords = {k: _literal(v) for k, v in self._keywords().items()}
+        if "tolerance" in keywords:
+            keywords["tolerance"] = f'pd.to_timedelta({keywords["tolerance"]}, unit="s")'
+        return _call("events", "find_events", ["events"], keywords)
+
+
+@dataclass(frozen=True)
+class SelectTypes:
+    """Keep the events of some types only.
+
+    Attributes:
+        types: The event types that are kept.
+    """
+
+    types: tuple
+
+    def __post_init__(self):
+        _set(self, types=_names(self.types, "types"))
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        return events.loc[events.index.get_level_values("event_id").isin(self.types)]
+
+    def code(self, n: int) -> list:
+        return [
+            "events = events.loc[",
+            f'    events.index.get_level_values("event_id").isin({_literal(self.types)})',
+            "]",
+        ]
+
+
+STEPS = (Relabel, FindEvents, SelectTypes)
+
+
+def _check_whole(derivative: Derivative) -> None:
+    """A script reads the whole derivative; refuse one made with filters."""
+    stored = set(derivative.dataset.preprocessed(derivative.name))
+    held = {RecordingId(*key[:-1]) for key in derivative.recordings.index}
+    if held != stored:
+        raise ValueError(
+            f"The derivative {derivative.name!r} holds {len(stored)} recordings and "
+            f"this Derivative {len(held)}: a script reads the whole derivative, so "
+            "give the Derivative of Dataset.derivative(name) without filters."
+        )
+
+
+class _Script:
+    """What a recipe adds to the parts of a script."""
+
+    title = ""
+
+    def _imports(self) -> dict:
+        return {}
+
+    def _lines(self) -> list:
+        return []
+
+    def _writes(self) -> list:
+        """(name, expression) of each table that the script writes."""
+        return []
+
+    def _more_writes(self) -> list:
+        """Lines that write the tables whose number the result decides."""
+        return []
+
+    def to_script(self, derivative: Derivative, output=None, *, analysis=None) -> str:
+        """A Python script that makes the calls of ``run`` on the derivative.
+
+        It imports only behapy, numpy and pandas, and reads the derivative
+        through ``Dataset(root).derivative(name)``.
+
+        Args:
+            derivative: The derivative, which must hold all its
+                recordings (a Derivative made without filters).
+            output: A folder into which the script writes each table of
+                ``tables`` as ``<name>.parquet``, or None for a script
+                that writes nothing.
+            analysis: The name of an analysis, for the script that
+                ``save_analysis`` keeps as
+                ``derivatives/<analysis>/script.py``:
+                it finds the project from its own path, two folders up,
+                and writes the tables beside itself, so that it still
+                runs when the project is moved. Not with ``output``.
+
+        Raises:
+            ValueError: If the Derivative was made with filters, or both
+                ``output`` and ``analysis`` are given.
+        """
+        _check_whole(derivative)
+        if output is not None and analysis is not None:
+            raise ValueError("Give output or analysis, not both.")
+        imports = {"behapy.dataset": {"Dataset"}}
+        for module, names in self._imports().items():
+            imports.setdefault(module, set()).update(names)
+        lines = [
+            f'"""{self.title}.',
+            "",
+            f"Written by the behapy workbench (behapy {__version__}).",
+            '"""',
+        ]
+        lines += ["from pathlib import Path", "", "import numpy as np", "import pandas as pd", ""]
+        for module in sorted(imports):
+            lines.append(f"from {module} import {', '.join(sorted(imports[module]))}")
+        root = f"Path({_literal(str(derivative.dataset.root))})"
+        folder = None if output is None else f"Path({_literal(str(output))})"
+        if analysis is not None:
+            # the script is derivatives/<analysis>/script.py
+            root = "Path(__file__).resolve().parents[2]"
+            folder = "Path(__file__).resolve().parent"
+        lines += ["", f"ROOT = {root}", f"DERIVATIVE = {_literal(derivative.name)}"]
+        if folder is not None:
+            lines.append(f"OUTPUT = {folder}")
+        lines += ["", "pre = Dataset(ROOT).derivative(DERIVATIVE)", ""]
+        lines += self._lines()
+        if folder is not None:
+            lines += ["", "OUTPUT.mkdir(parents=True, exist_ok=True)"]
+            for name, expression in self._writes():
+                lines.append(f'{expression}.to_parquet(OUTPUT / "{name}.parquet")')
+            lines += self._more_writes()
+        return "\n".join(lines) + "\n"
+
+    def save_analysis(self, derivative: Derivative, result, name: str, *,
+                      overwrite: bool = False):
+        """Save a result of ``run`` as an analysis of the project.
+
+        ``Dataset.save_analysis`` writes ``derivatives/<name>/``: the
+        tables of the result, this recipe (``recipe_to_dict``) and its
+        script (``to_script`` with ``analysis=name``), which makes the
+        tables again.
+
+        Args:
+            derivative: The derivative that ``run`` was given, which must
+                hold all its recordings.
+            result: What ``run`` returned.
+            name: The name of the analysis.
+            overwrite: Whether to replace an analysis of that name.
+
+        Returns:
+            The folder of the analysis, a ``pathlib.Path``.
+
+        Raises:
+            ValueError, FileExistsError, FileNotFoundError: As
+            ``Dataset.save_analysis``; ValueError also if the Derivative
+            was made with filters.
+        """
+        script = self.to_script(derivative, analysis=name)
+        return derivative.dataset.save_analysis(
+            name,
+            self.tables(result),
+            source=derivative.name,
+            recipe=recipe_to_dict(self),
+            script=script,
+            overwrite=overwrite,
+        )
+
+
+@dataclass(frozen=True)
+class EventsRecipe(_Script):
+    """The events of a derivative, changed by steps in order.
+
+    Attributes:
+        steps: ``Relabel``, ``FindEvents`` and ``SelectTypes`` steps.
+        exclude_types: Event types of the events files whose events are
+            left out before the steps, sorted. A name that the events do
+            not hold leaves out nothing.
+        exclude_levels: The recordings left out, by the values of their
+            names: ``(name, value)`` pairs, sorted, such as
+            ``(("subject", "s3"),)``; a dict of a name to one value or
+            several is taken too. A recording that has one of them is
+            left out: its events here, and its data in the ``ErtRecipe``
+            or ``TemplateRecipe`` that has these events
+            (``Derivative.without``).
+    """
+
+    steps: tuple = ()
+    exclude_types: tuple = ()
+    exclude_levels: tuple = ()
+
+    def __post_init__(self):
+        steps = tuple(self.steps)
+        for step in steps:
+            if not isinstance(step, STEPS):
+                raise TypeError(f"A step of an events recipe is one of {[s.__name__ for s in STEPS]}, not {step!r}.")
+        excluded = tuple(sorted(set(_names(self.exclude_types, "exclude_types"))))
+        _set(self, steps=steps, exclude_types=excluded,
+             exclude_levels=_level_pairs(self.exclude_levels))
+
+    def levels(self) -> dict:
+        """``exclude_levels`` as the arguments of ``Derivative.without``."""
+        out = {}
+        for name, value in self.exclude_levels:
+            out.setdefault(name, []).append(value)
+        return out
+
+    def kept(self, derivative: Derivative) -> Derivative:
+        """The derivative without the recordings left out."""
+        return derivative.without(**self.levels()) if self.exclude_levels else derivative
+
+    @property
+    def title(self) -> str:
+        return "The events of the events recipe"
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        """The events without the recordings and the types left out, after
+        each step in turn."""
+        for name, value in self.exclude_levels:
+            events = events.loc[events.index.get_level_values(name) != value]
+        if self.exclude_types:
+            events = events.loc[~events.index.get_level_values("event_id").isin(self.exclude_types)]
+        for step in self.steps:
+            events = step.apply(events)
+        return events
+
+    def run(self, derivative: Derivative) -> pd.DataFrame:
+        """The events of the derivative after each step in turn."""
+        return self.apply(derivative.events)
+
+    def tables(self, events: pd.DataFrame) -> dict:
+        return {"events": events}
+
+    def _imports(self) -> dict:
+        if any(isinstance(step, FindEvents) for step in self.steps):
+            return {"behapy.events": {"find_events"}}
+        return {}
+
+    def _lines(self) -> list:
+        lines = []
+        if self.exclude_levels:
+            arguments = ", ".join(f"{name}={_literal(tuple(values))}" for name, values in self.levels().items())
+            lines += ["# the recordings left out, with their events", f"pre = pre.without({arguments})"]
+        lines += ["events = pre.events"]
+        if self.exclude_types:
+            lines += [
+                "# the event types left out",
+                "events = events.loc[",
+                f'    ~events.index.get_level_values("event_id").isin({_literal(self.exclude_types)})',
+                "]",
+            ]
+        for n, step in enumerate(self.steps, start=1):
+            lines += step.code(n)
+        return lines
+
+    def _writes(self) -> list:
+        return [("events", "events")]
+
+
+def _data_lines(signal: str, quantity: str, mixed_methods: str) -> list:
+    return [
+        f"SIGNAL = {_literal(signal)}",
+        f"data = pre.{quantity}(SIGNAL, mixed_methods={_literal(mixed_methods)})",
+        "fs = pre.fs(SIGNAL)",
+    ]
+
+
+def _check_data(quantity: str, mixed_methods: str) -> None:
+    if quantity not in QUANTITIES:
+        raise ValueError(f"quantity must be one of {QUANTITIES}, not {quantity!r}.")
+    if mixed_methods not in ("raise", "allow"):
+        raise ValueError(f"mixed_methods must be 'raise' or 'allow', not {mixed_methods!r}.")
+
+
+def _data(derivative: Derivative, signal: str, quantity: str, mixed_methods: str) -> pd.Series:
+    return getattr(derivative, quantity)(signal, mixed_methods=mixed_methods)
+
+
+@dataclass(frozen=True)
+class ErtRecipe(_Script):
+    """Event-related traces of one signal: ``behapy.events.extract_erts``.
+
+    Attributes:
+        signal: The signal.
+        window: ``(start, end)`` of a trace in seconds, or one such pair
+            per event type in a dict.
+        method: None, ``"baseline"`` or ``"z"``, as in ``extract_erts``.
+        baseline_window: As in ``extract_erts``; needed with ``method``.
+        quantity: ``"dff"`` or ``"z"``: ``Derivative.dff`` or
+            ``Derivative.z``.
+        mixed_methods: As in ``Derivative.dff``.
+        events: The events recipe.
+    """
+
+    signal: str
+    window: object
+    method: str | None = None
+    baseline_window: object = None
+    quantity: str = "dff"
+    mixed_methods: str = "raise"
+    events: EventsRecipe = field(default_factory=EventsRecipe)
+
+    def __post_init__(self):
+        _check_data(self.quantity, self.mixed_methods)
+        if self.method not in (None, "baseline", "z"):
+            raise ValueError(f"method must be None, 'baseline' or 'z', not {self.method!r}.")
+        _set(
+            self,
+            window=_window(self.window, "window"),
+            baseline_window=(
+                None if self.baseline_window is None
+                else _window(self.baseline_window, "baseline_window")
+            ),
+        )
+
+    @property
+    def title(self) -> str:
+        return f"Event-related traces of the {self.quantity} of {self.signal!r}"
+
+    def _keywords(self) -> dict:
+        return {
+            "window": self.window,
+            "method": self.method,
+            "baseline_window": self.baseline_window,
+        }
+
+    def run(self, derivative: Derivative, *, progress=None) -> pd.DataFrame:
+        """The traces, as ``extract_erts`` returns them.
+
+        Args:
+            derivative: The derivative.
+            progress: As in ``extract_erts``.
+        """
+        # without the recordings that the events recipe leaves out
+        derivative = self.events.kept(derivative)
+        data = _data(derivative, self.signal, self.quantity, self.mixed_methods)
+        events = self.events.run(derivative)
+        return extract_erts(
+            data, events, **self._keywords(), progress=progress, fs=derivative.fs(self.signal)
+        )
+
+    def tables(self, erts: pd.DataFrame) -> dict:
+        return {"erts": erts}
+
+    def _imports(self) -> dict:
+        imports = {"behapy.events": {"extract_erts"}}
+        for module, names in self.events._imports().items():
+            imports.setdefault(module, set()).update(names)
+        return imports
+
+    def _lines(self) -> list:
+        keywords = {k: _literal(v) for k, v in self._keywords().items()}
+        return [
+            *self.events._lines(),
+            "",
+            *_data_lines(self.signal, self.quantity, self.mixed_methods),
+            "",
+            *_call("erts", "extract_erts", ["data", "events"], {**keywords, "fs": "fs"}),
+        ]
+
+    def _writes(self) -> list:
+        return [("erts", "erts")]
+
+
+@dataclass(frozen=True)
+class TemplateRecipe(_Script):
+    """Templates and event scales of one signal: ``behapy.templates.two_level_fit``.
+
+    Attributes:
+        signal: The signal.
+        window: ``(start, end)`` of the templates in seconds.
+        pooling: ``"all"``, ``"recording"``, a ``Group`` or a ``Shrink``,
+            as in ``build_templates``.
+        intercept: As in ``build_templates``.
+        basis: None for one free value per offset, or ``(name,
+            n_basis)``: the basis function of ``BASES`` (``"bspline"``
+            or ``"raised_cosine"``) with ``n_basis`` functions, evaluated
+            at the sample offsets of the window,
+            ``np.arange(*np.round(np.array(window) * fs).astype(int))``.
+        min_events: As in ``build_templates``.
+        event_types: As in ``build_templates``; None for all.
+        per_event: As in ``two_level_fit``: whether the scale of every
+            event is fitted.
+        non_negative: As in ``two_level_fit``: whether the scales are
+            held at zero or above.
+        quantity: ``"dff"`` or ``"z"``: ``Derivative.dff`` or
+            ``Derivative.z``.
+        mixed_methods: As in ``Derivative.dff``.
+        events: The events recipe.
+    """
+
+    signal: str
+    window: tuple
+    pooling: object = "recording"
+    intercept: bool = True
+    basis: tuple | None = None
+    min_events: int = 10
+    event_types: tuple | None = None
+    per_event: bool = True
+    non_negative: bool = True
+    quantity: str = "dff"
+    mixed_methods: str = "raise"
+    events: EventsRecipe = field(default_factory=EventsRecipe)
+
+    def __post_init__(self):
+        _check_data(self.quantity, self.mixed_methods)
+        if not (isinstance(self.pooling, (Group, Shrink)) or self.pooling in ("all", "recording")):
+            raise ValueError(
+                f"pooling must be 'all', 'recording', a Group or a Shrink, not {self.pooling!r}."
+            )
+        basis = self.basis
+        if basis is not None:
+            name, n_basis = basis
+            if name not in BASES:
+                raise ValueError(f"The basis must be one of {list(BASES)}, not {name!r}.")
+            basis = (name, int(n_basis))
+        _set(
+            self,
+            window=_pair(self.window, "window"),
+            basis=basis,
+            intercept=bool(self.intercept),
+            per_event=bool(self.per_event),
+            non_negative=bool(self.non_negative),
+            min_events=int(self.min_events),
+            event_types=None if self.event_types is None else _names(self.event_types, "event_types"),
+        )
+
+    @property
+    def title(self) -> str:
+        return f"Templates and event scales of the {self.quantity} of {self.signal!r}"
+
+    def basis_array(self, fs: float):
+        """The basis at the sample offsets of the window, or None."""
+        if self.basis is None:
+            return None
+        name, n_basis = self.basis
+        return BASES[name](np.arange(*np.round(np.array(self.window) * fs).astype(int)), n_basis)
+
+    def run(self, derivative: Derivative, *, progress=None) -> TwoLevelFit:
+        """The fit, as ``two_level_fit`` returns it.
+
+        Args:
+            derivative: The derivative.
+            progress: As in ``two_level_fit``.
+        """
+        # without the recordings that the events recipe leaves out
+        derivative = self.events.kept(derivative)
+        data = _data(derivative, self.signal, self.quantity, self.mixed_methods)
+        fs = derivative.fs(self.signal)
+        events = self.events.run(derivative)
+        return two_level_fit(
+            data,
+            events,
+            self.window,
+            fs=fs,
+            pooling=self.pooling,
+            per_event=self.per_event,
+            non_negative=self.non_negative,
+            progress=progress,
+            intercept=self.intercept,
+            basis=self.basis_array(fs),
+            min_events=self.min_events,
+            event_types=self.event_types,
+        )
+
+    def tables(self, fit: TwoLevelFit) -> dict:
+        tables = {
+            "templates": fit.fit.templates.to_frame(),
+            "intercepts": fit.fit.intercepts.to_frame(),
+            "n_events": fit.fit.n_events,
+            "n_unmatched": fit.fit.n_unmatched.to_frame(),
+        }
+        if fit.scales is not None:
+            tables["scales"] = fit.scales
+        # with Shrink, the templates of the groups of each level and of
+        # all recordings, from the recording upwards
+        for k, group in enumerate(fit.fit.group_templates or ()):
+            tables[f"group_templates_{k}"] = group.to_frame()
+        return tables
+
+    def _imports(self) -> dict:
+        names = {"two_level_fit"}
+        if isinstance(self.pooling, (Group, Shrink)):
+            names.add(type(self.pooling).__name__)
+        if self.basis is not None:
+            names.add(BASES[self.basis[0]].__name__)
+        imports = {"behapy.templates": names}
+        for module, more in self.events._imports().items():
+            imports.setdefault(module, set()).update(more)
+        return imports
+
+    def _lines(self) -> list:
+        lines = [
+            *self.events._lines(),
+            "",
+            *_data_lines(self.signal, self.quantity, self.mixed_methods),
+            "",
+        ]
+        basis = "None"
+        if self.basis is not None:
+            name, n_basis = self.basis
+            lines += [
+                "# the basis at the sample offsets of the window",
+                f"offsets = np.arange(*np.round(np.array({_literal(self.window)}) * fs).astype(int))",
+                f"basis = {BASES[name].__name__}(offsets, {n_basis})",
+            ]
+            basis = "basis"
+        keywords = {
+            "fs": "fs",
+            "pooling": _literal(self.pooling),
+            "per_event": _literal(self.per_event),
+            "non_negative": _literal(self.non_negative),
+            "intercept": _literal(self.intercept),
+            "basis": basis,
+            "min_events": _literal(self.min_events),
+            "event_types": _literal(self.event_types),
+        }
+        lines += _call("fit", "two_level_fit", ["data", "events", _literal(self.window)], keywords)
+        return lines
+
+    def _writes(self) -> list:
+        writes = [
+            ("templates", "fit.fit.templates.to_frame()"),
+            ("intercepts", "fit.fit.intercepts.to_frame()"),
+            ("n_events", "fit.fit.n_events"),
+            ("n_unmatched", "fit.fit.n_unmatched.to_frame()"),
+        ]
+        if self.per_event:
+            writes.append(("scales", "fit.scales"))
+        return writes
+
+    def _more_writes(self) -> list:
+        if not isinstance(self.pooling, Shrink):
+            return []
+        return [
+            "# the templates of the groups of each level and of all recordings",
+            "for k, group in enumerate(fit.fit.group_templates):",
+            '    group.to_frame().to_parquet(OUTPUT / f"group_templates_{k}.parquet")',
+        ]
+
+
+# ----------------------------------------------------------------------
+# A recipe as a value of JSON
+
+# The classes that a recipe holds, by name
+_TYPES = {
+    cls.__name__: cls
+    for cls in (EventsRecipe, ErtRecipe, TemplateRecipe, *STEPS, Group, Shrink)
+}
+# The forms of a JSON object that stand for what JSON does not hold
+_TAGS = ({"type", "args"}, {"list"}, {"float"}, {"dict"})
+
+
+def _encode(value):
+    if isinstance(value, tuple(_TYPES.values())):
+        args = {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
+        return {"type": type(value).__name__, "args": args}
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        value = float(value)
+        return value if math.isfinite(value) else {"float": repr(value)}
+    if isinstance(value, tuple):
+        return [_encode(v) for v in value]
+    if isinstance(value, list):
+        return {"list": [_encode(v) for v in value]}
+    if isinstance(value, dict):
+        encoded = {str(k): _encode(v) for k, v in value.items()}
+        return {"dict": encoded} if set(encoded) in _TAGS else encoded
+    raise TypeError(f"A recipe cannot hold {value!r}.")
+
+
+def _decode(value):
+    if isinstance(value, list):
+        return tuple(_decode(v) for v in value)
+    if not isinstance(value, dict):
+        return value
+    keys = set(value)
+    if keys == {"type", "args"} and isinstance(value["type"], str):
+        cls = _TYPES.get(value["type"])
+        if cls is None or not isinstance(value["args"], dict):
+            raise ValueError(f"Not a part of a recipe: {value!r}.")
+        args = {k: _decode(v) for k, v in value["args"].items()}
+        try:
+            return cls(**args)
+        except TypeError as e:
+            raise ValueError(f"Not the arguments of {cls.__name__}: {e}") from None
+    if keys == {"list"} and isinstance(value["list"], list):
+        return [_decode(v) for v in value["list"]]
+    if keys == {"float"} and value["float"] in ("inf", "-inf", "nan"):
+        return float(value["float"])
+    if keys == {"dict"} and isinstance(value["dict"], dict):
+        value = value["dict"]
+    return {k: _decode(v) for k, v in value.items()}
+
+
+def recipe_to_dict(recipe) -> dict:
+    """A recipe as a value that JSON holds, without loss.
+
+    A recipe, a step, a ``Group`` or a ``Shrink`` is ``{"type": <class
+    name>, "args": {<attribute>: <value>}}``; a tuple is a JSON array,
+    a list is ``{"list": [...]}``, a number that is not finite is
+    ``{"float": "inf"}`` (or ``"-inf"``, ``"nan"``), and a dict whose
+    keys are those of one of these forms is ``{"dict": {...}}``.
+    ``recipe_from_dict`` gives the recipe back, equal to this one.
+
+    Args:
+        recipe: An ``EventsRecipe``, ``ErtRecipe`` or ``TemplateRecipe``.
+    """
+    if not isinstance(recipe, _Script):
+        raise TypeError(f"Not a recipe: {recipe!r}.")
+    return _encode(recipe)
+
+
+def recipe_from_dict(data: dict):
+    """The recipe of a value that ``recipe_to_dict`` gave.
+
+    Raises:
+        ValueError: If the value is not a recipe of this version: a
+            class that it does not know, arguments that the class does
+            not take, or values that the class refuses.
+    """
+    try:
+        recipe = _decode(data)
+    except TypeError as e:
+        raise ValueError(f"Not a recipe: {e}") from None
+    if not isinstance(recipe, _Script):
+        raise ValueError(f"Not a recipe: {data!r}.")
+    return recipe

@@ -224,6 +224,7 @@ class PathTests(unittest.TestCase):
                         dataset.overrides_path(REC),
                         dataset.preprocessed_path(REC, "dff"),
                         dataset.preprocessed_path(REC, "dff", "json"),
+                        Path(root) / "derivatives" / "dff" / "dataset_description.json",
                     )
                 ),
             )
@@ -710,6 +711,7 @@ class PreprocessTests(unittest.TestCase):
                 self.assertEqual(
                     sorted(set(stored) - set(before)),
                     [
+                        "derivatives/dff/dataset_description.json",
                         f"derivatives/dff/sub-s1/ses-a/fp/{STEM}.json",
                         f"derivatives/dff/sub-s1/ses-a/fp/{STEM}.parquet",
                     ],
@@ -732,6 +734,52 @@ class PreprocessTests(unittest.TestCase):
                     dataset.preprocess(REC, "dff", overwrite=True), PreprocessStatus.WRITTEN
                 )
                 self.assertEqual(_files(root), stored)
+
+    def test_what_changed_since_it_was_stored(self):
+        with tempfile.TemporaryDirectory() as root:
+            other = RecordingId("s2", "a", "t", "1", "L")
+            dataset = _project(root, (REC, other))
+            dataset.preprocess(REC, "dff")
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), [])
+            # the rejected intervals
+            dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0), (80.0, 81.0)]))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
+            # and the settings of the recording
+            dataset.save_overrides(REC, {"joint": {"fixed_steps": [5.0]}})
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["config", "rejections"])
+            # back as they were: up to date again, whatever the times of
+            # the files
+            dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0)]))
+            dataset.save_overrides(REC, {})
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), [])
+            # the config of the project
+            config = dataset.load_config().to_dict()
+            dataset.save_config(PreprocessConfig.from_dict({**config, "downsample_factor": 2}))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["config"])
+            dataset.save_config(PreprocessConfig.from_dict(config))
+            # no rejections file now
+            dataset.rejections_path(REC).unlink()
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
+            dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0)]))
+            # a result stored by an earlier version does not hold its
+            # intervals: the rejections file written after it counts as
+            # a change
+            meta_fn = dataset.preprocessed_path(REC, "dff", "json")
+            meta = json.loads(meta_fn.read_text())
+            del meta["rejections"]
+            meta_fn.write_text(json.dumps(meta))
+            stored = meta_fn.stat().st_mtime
+            rejections = dataset.rejections_path(REC)
+            os.utime(rejections, (stored - 10, stored - 10))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), [])
+            os.utime(rejections, (stored + 10, stored + 10))
+            self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
+            # a recording that is not stored, and the default derivative
+            with self.assertRaises(FileNotFoundError):
+                dataset.preprocessed_is_stale(other, "dff")
+            with self.assertRaises(ValueError):
+                dataset.preprocessed_is_stale(REC)
+            self.assertEqual(Dataset(root, derivative="dff").preprocessed_is_stale(REC), ["rejections"])
 
     def test_the_stored_result_is_the_recording_normalised(self):
         for store in (_write_parquet, _write_channels):
@@ -779,7 +827,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(
                 list(meta),
                 ["format_version", "behapy_version", "id", "fs", "n_samples", "duration_s",
-                 "n_valid", "types", "references", "fits", "config"],
+                 "n_valid", "types", "references", "fits", "config", "rejections"],
             )
             self.assertEqual(meta["format_version"], FORMAT_VERSION)
             self.assertEqual(FORMAT_VERSION, 2)
@@ -794,6 +842,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(meta["references"], pre.references)
             self.assertEqual(meta["fits"], pre.fits)
             self.assertEqual(meta["config"], pre.config)
+            self.assertEqual(meta["rejections"], [[50.0, 53.0]])
             self.assertNotIn(b"\r", meta_bytes)
             self.assertNotIn("root", meta)
 
@@ -883,6 +932,160 @@ class PreprocessTests(unittest.TestCase):
         self.assertEqual(same[2], same[3])
 
 
+class NormaliseTests(unittest.TestCase):
+    """``normalise``, the preview that stores nothing, and ``effective_config``."""
+
+    METHODS = {
+        "joint": {"downsample_factor": 1, "normalisation": {"isosbestic": "joint"},
+                  "joint": {"n_starts": 1}},
+        "sequential": SEQUENTIAL,
+        "debleach": {"downsample_factor": 1, "normalisation": {"isosbestic": "debleach"}},
+        # filters short enough for the recording downsampled by 2
+        "detrend": {"downsample_factor": 1, "normalisation": {"isosbestic": "detrend"},
+                    "detrend": {"hp_numtaps": 101, "lp_numtaps": 101}},
+    }
+    # settings of the recording: its own factor, window and step
+    SETTINGS = {"downsample_factor": 2,
+                "joint": {"reference_window": [100.0, 200.0], "fixed_steps": [250.0]}}
+
+    def setUp(self):
+        logging.disable(logging.WARNING)
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def assert_same(self, previewed, stored):
+        """Equal to the last bit: the samples and every field."""
+        pd.testing.assert_frame_equal(previewed.data, stored.data, check_exact=True)
+        for field in ("fs", "fits", "types", "references", "id", "config"):
+            self.assertEqual(getattr(previewed, field), getattr(stored, field), field)
+
+    def _project(self, root, config, store=_write_parquet):
+        dataset = Dataset(root)
+        store(root, REC, _frame(duration=400.0))
+        dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0)]))
+        _write_config(root, config)
+        return dataset
+
+    def test_what_preprocess_stores_for_each_method(self):
+        for method, config in self.METHODS.items():
+            for store in (_write_parquet, _write_channels):
+                with self.subTest(method=method, store=store.__name__), \
+                        tempfile.TemporaryDirectory() as root:
+                    dataset = self._project(root, config, store)
+                    before = _files(root)
+                    previewed = dataset.normalise(REC)
+                    # nothing is written
+                    self.assertEqual(_files(root), before)
+                    self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.WRITTEN)
+                    self.assert_same(previewed, dataset.load_preprocessed(REC, "dff"))
+                    self.assertEqual(previewed.fits["sig"]["method"], method)
+                    # with a settings file
+                    dataset.save_overrides(REC, self.SETTINGS)
+                    with_settings = dataset.normalise(REC)
+                    self.assertIs(
+                        dataset.preprocess(REC, "dff", overwrite=True),
+                        PreprocessStatus.WRITTEN,
+                    )
+                    self.assert_same(with_settings, dataset.load_preprocessed(REC, "dff"))
+                    self.assertEqual(with_settings.fs, FS / 2)
+                    if method == "joint":
+                        reference = with_settings.fits["sig"]["diagnostics"]["reference"]
+                        self.assertEqual((reference["start"], reference["end"]), (100.0, 200.0))
+
+    def test_intervals_and_settings_that_are_not_saved(self):
+        intervals = IntervalTree.from_tuples([(10.0, 20.0), (15.0, 30.0)])
+        with tempfile.TemporaryDirectory() as root:
+            dataset = self._project(root, self.METHODS["joint"])
+            before = _files(root)
+            previewed = dataset.normalise(REC, intervals=intervals, overrides=self.SETTINGS)
+            self.assertEqual(_files(root), before)
+            # the tree that was given is not changed
+            self.assertEqual(len(intervals), 2)
+            # saved, preprocess stores the same
+            dataset.save_rejections(REC, intervals.copy())
+            dataset.save_overrides(REC, self.SETTINGS)
+            dataset.preprocess(REC, "dff")
+            self.assert_same(previewed, dataset.load_preprocessed(REC, "dff"))
+            # settings given stand for the file, which is not read: {} is
+            # the config of the project
+            project = dataset.normalise(REC, overrides={})
+            self.assertEqual(project.fs, FS)
+            self.assertIsNone(project.config["joint"]["reference_window"])
+            # and no intervals, nothing rejected
+            self.assertFalse(
+                dataset.normalise(REC, intervals=IntervalTree())["sig"]["dff"].isna().any()
+            )
+
+    def test_a_recording_without_a_rejections_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, rejections=False)
+            before = _files(root)
+            logging.disable(logging.NOTSET)
+            with self.assertLogs("behapy.dataset", level=logging.WARNING) as log:
+                previewed = dataset.normalise(REC)
+            self.assertIn("no rejections file", log.output[0])
+            self.assertIn("preprocess does not process it", log.output[0])
+            self.assertEqual(_files(root), before)
+            self.assertFalse(previewed["sig"]["dff"].isna().any())
+            self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.NO_REJECTIONS_FILE)
+
+    def test_effective_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root)
+            project = dataset.load_config()
+            self.assertEqual(dataset.effective_config(REC), project)
+            dataset.save_overrides(REC, self.SETTINGS)
+            expected = project.with_overrides(self.SETTINGS)
+            self.assertEqual(dataset.effective_config(REC), expected)
+            self.assertEqual(dataset.effective_config(REC).downsample_factor, 2)
+            self.assertEqual(dataset.effective_config(REC).joint.n_starts, project.joint.n_starts)
+            # what preprocess applied
+            dataset.preprocess(REC, "dff")
+            self.assertEqual(
+                dataset.load_preprocessed(REC, "dff").config,
+                json.loads(json.dumps(expected.to_dict())),
+            )
+            # settings given stand for the file
+            self.assertEqual(dataset.effective_config(REC, overrides={}), project)
+            self.assertEqual(
+                dataset.effective_config(REC, overrides={"joint": {"n_starts": 3}}).joint.n_starts,
+                3,
+            )
+            # settings that the file could not hold raise
+            for refused, named in (
+                ({"default_derivative": "x"}, "default_derivative"),
+                ({"joint": {"n_start": 3}}, "joint.n_start"),
+            ):
+                with self.assertRaisesRegex(ValueError, named):
+                    dataset.effective_config(REC, overrides=refused)
+                with self.assertRaisesRegex(ValueError, named):
+                    dataset.normalise(REC, overrides=refused)
+            # a file that does not load raises with its name
+            dataset.overrides_path(REC).write_text('{"joint": {"step": 20}}')
+            for call in (dataset.effective_config, dataset.normalise):
+                with self.assertRaisesRegex(ValueError, "joint.step") as caught:
+                    call(REC)
+                self.assertIn(str(dataset.overrides_path(REC)), str(caught.exception))
+            # and so does a project config that does not load
+            _write_config(root, {"downsample": {"factor": 1}})
+            with self.assertRaisesRegex(ValueError, "behapy convert"):
+                dataset.effective_config(REC, overrides={})
+
+    def test_a_settings_file_of_an_earlier_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root)
+            old = dataset.rejections_path(REC).with_name(f"{STEM}_joint-settings.json")
+            old.write_text('{"fixed_steps": [100.0]}')
+            # refused where the settings file is read, as preprocess refuses it
+            for call in (dataset.effective_config, dataset.normalise):
+                with self.assertRaisesRegex(ValueError, "behapy convert") as caught:
+                    call(REC)
+                self.assertIn(str(old), str(caught.exception))
+            # settings given do not read the files
+            self.assertEqual(
+                dataset.effective_config(REC, overrides={}), dataset.load_config()
+            )
+
+
 class LoadPreprocessedTests(unittest.TestCase):
     def test_a_recording_that_is_not_in_the_derivative_raises_with_the_path(self):
         with tempfile.TemporaryDirectory() as root:
@@ -913,6 +1116,33 @@ class LoadPreprocessedTests(unittest.TestCase):
                     self.assertIn(part, str(caught.exception))
             # the other recording loads
             self.assertEqual(dataset.load_preprocessed(other, "dff").id, other)
+
+    def test_a_derivative_without_some_recordings(self):
+        recs = [REC, RecordingId("s2", "a", "t", "1", "L"), RecordingId("s3", "b", "t", "1", "L")]
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, recs)
+            for rec in recs:
+                dataset.preprocess(rec, "dff")
+                _write_events(root, rec)
+            der = dataset.derivative("dff")
+            without = der.without(subject="s2", session=["b", "nothing"])
+            self.assertIsInstance(without, Derivative)
+            self.assertIs(without.dataset, dataset)
+            self.assertEqual(without.name, "dff")
+            # the recordings and the events of the others, as a filter keeps them
+            kept = dataset.derivative("dff", subject="s1")
+            pd.testing.assert_frame_equal(without.recordings, kept.recordings)
+            pd.testing.assert_frame_equal(without.events, kept.events)
+            pd.testing.assert_series_equal(without.dff("sig"), kept.dff("sig"))
+            # the derivative itself is as it was
+            self.assertEqual(len(der.recordings), 3)
+            # nothing left out, and every one
+            pd.testing.assert_frame_equal(der.without(task="x").recordings, der.recordings)
+            self.assertEqual(len(der.without(task="t").recordings), 0)
+            self.assertEqual(len(der.without(task="t").events), 0)
+            for bad in ({"colour": "x"}, {"subject": 1}, {"subject": ["s1", None]}):
+                with self.subTest(bad=bad), self.assertRaises(TypeError):
+                    der.without(**bad)
 
     def test_derivative_returns_a_derivative(self):
         recs = [RecordingId("s2", "a", "t", "1", "L"), REC]
@@ -1239,6 +1469,196 @@ class OldFormatTests(unittest.TestCase):
                     sorted(call.args[0] for call in spy.call_args_list),
                     sorted(fresh.preprocessed_path(rec, "dff", "json") for rec in recs),
                 )
+
+
+class AnalysisTests(unittest.TestCase):
+    """An analysis of a derivative saved in the project, and the
+    description of a derivative."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.root, True)
+        self.dataset = _project(self.root)
+        _write_events(self.root, REC)
+        self.dataset.preprocess(REC, "dff")
+        self.tables = {
+            "erts": pd.DataFrame({"value": [0.5, 1.5, float("nan")]}, index=[1, 2, 3]),
+            "n_events": pd.DataFrame({"n": [3]}, index=pd.Index(["lp"], name="event_id")),
+        }
+
+    def _description(self, name):
+        with open(Path(self.root) / "derivatives" / name / "dataset_description.json") as f:
+            return json.load(f)
+
+    def test_preprocess_describes_the_derivative(self):
+        self.assertEqual(
+            self._description("dff"),
+            {
+                "Name": "dff",
+                "BIDSVersion": "1.10.0",
+                "DatasetType": "derivative",
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": behapy.__version__,
+                     "Description": "Dataset.preprocess"}
+                ],
+                "SourceDatasets": [{"URL": "bids:raw:"}],
+                "DatasetLinks": {"raw": "../../rawdata"},
+            },
+        )
+        # a description that is there is kept as it is
+        fn = Path(self.root) / "derivatives" / "dff" / "dataset_description.json"
+        fn.write_text('{"Name": "mine"}')
+        self.dataset.preprocess(REC, "dff", overwrite=True)
+        self.assertEqual(fn.read_text(), '{"Name": "mine"}')
+
+    def test_what_is_saved_is_loaded(self):
+        script = "print('the tables')\n"
+        recipe = {"type": "ErtRecipe", "window": [-1.0, 2.0], "inf": None}
+        folder = self.dataset.save_analysis(
+            "ana", self.tables, source="dff", recipe=recipe, script=script
+        )
+        self.assertEqual(folder, Path(self.root) / "derivatives" / "ana")
+        self.assertEqual(
+            sorted(fn.name for fn in folder.iterdir()),
+            ["analysis.json", "dataset_description.json", "erts.parquet",
+             "n_events.parquet", "script.py"],
+        )
+        self.assertEqual(
+            self._description("ana"),
+            {
+                "Name": "ana",
+                "BIDSVersion": "1.10.0",
+                "DatasetType": "derivative",
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": behapy.__version__,
+                     "Description": "Dataset.save_analysis"}
+                ],
+                "SourceDatasets": [{"URL": "bids:source:"}],
+                "DatasetLinks": {"source": "../dff"},
+            },
+        )
+        self.assertEqual(self.dataset.analyses(), ["ana"])
+        self.assertEqual(self.dataset.derivatives(), ["dff"])
+        analysis = self.dataset.load_analysis("ana")
+        self.assertEqual(analysis.name, "ana")
+        self.assertEqual(analysis.source, "dff")
+        self.assertEqual(sorted(analysis.tables), ["erts", "n_events"])
+        self.assertEqual(analysis.table_names, ["erts", "n_events"])
+        bare_record = self.dataset.load_analysis("ana", tables=False)
+        self.assertEqual((bare_record.tables, bare_record.table_names), ({}, ["erts", "n_events"]))
+        self.assertEqual(bare_record.recipe, recipe)
+        for name, frame in self.tables.items():
+            pd.testing.assert_frame_equal(analysis.tables[name], frame, check_exact=True)
+        self.assertEqual(analysis.recipe, recipe)
+        self.assertEqual(analysis.script, script)
+        self.assertEqual(analysis.recordings, [REC])
+        self.assertEqual(
+            analysis.configs, {REC: self.dataset.load_preprocessed(REC, "dff").config}
+        )
+        self.assertEqual(list(analysis.fingerprints), [REC])
+        self.assertRegex(analysis.fingerprints[REC], "^[0-9a-f]{64}$")
+        self.assertEqual(analysis.behapy_version, behapy.__version__)
+        self.assertIn("'ana' of 'dff'", repr(analysis))
+        # without a recipe and a script, and with the default derivative
+        self.dataset.save_config(self.dataset.load_config().with_overrides(
+            {"default_derivative": "dff"}
+        ))
+        folder = self.dataset.save_analysis("bare", {"erts": self.tables["erts"]})
+        self.assertFalse((folder / "script.py").exists())
+        bare = self.dataset.load_analysis("bare")
+        self.assertEqual((bare.source, bare.recipe, bare.script), ("dff", None, None))
+        self.assertEqual(self.dataset.analyses(), ["ana", "bare"])
+
+    def test_what_is_refused_writes_nothing(self):
+        self.dataset.save_analysis("ana", self.tables, source="dff")
+        before = _files(self.root)
+        for name, tables, source, error in (
+            (None, self.tables, "dff", ValueError),
+            ("dff", self.tables, "dff", ValueError),
+            ("preprocess", self.tables, "dff", ValueError),
+            ("a/b", self.tables, "dff", ValueError),
+            ("..", self.tables, "dff", ValueError),
+            ("other", {"x y": self.tables["erts"]}, "dff", ValueError),
+            ("other", {"_x": self.tables["erts"]}, "dff", ValueError),
+            ("other", {"erts": self.tables["erts"]["value"]}, "dff", ValueError),
+            ("other", self.tables, "none", FileNotFoundError),
+            # without a name of the source and no default derivative
+            ("other", self.tables, None, ValueError),
+            ("ana", self.tables, "dff", FileExistsError),
+        ):
+            with self.subTest(name=name, source=source), self.assertRaises(error):
+                self.dataset.save_analysis(name, tables, source=source)
+            self.assertEqual(_files(self.root), before)
+        # a derivative of preprocessed data that is another one
+        (Path(self.root) / "derivatives" / "dff2" / "sub-s1" / "ses-a" / "fp").mkdir(parents=True)
+        self.dataset.preprocess(REC, "dff2")
+        before = _files(self.root)
+        with self.assertRaisesRegex(ValueError, "holds preprocessed data"):
+            self.dataset.save_analysis("dff2", self.tables, source="dff")
+        self.assertEqual(_files(self.root), before)
+        # preprocessing into an analysis is refused
+        with self.assertRaisesRegex(ValueError, "holds an analysis"):
+            self.dataset.preprocess(REC, "ana")
+        self.assertEqual(_files(self.root), before)
+
+    def test_overwrite_replaces_the_analysis(self):
+        self.dataset.save_analysis("ana", self.tables, source="dff", script="x = 1\n")
+        self.dataset.save_analysis(
+            "ana", {"other": self.tables["erts"]}, source="dff", overwrite=True
+        )
+        folder = Path(self.root) / "derivatives" / "ana"
+        self.assertEqual(
+            sorted(fn.name for fn in folder.iterdir()),
+            ["analysis.json", "dataset_description.json", "other.parquet"],
+        )
+        self.assertEqual(sorted(self.dataset.load_analysis("ana").tables), ["other"])
+
+    def test_what_does_not_load(self):
+        self.assertEqual(Dataset(Path(self.root) / "elsewhere").analyses(), [])
+        with self.assertRaisesRegex(FileNotFoundError, "No analysis 'ana'"):
+            self.dataset.load_analysis("ana")
+        with self.assertRaises(FileNotFoundError):
+            self.dataset.analysis_is_stale("ana")
+        folder = self.dataset.save_analysis("ana", self.tables, source="dff")
+        record = json.loads((folder / "analysis.json").read_text())
+        record["format_version"] = 2
+        (folder / "analysis.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "of format 2"):
+            self.dataset.load_analysis("ana")
+        with self.assertRaisesRegex(ValueError, "of format 2"):
+            self.dataset.analysis_is_stale("ana")
+        # a folder without analysis.json is no analysis
+        (folder / "analysis.json").unlink()
+        self.assertEqual(self.dataset.analyses(), [])
+
+    def test_what_makes_an_analysis_stale(self):
+        rec2 = RecordingId("s2", "a", "t", "1", "L")
+        self.dataset.save_analysis("ana", self.tables, source="dff")
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [])
+        # the events of the run
+        events_fn = self.dataset.events_path(REC)
+        events = events_fn.read_bytes()
+        _write_events(self.root, REC, onsets=(10.0, 20.5))
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [REC])
+        events_fn.write_bytes(events)
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [])
+        # the recording preprocessed again with the same inputs, then others
+        self.dataset.preprocess(REC, "dff", overwrite=True)
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [])
+        self.dataset.save_rejections(REC, IntervalTree.from_tuples([(60.0, 63.0)]))
+        self.dataset.preprocess(REC, "dff", overwrite=True)
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [REC])
+        # a recording added to the source, and one taken out
+        self.dataset.save_analysis("ana", self.tables, source="dff", overwrite=True)
+        _write_parquet(self.root, rec2, _frame(seed=1))
+        self.dataset.save_rejections(rec2, IntervalTree())
+        self.dataset.preprocess(rec2, "dff")
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [rec2])
+        self.dataset.save_analysis("ana", self.tables, source="dff", overwrite=True)
+        self.assertEqual(self.dataset.load_analysis("ana").recordings, [REC, rec2])
+        self.dataset.preprocessed_path(REC, "dff").unlink()
+        self.dataset.preprocessed_path(REC, "dff", "json").unlink()
+        self.assertEqual(self.dataset.analysis_is_stale("ana"), [REC])
 
 
 def _five_in_a_row(tree):

@@ -1,0 +1,621 @@
+"""The forms of event extraction: the steps of an events recipe, and the
+arguments of the event-related traces and of the templates.
+
+Each form shows the values of a recipe of ``behapy.workbench`` as text
+and gives them back; what the recipe refuses is shown by the window,
+with the recipe's own message. The text forms:
+
+- names: ``"mag, pel"``;
+- a window: ``"-1, 2"``, or one per event type,
+  ``"REWmag: -1, 2; pel: -0.5, 1.5"``;
+- the names of a relabel step: one line per value of the level,
+  ``"RDMS: rlp=ipsilp, llp=contralp"``;
+- the levels of a ``Group`` or ``Shrink``: empty for the default (the
+  recording site), ``"()"`` for no level, ``"subject, label"`` for one
+  grouping, ``"subject, label; cohort"`` for nested groups (Shrink);
+- the penalty of a ``Shrink``: ``"cv"``, or numbers in events, one per
+  edge of the tree, each a number or a list per event type:
+  ``"30, inf"``, ``"[30, 60], inf"``.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import re
+
+from PySide6 import QtWidgets
+
+from behapy.dataset import RecordingId
+from behapy.templates import Group, Shrink
+from behapy.workbench import FindEvents, Relabel, SelectTypes
+from behapy.workbench.recipes import BASES
+
+from .theme import error_style
+
+__all__ = [
+    "ErtForm",
+    "FindEventsForm",
+    "RelabelForm",
+    "STEP_FORMS",
+    "SelectTypesForm",
+    "StepDialog",
+    "TemplateForm",
+    "describe_step",
+    "levels_text",
+    "names_text",
+    "parse_levels",
+    "parse_names",
+    "parse_penalty",
+    "parse_relabel",
+    "parse_window",
+    "penalty_text",
+    "relabel_text",
+    "window_text",
+]
+
+_POOLINGS = {
+    "recording": "One template per recording",
+    "all": "One template for all recordings",
+    "group": "One template per group (Group)",
+    "shrink": "Per recording, shrunk towards its group and all (Shrink)",
+}
+
+
+# ----------------------------------------------------------------------
+# Values as text
+
+
+def _number(value) -> str:
+    value = float(value)
+    if math.isinf(value):
+        return "inf" if value > 0 else "-inf"
+    return repr(value)
+
+
+def _float(text: str, what: str) -> float:
+    try:
+        return float(text)
+    except ValueError:
+        raise ValueError(f"{what}: {text!r} is not a number.") from None
+
+
+def names_text(names) -> str:
+    if names is None:
+        return ""
+    if isinstance(names, str):
+        return names
+    return ", ".join(names)
+
+
+def parse_names(text: str) -> tuple:
+    """Names separated by commas; empty gives ``()``."""
+    return tuple(p.strip() for p in text.split(",") if p.strip())
+
+
+def _pair_text(pair) -> str:
+    return f"{_number(pair[0])}, {_number(pair[1])}"
+
+
+def _parse_pair(text: str, what: str) -> tuple:
+    parts = [p for p in re.split(r"[,\s]+", text.strip().strip("()[]")) if p]
+    if len(parts) != 2:
+        raise ValueError(f"{what}: give the start and the end in seconds, as '-1, 2'.")
+    return (_float(parts[0], what), _float(parts[1], what))
+
+
+def window_text(window) -> str:
+    """One window, or one per event type."""
+    if window is None:
+        return ""
+    if isinstance(window, dict):
+        return "; ".join(f"{k}: {_pair_text(v)}" for k, v in window.items())
+    return _pair_text(window)
+
+
+def parse_window(text: str, what: str = "The window"):
+    """``(start, end)``, or a dict of them by event type; None for an
+    empty text."""
+    text = text.strip()
+    if not text:
+        return None
+    if ":" not in text:
+        return _parse_pair(text, what)
+    window = {}
+    for part in text.split(";"):
+        if not part.strip():
+            continue
+        name, sep, pair = part.partition(":")
+        if not sep or not name.strip():
+            raise ValueError(f"{what}: write 'type: start, end' for each event type.")
+        window[name.strip()] = _parse_pair(pair, f"{what} of {name.strip()!r}")
+    return window
+
+
+def relabel_text(names: dict) -> str:
+    return "\n".join(
+        f"{value}: " + ", ".join(f"{a}={b}" for a, b in renames.items())
+        for value, renames in names.items()
+    )
+
+
+def parse_relabel(text: str) -> dict:
+    """One line per value of the level: ``value: old=new, old=new``."""
+    names = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        value, sep, renames = line.partition(":")
+        if not sep or not value.strip():
+            raise ValueError(f"Write each line as 'value: old=new, old=new', not {line!r}.")
+        pairs = {}
+        for item in renames.split(","):
+            if not item.strip():
+                continue
+            old, sep, new = item.partition("=")
+            if not sep or not old.strip() or not new.strip():
+                raise ValueError(f"Write each renaming as 'old=new', not {item.strip()!r}.")
+            pairs[old.strip()] = new.strip()
+        names[value.strip()] = pairs
+    return names
+
+
+def levels_text(levels) -> str:
+    if levels is None:
+        return ""
+    if isinstance(levels, str):
+        return levels
+    if isinstance(levels, list):
+        return "; ".join(names_text(group) for group in levels)
+    return names_text(levels) if levels else "()"
+
+
+def parse_levels(text: str):
+    """None for an empty text, ``()`` for ``"()"``, a tuple of names, or
+    a list of tuples for groups separated by ``;``."""
+    text = text.strip()
+    if not text:
+        return None
+    if text == "()":
+        return ()
+    if ";" in text:
+        return [parse_names(part) for part in text.split(";") if part.strip()]
+    return parse_names(text)
+
+
+def penalty_text(penalty) -> str:
+    if isinstance(penalty, str):
+        return penalty
+    if isinstance(penalty, (list, tuple)):
+        return ", ".join(
+            "[" + ", ".join(_number(v) for v in p) + "]" if isinstance(p, (list, tuple))
+            else _number(p)
+            for p in penalty
+        )
+    return _number(penalty)
+
+
+def parse_penalty(text: str):
+    """``"cv"``, a number, or a list of numbers or lists of numbers."""
+    text = text.strip()
+    if text == "cv":
+        return "cv"
+    try:
+        value = ast.literal_eval(re.sub(r"\binf\b", "1e999", text))
+    except (ValueError, SyntaxError):
+        raise ValueError(
+            f"The penalty is 'cv' or numbers in events, such as '30, inf', not {text!r}."
+        ) from None
+
+    def check(v, depth):
+        if isinstance(v, bool) or not isinstance(v, (int, float, list, tuple)):
+            raise ValueError(f"The penalty holds {v!r}, which is not a number.")
+        if isinstance(v, (list, tuple)):
+            if depth > 1:
+                raise ValueError("The penalty is numbers, or lists of numbers per event type.")
+            return [check(x, depth + 1) for x in v]
+        return float(v)
+
+    return check(value, 0)
+
+
+# ----------------------------------------------------------------------
+# The steps of an events recipe
+
+
+def describe_step(step) -> str:
+    """One line that says what a step does."""
+    if isinstance(step, Relabel):
+        parts = [
+            f"{value}: " + ", ".join(f"{a}→{b}" for a, b in renames.items())
+            for value, renames in step.names.items()
+        ]
+        return f"Rename by {step.level}: " + "; ".join(parts)
+    if isinstance(step, FindEvents):
+        where = "after" if step.direction == "forward" else "before"
+        text = f"Find {names_text(step.reference)} with {names_text(step.source)} {where}"
+        if step.reject:
+            text += f", none of {names_text(step.reject)} between"
+        if step.tolerance is not None:
+            text += f", within {step.tolerance:g} s"
+        if step.concatenate_as is not None:
+            text += f" → {step.concatenate_as}"
+        if step.add_inverse_as is not None:
+            text += f" (else {step.add_inverse_as})"
+        if step.bins is not None:
+            text += f"; latency in bins {names_text(step.labels)}"
+        return text
+    if isinstance(step, SelectTypes):
+        return "Keep " + names_text(step.types)
+    raise TypeError(f"Not a step: {step!r}.")
+
+
+def _form_layout(widget) -> QtWidgets.QFormLayout:
+    layout = QtWidgets.QFormLayout(widget)
+    layout.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    return layout
+
+
+def _line(tooltip: str, text: str = "") -> QtWidgets.QLineEdit:
+    field = QtWidgets.QLineEdit(text)
+    field.setToolTip(tooltip)
+    return field
+
+
+class RelabelForm(QtWidgets.QWidget):
+    """A ``Relabel`` step: rename event types by the value of a level."""
+
+    kind = "Relabel"
+    title = "Rename event types by a recording level"
+
+    def __init__(self, step: Relabel | None = None, types=(), parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.level = QtWidgets.QComboBox()
+        self.level.addItems(RecordingId.LEVELS)
+        self.level.setCurrentText("label")
+        self.names = QtWidgets.QPlainTextEdit()
+        self.names.setPlaceholderText("RDMS: rlp=ipsilp, llp=contralp\nLDMS: rlp=contralp, llp=ipsilp")
+        self.names.setToolTip(
+            "One line per value of the level: the event types renamed for the "
+            "recordings of that value"
+        )
+        layout.addRow("Level", self.level)
+        layout.addRow("Renamings", self.names)
+        layout.addRow(QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}"))
+        if step is not None:
+            self.level.setCurrentText(step.level)
+            self.names.setPlainText(relabel_text(step.names))
+
+    def value(self) -> Relabel:
+        return Relabel(self.level.currentText(), parse_relabel(self.names.toPlainText()))
+
+
+class FindEventsForm(QtWidgets.QWidget):
+    """A ``FindEvents`` step: ``find_events``, its events added as a type."""
+
+    kind = "FindEvents"
+    title = "Find events by the events around them"
+
+    def __init__(self, step: FindEvents | None = None, types=(), parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.reference = _line("The event types whose events are kept or binned")
+        self.source = _line("The event types that are looked for beside each reference event")
+        self.reject = _line(
+            "Event types that, found between a reference event and its source "
+            "event, make it no match"
+        )
+        self.direction = QtWidgets.QComboBox()
+        self.direction.addItems(["forward", "backward"])
+        self.direction.setToolTip(
+            "forward: the source event after the reference event; backward: before it"
+        )
+        self.exact = QtWidgets.QCheckBox("A source event at the same time matches")
+        self.exact.setChecked(True)
+        self.tolerance = _line("The longest time between the two events in seconds; empty: no limit")
+        self.concatenate_as = _line("The new event type of the reference events that match")
+        self.add_inverse_as = _line(
+            "The new event type of the reference events that do not match (one reference type)"
+        )
+        self.bins = _line(
+            "Empty, a number of bins of the latency, or their edges in seconds ('0, 1, 10')"
+        )
+        self.labels = _line("The new event type of each bin")
+        layout.addRow("Reference types", self.reference)
+        layout.addRow("Source types", self.source)
+        layout.addRow("Rejecting types", self.reject)
+        layout.addRow("Direction", self.direction)
+        layout.addRow("", self.exact)
+        layout.addRow("Tolerance (s)", self.tolerance)
+        layout.addRow("Matches as", self.concatenate_as)
+        layout.addRow("Others as", self.add_inverse_as)
+        layout.addRow("Latency bins", self.bins)
+        layout.addRow("Bin labels", self.labels)
+        layout.addRow(QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}"))
+        if step is not None:
+            self.reference.setText(names_text(step.reference))
+            self.source.setText(names_text(step.source))
+            self.reject.setText(names_text(step.reject))
+            self.direction.setCurrentText(step.direction)
+            self.exact.setChecked(step.allow_exact_matches)
+            self.tolerance.setText("" if step.tolerance is None else _number(step.tolerance))
+            self.concatenate_as.setText(step.concatenate_as or "")
+            self.add_inverse_as.setText(step.add_inverse_as or "")
+            if isinstance(step.bins, tuple):
+                self.bins.setText(", ".join(_number(b) for b in step.bins))
+            elif step.bins is not None:
+                self.bins.setText(str(step.bins))
+            self.labels.setText(names_text(step.labels))
+
+    def value(self) -> FindEvents:
+        bins_text = self.bins.text().strip()
+        bins = None
+        if bins_text:
+            if re.fullmatch(r"\d+", bins_text):
+                bins = int(bins_text)
+            else:
+                bins = tuple(_float(b, "The bins") for b in re.split(r"[,\s]+", bins_text) if b)
+        tolerance = self.tolerance.text().strip()
+        return FindEvents(
+            parse_names(self.reference.text()),
+            parse_names(self.source.text()),
+            reject=parse_names(self.reject.text()),
+            direction=self.direction.currentText(),
+            allow_exact_matches=self.exact.isChecked(),
+            tolerance=_float(tolerance, "The tolerance") if tolerance else None,
+            concatenate_as=self.concatenate_as.text().strip() or None,
+            add_inverse_as=self.add_inverse_as.text().strip() or None,
+            bins=bins,
+            labels=parse_names(self.labels.text()) if self.labels.text().strip() else None,
+        )
+
+
+class SelectTypesForm(QtWidgets.QWidget):
+    """A ``SelectTypes`` step: keep the events of some types only."""
+
+    kind = "SelectTypes"
+    title = "Keep some event types only"
+
+    def __init__(self, step: SelectTypes | None = None, types=(), parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.types = _line("The event types that are kept")
+        layout.addRow("Types kept", self.types)
+        layout.addRow(QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}"))
+        if step is not None:
+            self.types.setText(names_text(step.types))
+        elif types:
+            self.types.setText(names_text(sorted(types)))
+
+    def value(self) -> SelectTypes:
+        return SelectTypes(parse_names(self.types.text()))
+
+
+STEP_FORMS = {form.kind: form for form in (RelabelForm, FindEventsForm, SelectTypesForm)}
+
+
+class StepDialog(QtWidgets.QDialog):
+    """A dialog that makes or edits one step; ``step`` holds it once the
+    dialog is accepted. A step that its class refuses is not accepted,
+    and the dialog shows why.
+
+    Args:
+        kind: ``"Relabel"``, ``"FindEvents"`` or ``"SelectTypes"``.
+        step: The step to edit, or None for a new one.
+        types: The event types that the step is given, to name them.
+    """
+
+    def __init__(self, kind: str, step=None, types=(), parent=None):
+        super().__init__(parent)
+        self.form = STEP_FORMS[kind](step, types)
+        self.setWindowTitle(self.form.title)
+        self.step = None
+        self.error = QtWidgets.QLabel()
+        self.error.setWordWrap(True)
+        self.error.setStyleSheet(error_style())
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(self.form)
+        layout.addWidget(self.error)
+        layout.addWidget(buttons)
+        self.resize(520, self.sizeHint().height())
+
+    def accept(self) -> None:
+        try:
+            self.step = self.form.value()
+        except (ValueError, TypeError) as e:
+            self.error.setText(str(e))
+            return
+        super().accept()
+
+
+# ----------------------------------------------------------------------
+# The analyses
+
+
+class ErtForm(QtWidgets.QWidget):
+    """The arguments of ``extract_erts`` but the data and the events:
+    ``values()`` gives them as ``ErtRecipe`` takes them."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.window = _line(
+            "The window of each trace in seconds from the event, '-1, 2', or one per "
+            "event type, 'REWmag: -1, 2; pel: -0.5, 1.5'",
+            "-1.0, 2.0",
+        )
+        self.method = QtWidgets.QComboBox()
+        self.method.addItem("None", None)
+        self.method.addItem("Subtract the baseline", "baseline")
+        self.method.addItem("z-score to the baseline", "z")
+        self.method.setToolTip("What each trace is made relative to")
+        self.baseline_window = _line(
+            "The baseline window in seconds from the event, as the window; needed "
+            "with a method",
+        )
+        layout.addRow("Window (s)", self.window)
+        layout.addRow("Relative to", self.method)
+        layout.addRow("Baseline window (s)", self.baseline_window)
+
+    def values(self) -> dict:
+        window = parse_window(self.window.text())
+        if window is None:
+            raise ValueError("The window is needed.")
+        return {
+            "window": window,
+            "method": self.method.currentData(),
+            "baseline_window": parse_window(self.baseline_window.text(), "The baseline window"),
+        }
+
+    def set_recipe(self, recipe) -> None:
+        self.window.setText(window_text(recipe.window))
+        self.method.setCurrentIndex(
+            0 if recipe.method is None else self.method.findData(recipe.method)
+        )
+        self.baseline_window.setText(window_text(recipe.baseline_window))
+
+
+class TemplateForm(QtWidgets.QWidget):
+    """The arguments of ``two_level_fit`` but the data and the events:
+    ``values()`` gives them as ``TemplateRecipe`` takes them."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.window = _line("The window of the templates in seconds from the event", "-1.0, 2.0")
+        self.pooling = QtWidgets.QComboBox()
+        for key, text in _POOLINGS.items():
+            self.pooling.addItem(text, key)
+        self.levels = _line(
+            "The recording levels of a group: empty for the recording site, '()' for "
+            "none, 'subject, label'; for Shrink, nested groups as 'subject; cohort'"
+        )
+        self.penalty = _line(
+            "'cv' to choose the penalties by cross-validation, or penalties in events "
+            "per edge of the tree, from the recording upwards: '30, inf'",
+            "cv",
+        )
+        self.block_s = QtWidgets.QDoubleSpinBox()
+        self.block_s.setRange(0.001, 1e6)
+        self.block_s.setDecimals(3)
+        self.block_s.setValue(300.0)
+        self.block_s.setToolTip("The length of the time blocks of the cross-validation")
+        self.folds = QtWidgets.QSpinBox()
+        self.folds.setRange(2, 1000)
+        self.folds.setValue(6)
+        self.intercept = QtWidgets.QCheckBox("A constant per recording")
+        self.intercept.setChecked(True)
+        self.basis = QtWidgets.QComboBox()
+        self.basis.addItem("A free value per offset", None)
+        for name in BASES:
+            self.basis.addItem(name.replace("_", " ").capitalize(), name)
+        self.n_basis = QtWidgets.QSpinBox()
+        self.n_basis.setRange(1, 1000)
+        self.n_basis.setValue(8)
+        self.n_basis.setToolTip("The number of basis functions")
+        self.min_events = QtWidgets.QSpinBox()
+        self.min_events.setRange(0, 1_000_000)
+        self.min_events.setValue(10)
+        self.min_events.setToolTip("The fewest events of a type that a template is fitted from")
+        self.event_types = _line("The event types to fit; empty for all")
+        self.per_event = QtWidgets.QCheckBox("Fit the scale of every event")
+        self.per_event.setChecked(True)
+        self.non_negative = QtWidgets.QCheckBox("Hold the scales at zero or above")
+        self.non_negative.setChecked(True)
+        self.non_negative.setToolTip(
+            "A response that goes the other way, or none, gets the scale 0; off: "
+            "the unconstrained scales, negative ones included"
+        )
+        basis = QtWidgets.QHBoxLayout()
+        basis.addWidget(self.basis, 1)
+        basis.addWidget(QtWidgets.QLabel("functions"))
+        basis.addWidget(self.n_basis)
+        layout.addRow("Window (s)", self.window)
+        layout.addRow("Pooling", self.pooling)
+        layout.addRow("Group levels", self.levels)
+        layout.addRow("Penalty", self.penalty)
+        layout.addRow("Block (s)", self.block_s)
+        layout.addRow("Folds", self.folds)
+        layout.addRow("", self.intercept)
+        layout.addRow("Basis", basis)
+        layout.addRow("Fewest events", self.min_events)
+        layout.addRow("Event types", self.event_types)
+        layout.addRow("", self.per_event)
+        layout.addRow("", self.non_negative)
+        self.pooling.currentIndexChanged.connect(self._enable)
+        self.per_event.toggled.connect(self._enable)
+        self.basis.currentIndexChanged.connect(self._enable)
+        self._enable()
+
+    def _enable(self, *_) -> None:
+        pooling = self.pooling.currentData()
+        self.levels.setEnabled(pooling in ("group", "shrink"))
+        for field in (self.penalty, self.block_s, self.folds):
+            field.setEnabled(pooling == "shrink")
+        self.n_basis.setEnabled(self.basis.currentData() is not None)
+        self.non_negative.setEnabled(self.per_event.isChecked())
+
+    def pooling_value(self):
+        pooling = self.pooling.currentData()
+        if pooling == "group":
+            return Group(parse_levels(self.levels.text()))
+        if pooling == "shrink":
+            return Shrink(
+                parse_levels(self.levels.text()),
+                parse_penalty(self.penalty.text()),
+                self.block_s.value(),
+                self.folds.value(),
+            )
+        return pooling
+
+    def values(self) -> dict:
+        window = parse_window(self.window.text())
+        if window is None or isinstance(window, dict):
+            raise ValueError("The templates need one window: '-1, 2'.")
+        basis = self.basis.currentData()
+        types = parse_names(self.event_types.text())
+        return {
+            "window": window,
+            "pooling": self.pooling_value(),
+            "intercept": self.intercept.isChecked(),
+            "basis": None if basis is None else (basis, self.n_basis.value()),
+            "min_events": self.min_events.value(),
+            "event_types": types or None,
+            "per_event": self.per_event.isChecked(),
+            "non_negative": self.non_negative.isChecked(),
+        }
+
+    def set_recipe(self, recipe) -> None:
+        self.window.setText(window_text(recipe.window))
+        pooling = recipe.pooling
+        if isinstance(pooling, Group):
+            key = "group"
+        elif isinstance(pooling, Shrink):
+            key = "shrink"
+            self.penalty.setText(penalty_text(pooling.penalty))
+            self.block_s.setValue(pooling.block_s)
+            self.folds.setValue(pooling.folds)
+        else:
+            key = pooling
+        if isinstance(pooling, (Group, Shrink)):
+            self.levels.setText(levels_text(pooling.levels))
+        self.pooling.setCurrentIndex(self.pooling.findData(key))
+        self.intercept.setChecked(recipe.intercept)
+        if recipe.basis is None:
+            self.basis.setCurrentIndex(0)
+        else:
+            self.basis.setCurrentIndex(self.basis.findData(recipe.basis[0]))
+            self.n_basis.setValue(recipe.basis[1])
+        self.min_events.setValue(recipe.min_events)
+        self.event_types.setText(names_text(recipe.event_types))
+        self.per_event.setChecked(recipe.per_event)
+        self.non_negative.setChecked(recipe.non_negative)
+        self._enable()
+

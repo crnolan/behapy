@@ -16,8 +16,8 @@ preprocess again under a new derivative name.
 
 ### The command and the installation
 
-- One command, `behapy`, with six subcommands: `dashboard`, `view`,
-  `preprocess`, `tdt2bids`, `medpc2csv` and `convert`. The console
+- One command, `behapy`, with seven subcommands: `desktop`, `dashboard`,
+  `view`, `preprocess`, `tdt2bids`, `medpc2csv` and `convert`. The console
   scripts `ppd`, `ppv`, `preprocess`, `tdt2bids` and `medpc2csv` are
   gone.
 - `behapy preprocess <root> [<derivative>] [--overwrite]` and
@@ -34,8 +34,10 @@ preprocess again under a new derivative name.
   `datashader`, `bottleneck`, `jupyter_bokeh`, `mathjax` and `rpy2` are
   gone. The dashboard and the viewer need the extra:
   `pip install "behapy[dashboard]"` (`panel`, `holoviews`, `bokeh`,
-  `param`). `behapy dashboard` and `behapy view` without it exit with a
-  message that names the extra.
+  `param`). The desktop app needs the extra
+  `pip install "behapy[desktop]"` (`PySide6-Essentials`, `pyqtgraph`).
+  `behapy desktop`, `behapy dashboard` and `behapy view` without theirs
+  exit with a message that names the extra.
 - `behapy.__version__` exists.
 - The events files that `tdt2bids` and `medpc2csv` write have LF line
   ends on Windows.
@@ -72,8 +74,38 @@ preprocess again under a new derivative name.
   intervals means that nothing is rejected: `Dataset.save_rejections`
   with an empty `IntervalTree` writes one, and a file without content
   loads as a tree without intervals. The dashboard writes the file the
-  first time it opens a recording.
+  first time it opens a recording. `save_rejections` writes the
+  intervals sorted, so that the same intervals give the same file.
 - `behapy.config.preprocess_config_path` gives the path of the config.
+- `Dataset.normalise(rec)` returns what `preprocess` would store for a
+  recording, equal to the last bit, and stores nothing; it takes rejected
+  intervals and settings of the recording that are not saved yet, and
+  `preprocess` stores what it returns. `Dataset.effective_config(rec)` is
+  the config that a recording gets: that of the project with the
+  settings of the recording in it. The dashboard previews with both.
+- `preprocess` writes `dataset_description.json` of a derivative that
+  has none (BIDS: a derivative dataset whose source is `rawdata`), and
+  keeps one that is there.
+- The JSON file of a stored recording holds the rejected intervals that
+  `preprocess` used (`rejections`) beside its config, and
+  `Dataset.preprocessed_is_stale(rec, name)` says what changed since:
+  `"config"` when the config the recording gets now is another, and
+  `"rejections"` when its rejected intervals are other ones. For a file
+  without the intervals, a rejections file written after it counts as a
+  change.
+- `Dataset.save_analysis(name, tables, source=..., recipe=...,
+  script=...)` saves an analysis of a derivative as
+  `derivatives/<name>/`: a BIDS derivative of its own, whose description
+  names the derivative it analysed, with each table as
+  `<table>.parquet`, the script that makes them as `script.py`, and
+  `analysis.json`, which holds the recipe and, for each recording of the
+  source, the config it was preprocessed with and a SHA-256 of its files
+  and its events file. `load_analysis(name)` returns an `Analysis`
+  (`tables=False` reads all but the tables),
+  `analyses()` lists them, and `analysis_is_stale(name)` gives the
+  recordings whose data changed since, or that were added or taken out.
+  `derivatives()` does not list an analysis, and `preprocess` refuses
+  its name.
 
 ### The config
 
@@ -108,7 +140,14 @@ preprocess again under a new derivative name.
   that can set any key but `default_derivative`, the method among them;
   they replace those of the project for that recording. An unknown key
   in the file raises. `Dataset.load_overrides` and
-  `Dataset.save_overrides` read and write the file.
+  `Dataset.save_overrides` read and write the file, and
+  `Dataset.update_overrides(rec, changes, remove=)` changes some of its
+  keys and keeps the others: a key that is removed takes the value of
+  the project again, and the file goes when nothing is left.
+- `behapy.config.CONFIG_FIELDS` describes every key of the config but
+  `default_derivative` (a `ConfigField`: section, key, kind, default,
+  label, help, and the method names a key takes), so that forms can be
+  generated from it; the dashboard builds its widgets from it.
 - `detrend` reads its settings from the `detrend` section
   (`hp_numtaps`, `hp_cutoff`, `lp_numtaps`, `lp_cutoff`, `scale`); before,
   changed settings had no effect. Its filters are kept per sampling rate.
@@ -167,6 +206,9 @@ preprocess again under a new derivative name.
   `Dataset.derivative` a `Derivative`: `der.dff(signal)` and
   `der.z(signal)` in place of a selection from `dff`, `der.recordings`
   with one row per recording and signal, `der.fs(signal)`, `der.events`.
+  `der.without(subject="s3", task=["a", "b"])` is the derivative without
+  the recordings that have one of those values, and without their
+  events.
 - The stored columns are `(signal, quantity)`, where they were
   `(signal, channel, quantity)`. The dF/F of every method is `dff`: the
   joint fit and `debleach` stored it as `g_est`. `raw_fit` of the signal
@@ -225,7 +267,18 @@ preprocess again under a new derivative name.
   gives no rows, and a result without rows has its columns and index
   levels. The index of `per_event_erts` is that of `fixed_window_erts`.
   `fixed_window_erts`, `per_event_erts` and `extract_erts` need `fs=`;
-  `fixed_window_erts` skips events without a data sample.
+  `fixed_window_erts` skips events without a data sample. `extract_erts`
+  takes a Series, such as `Derivative.dff(signal)`, as a frame of one
+  column, as `build_templates` does.
+- `extract_erts`, `build_templates`, `fit_event_scales` and
+  `two_level_fit` take `progress=`, a function called as
+  `progress(done, total, recording)` after each recording, for a window
+  that shows the progress; `extract_erts` shows its `tqdm` bar only
+  without it. With `Shrink(penalty="cv")` the penalty search that follows
+  the recordings calls it after each of its fits, with the string
+  `"penalty search"` in place of the recording and a total that counts
+  every round (`pooling.choose_lambdas` takes `progress=`): its time
+  grows with about the fourth power of the number of event types.
 - `build_templates` and `fit_templates` of `behapy.events` are
   `build_templates` and `fit_event_scales` of `behapy.templates`, whose
   solver functions are under `behapy.templates.solvers` and
@@ -240,6 +293,10 @@ preprocess again under a new derivative name.
   `Shrink` without `levels` group by the recording site, subject and
   label. `event_scales` is `weights`, and `intercepts` and `data_fit`
   are gone.
+- With `Shrink`, `TemplateFit.group_templates` holds the templates
+  towards which those of the recordings are shrunk: those of the groups
+  of each grouping level, from the recording upwards, and then the
+  template of all recordings.
 - `fit_event_scales` takes `fs` and returns one table with a row per
   event and `event_id` in the index, where `fit_templates` returned the
   scales and the intercepts as two Series. `two_level_fit` fits the
@@ -299,6 +356,143 @@ preprocess again under a new derivative name.
 - `behapy view <root> [<derivative>]` lists the recordings of a
   derivative in a table that cannot be edited and draws the selected
   one with the panels of the dashboard and their legend.
+
+### The workbench
+
+- `behapy.workbench` is the layer of the coming desktop app that has no
+  window. It imports only public names of behapy and reads and writes
+  every file through `Dataset`.
+- `ProjectSession(root).status(derivative)` is the table of the
+  recordings: whether each has a rejections file and how many intervals,
+  the keys of its settings file, why its config cannot be made, and the
+  method of each signal stored in the derivative.
+  `ProjectSession.open(rec)` gives a `RecordingEditor`, which edits the
+  rejected intervals, the reference window and the fixed steps as the
+  dashboard does (the same first opening, the same gestures in the three
+  modes, saved at once) with undo and redo, changes other settings with
+  `update_settings`, and previews with `Dataset.normalise`.
+  `preprocess_recordings` preprocesses a list of recordings as
+  `behapy preprocess` does all of them, with progress and a result per
+  recording.
+- `JobPool` keeps worker processes (`spawn`) that run calls with
+  progress (`PROGRESS` stands for the callback), keeps their log records
+  and warnings per job, and cancels a job by ending its worker.
+- `EventsRecipe` (steps `Relabel`, `FindEvents`, `SelectTypes`, after
+  leaving out the recordings of the values in `exclude_levels`, with
+  their events and data, and the events of the types in
+  `exclude_types`),
+  `ErtRecipe` and `TemplateRecipe` (with `non_negative`) hold the
+  arguments of an analysis;
+  `run(derivative)` makes the calls and `to_script(derivative, output)`
+  writes a script that gives the same tables to the last bit.
+  `save_analysis(derivative, result, name)` saves the tables as an
+  analysis of the project with the recipe and a script that finds the project from
+  its own path, so that it still runs when the project moves.
+  `recipe_to_dict` and `recipe_from_dict` give a recipe as JSON holds
+  it, and back, without loss.
+- `behapy.workbench.summaries` makes what the views of event extraction
+  draw, as frames: the events per recording and type, the mean and
+  standard error of the traces per type, the traces of one type one row
+  per event, the mean trace per recording, and the templates of one type
+  one row per recording or group. `template_top` gives what is on top
+  of a fit, per type: the template of all recordings, or the mean and
+  standard error of the templates of the recordings or groups;
+  `template_panels` the templates of one type at each level of the fit,
+  from the top grouping level down to the recordings, each row with the
+  group it belongs to in the level above. `template_fit` places the templates of
+  a fit on the trace of one recording as the fit places them: the
+  constant of the recording plus the template of each event, or, with
+  the scales of the events, the constant of each cluster plus each
+  template times its scale.
+- `behapy.workbench.panels` says what a preview of a normalised
+  recording draws, for the dashboard and the desktop app alike: the
+  panels and their curves (`panel_curves`), the panels a method fills
+  (`panels_for`), the marks of a joint fit (`joint_marks`, moved from
+  `behapy.visuals`, which still has the name) and how each kind of mark
+  is drawn and named (`MARK_STYLES`). The dashboard draws from it.
+- `RecordingEditor.refresh_trace()` makes the trace again when the
+  downsampling factor of the project has changed.
+
+### The desktop app (preprocessing)
+
+- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`)
+  opens the desktop app, a Qt
+  (PySide6) window on the workbench that needs PySide6 and pyqtgraph,
+  with a tab for preprocessing and one for event extraction on the same
+  project. Its plots follow the light or dark mode of the system, and
+  change when it does. The preprocessing tab does what the dashboard does, on the
+  same files: the table of the
+  recordings with what each has for preprocessing (rejections file and
+  intervals, settings, a problem with its config, and the method of each
+  signal stored in the chosen derivative); the raw trace of the open
+  recording, one plot per channel, downsampled as the dashboard draws it
+  or at the full rate; the three modes of the dashboard on the trace
+  (Shift and a drag rejects, sets the reference window or adds a fixed
+  step; a double click keeps an interval or removes a step), saved at
+  once, with undo and redo; the config of the project in a form made
+  from `CONFIG_FIELDS`, saved as it changes, with a value the config
+  refuses shown and not saved; the seconds rejected at the start of the
+  recording (`reject_start_s`, drawn on the trace), and its reference
+  window and fixed steps, typed or drawn, with what its settings file
+  holds and the config it gets; a preview, made in a worker process, of what
+  `preprocess` would store, in the panels of the dashboard linked to the
+  trace's time axis, with the marks of a joint fit and its whole fit
+  record in a tree (a recording that the chosen derivative stores opens
+  with the stored result there, and the preview, stored or made, is
+  greyed out with a note of what changed once it is no longer what
+  `preprocess` would store); and preprocessing of the selected recordings, or of
+  all, into a derivative in a worker, with progress, cancel and the
+  counts at the end. The log of the window holds the warnings of its
+  jobs.
+- The trace is drawn from a min/max pyramid of each channel, one (max,
+  min) pair per bin of half a pixel to a pixel, aligned to the data, so
+  that a recording of millions of samples pans and zooms smoothly and
+  does not alias; every sample is drawn once the view holds fewer than
+  twice its pixels.
+
+### The desktop app (event extraction)
+
+- The event extraction tab runs the recipes of the workbench on a
+  derivative: the data (the derivative, the signal, dF/F or z, and the
+  error of `Derivative.dff` when the recordings were normalised with
+  different methods, with the choice to analyse them together); the
+  event types of the events files with their numbers of events, and the
+  values of each recording level that has more than one (subject,
+  session, task, run, label) with their numbers of recordings, in one
+  tree, each checked to keep it or unchecked to leave it out before the
+  steps: a type with its events, a value with its recordings, their
+  events and their data; the
+  events recipe, its steps made in forms and the events per recording
+  and type after them (a step that fails says why); the event-related
+  traces, shown as the mean and standard error per type, as a heat map
+  of the traces of one type, or as the mean per recording; and the
+  templates with the scales of the events (held at zero or above, or
+  not): on top, the templates of the checked types in their colours (the template of all recordings, or
+  the mean and standard error of those of the recordings or groups),
+  and beside it a panel per level of the fit for the selected type, from
+  the groups of the top level down to the recordings, with the template
+  they belong to dashed; a click on a curve picks it, and what it pools
+  stands out in the panels to its right. Under them, the events placed
+  and skipped, the scales and their distribution, and what the fit
+  used. The forms of the runs fold away to give the views the width. A run takes
+  place in a worker process, with progress, the time left at its pace so
+  far, and cancel. The data, the
+  events and the saved analyses are panes one above the other on the
+  left; each tab of results on the right has the form of its run beside
+  the view.
+- Under the views, the trace of one recording (chosen in a list, or by a
+  click in the table of the recordings) is drawn with its events, as a
+  raster above the trace (a row per type) or as spans on it (the window
+  of the traces or templates shown, or the duration of each event), and
+  with the fit of the templates shown, each template scaled by its
+  event's fit or not. The events are those of the result shown, or
+  those after the steps when none is shown.
+- A result is saved as an analysis of the project (`derivatives/<name>/`)
+  or exported into a folder as parquet or CSV with `recipe.json` and a
+  script that writes the tables there again. The saved analyses are
+  listed, each marked stale with the recordings that changed since, and
+  one can be opened again: its tables in the views and its recipe in the
+  forms.
 
 ### Known defects that stay
 

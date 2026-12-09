@@ -24,7 +24,7 @@ MOVING = "## Moving to 0.9.0 from earlier versions"
 CLASSES = (
     "Dataset", "RecordingId", "PreprocessStatus", "Raw", "Preprocessed", "Derivative",
     "OldFormatError", "PreprocessConfig", "JointSettings", "DetrendSettings", "Method",
-    "MethodResult", "Group", "Shrink", "TemplateFit", "TwoLevelFit",
+    "MethodResult", "Group", "Shrink", "TemplateFit", "TwoLevelFit", "ConfigField",
 )
 
 
@@ -78,7 +78,7 @@ class ReadmeTests(unittest.TestCase):
         (commands,) = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
         self.assertEqual(
             set(commands.choices),
-            {"dashboard", "view", "preprocess", "tdt2bids", "medpc2csv", "convert"},
+            {"dashboard", "desktop", "view", "preprocess", "tdt2bids", "medpc2csv", "convert"},
         )
         for command in commands.choices:
             self.assertIn(f"behapy {command} <", self.text)

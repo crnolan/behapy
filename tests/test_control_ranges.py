@@ -1519,7 +1519,7 @@ class PreprocessTests(unittest.TestCase):
             dataset = Dataset(root)
             self.assertIs(dataset.preprocess(REC, "test"), PreprocessStatus.WRITTEN)
             data = dataset.load_preprocessed(REC, "test")
-            meta_fn = next((Path(root) / "derivatives" / "test").rglob("*.json"))
+            meta_fn = dataset.preprocessed_path(REC, "test", "json")
             with open(meta_fn) as f:
                 meta = json.load(f)
             applied = dataset.load_config().to_dict()["joint"]

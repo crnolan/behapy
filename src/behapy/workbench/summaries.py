@@ -1,0 +1,466 @@
+"""What the views of event extraction show, as frames.
+
+The desktop app draws these; they are plain pandas, so a script can
+make the same summaries of the tables of a recipe or of a saved
+analysis.
+
+- ``event_counts``: the events per recording and event type.
+- ``ert_summary``: the mean, standard error and number of the
+  event-related traces per event type and offset.
+- ``ert_matrix``: the traces of one event type, one row per event.
+- ``ert_recording_means``: the mean trace of one event type per
+  recording.
+- ``template_curves``: the templates of one event type, one row per
+  recording or group.
+- ``template_top``: per event type, the template of all recordings, or
+  the mean and standard error of the templates of the recordings or
+  groups.
+- ``template_panels``: the templates of one event type at each level of
+  the fit, from the groups of the top level down to the recordings,
+  each with the group it belongs to in the level above.
+- ``template_fit``: the fit of the templates, or of the scales of the
+  events, on the trace of one recording.
+
+An offset of ``extract_erts`` is a number of samples; these give it in
+seconds, as ``offset_s``, which needs the sampling rate.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import astuple, dataclass
+
+import numpy as np
+import pandas as pd
+
+from behapy.dataset import RecordingId
+
+__all__ = [
+    "ert_matrix",
+    "ert_recording_means",
+    "ert_summary",
+    "event_counts",
+    "TemplatePanel",
+    "group_template_tables",
+    "template_curves",
+    "template_fit",
+    "template_panels",
+    "template_top",
+]
+
+LEVELS = list(RecordingId.LEVELS)
+
+
+def event_counts(events: pd.DataFrame) -> pd.DataFrame:
+    """The number of events of each type in each recording.
+
+    Args:
+        events: An events frame, indexed by the recording levels,
+            ``onset`` and ``event_id``.
+
+    Returns:
+        One row per recording that has events, indexed by the recording
+        levels, and one column per event type (columns named
+        ``event_id``), sorted; 0 where a recording has no event of a
+        type.
+    """
+    if len(events) == 0:
+        index = pd.MultiIndex.from_tuples([], names=LEVELS)
+        return pd.DataFrame(index=index, columns=pd.Index([], name="event_id"), dtype=int)
+    counts = events.groupby(level=[*LEVELS, "event_id"]).size()
+    return counts.unstack("event_id", fill_value=0).sort_index(axis=0).sort_index(axis=1)
+
+
+def _traces(erts: pd.DataFrame) -> pd.Series:
+    """The values of the traces: the one column of ``extract_erts``."""
+    if erts.shape[1] != 1:
+        raise ValueError(
+            f"The traces of extract_erts have one column, not {list(erts.columns)}."
+        )
+    return erts.iloc[:, 0]
+
+
+def _seconds(index: pd.Index, fs: float) -> pd.Index:
+    return pd.Index(np.asarray(index, dtype=float) / fs, name="offset_s")
+
+
+def ert_summary(erts: pd.DataFrame, fs: float) -> pd.DataFrame:
+    """The mean trace of each event type, with its spread.
+
+    Args:
+        erts: The traces, as ``extract_erts`` returns them.
+        fs: The sampling rate of the traces in Hz.
+
+    Returns:
+        Indexed by ``event_id`` and ``offset_s`` (the offset in seconds),
+        sorted; the columns ``mean``, ``sem`` (the standard error of the
+        mean over the events, NaN for one event) and ``n`` (the number
+        of events with a value there).
+    """
+    values = _traces(erts)
+    grouped = values.groupby(level=["event_id", "offset"])
+    summary = pd.DataFrame(
+        {"mean": grouped.mean(), "sem": grouped.sem(), "n": grouped.count()}
+    ).sort_index()
+    offsets = summary.index.get_level_values("offset")
+    summary.index = pd.MultiIndex.from_arrays(
+        [summary.index.get_level_values("event_id"), _seconds(offsets, fs)]
+    )
+    return summary
+
+
+def _of_type(erts: pd.DataFrame, event_type: str) -> pd.Series:
+    values = _traces(erts)
+    types = values.index.get_level_values("event_id")
+    if event_type not in set(types):
+        raise KeyError(f"The traces have no event of type {event_type!r}.")
+    return values[types == event_type].droplevel(["event_id", "time"])
+
+
+def ert_matrix(erts: pd.DataFrame, event_type: str, fs: float) -> pd.DataFrame:
+    """The traces of one event type, one row per event.
+
+    Args:
+        erts: The traces, as ``extract_erts`` returns them.
+        event_type: The event type.
+        fs: The sampling rate of the traces in Hz.
+
+    Returns:
+        One row per event, indexed by the recording levels, ``onset`` and
+        ``n`` (which tells apart events of the type at the same onset),
+        in the order of the traces; one column per offset in seconds
+        (named ``offset_s``). NaN where an event has no value.
+
+    Raises:
+        KeyError: If the traces have no event of the type.
+    """
+    values = _of_type(erts, event_type)
+    keys = [*LEVELS, "onset"]
+    n = values.groupby(level=[*keys, "offset"], sort=False).cumcount()
+    values = values.set_axis(
+        pd.MultiIndex.from_arrays(
+            [values.index.get_level_values(k) for k in keys]
+            + [n.to_numpy(), values.index.get_level_values("offset")],
+            names=[*keys, "n", "offset"],
+        )
+    )
+    matrix = values.unstack("offset").sort_index(axis=1)
+    matrix.columns = _seconds(matrix.columns, fs)
+    return matrix
+
+
+def ert_recording_means(erts: pd.DataFrame, event_type: str, fs: float) -> pd.DataFrame:
+    """The mean trace of one event type in each recording.
+
+    Returns:
+        One row per recording that has events of the type, indexed by
+        the recording levels; one column per offset in seconds (named
+        ``offset_s``).
+
+    Raises:
+        KeyError: If the traces have no event of the type.
+    """
+    values = _of_type(erts, event_type)
+    means = values.groupby(level=[*LEVELS, "offset"]).mean().unstack("offset")
+    means = means.sort_index(axis=1)
+    means.columns = _seconds(means.columns, fs)
+    return means
+
+
+def template_curves(templates: pd.DataFrame | pd.Series, event_type: str) -> pd.DataFrame:
+    """The templates of one event type, one row per recording or group.
+
+    Args:
+        templates: ``TemplateFit.templates``, or the frame of it that a
+            recipe saves (one column, ``template``).
+        event_type: The event type.
+
+    Returns:
+        One row per recording or group, indexed by the levels of the
+        templates other than ``event_id`` and ``offset`` (a single row
+        named ``"all"`` when all recordings share one template); one
+        column per offset in seconds (named ``offset_s``).
+
+    Raises:
+        KeyError: If the templates have no event type of that name.
+    """
+    if isinstance(templates, pd.DataFrame):
+        templates = templates.iloc[:, 0]
+    types = templates.index.get_level_values("event_id")
+    if event_type not in set(types):
+        raise KeyError(f"The templates have no event type {event_type!r}.")
+    of_type = templates[types == event_type].droplevel("event_id")
+    if of_type.index.nlevels == 1:
+        curves = of_type.to_frame("all").T
+    else:
+        curves = of_type.unstack("offset")
+    curves = curves.sort_index(axis=1)
+    curves.columns = pd.Index(np.asarray(curves.columns, dtype=float), name="offset_s")
+    return curves
+
+
+def group_template_tables(tables: dict) -> list:
+    """The templates of the groups of a shrunk fit, in its tables.
+
+    Args:
+        tables: The tables of a ``TemplateRecipe``, or of a saved
+            analysis of one.
+
+    Returns:
+        The tables ``group_templates_<k>`` in the order of k: the
+        grouping levels from the recording upwards and then the root,
+        as ``TemplateFit.group_templates``; empty for a fit that was not
+        shrunk.
+    """
+    found = []
+    for name in tables:
+        match = re.fullmatch(r"group_templates_(\d+)", name)
+        if match:
+            found.append((int(match.group(1)), name))
+    return [tables[name] for _, name in sorted(found)]
+
+
+def _group_names(templates) -> list:
+    """The levels of templates other than ``event_id`` and ``offset``."""
+    return [name for name in templates.index.names if name not in ("event_id", "offset")]
+
+
+def _types(templates) -> list:
+    return sorted(set(templates.index.get_level_values("event_id")))
+
+
+def template_top(tables: dict) -> pd.DataFrame:
+    """What the templates of a fit are on top of the tree, per event type.
+
+    With pooling ``"all"`` it is the template of all recordings, and
+    with ``Shrink`` the root, the template towards which those of the
+    groups are pulled: one template, without an error. Otherwise the
+    templates are those of the recordings or of the groups, and it is
+    their mean, with its standard error across them.
+
+    Args:
+        tables: The tables of a ``TemplateRecipe``, or of a saved
+            analysis of one.
+
+    Returns:
+        Indexed by ``event_id`` and ``offset_s``, sorted; the columns
+        ``mean``, ``sem`` (NaN for a single template, and where fewer
+        than two templates have a value) and ``n``, the number of
+        templates with a value.
+    """
+    groups = group_template_tables(tables)
+    templates = groups[-1] if groups else tables["templates"]
+    parts = {}
+    for name in _types(templates):
+        curves = template_curves(templates, name).to_numpy(dtype=float)
+        n = np.isfinite(curves).sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            total = np.nansum(curves, axis=0)
+            mean = np.where(n > 0, total / np.maximum(n, 1), np.nan)
+            deviation = np.where(np.isfinite(curves), curves - mean, 0.0)
+            variance = (deviation ** 2).sum(axis=0) / np.maximum(n - 1, 1)
+            sem = np.where(n > 1, np.sqrt(variance / np.maximum(n, 1)), np.nan)
+        offsets = template_curves(templates, name).columns
+        parts[name] = pd.DataFrame({"mean": mean, "sem": sem, "n": n}, index=offsets)
+    if not parts:
+        index = pd.MultiIndex.from_arrays(
+            [np.array([], dtype=object), np.array([], dtype=float)], names=("event_id", "offset_s")
+        )
+        return pd.DataFrame({"mean": [], "sem": [], "n": np.array([], dtype=int)}, index=index)
+    return pd.concat(parts, names=["event_id"]).sort_index()
+
+
+@dataclass(frozen=True)
+class TemplatePanel:
+    """The templates of one event type at one level of a fit.
+
+    Attributes:
+        title: ``"recording"``, or the names of the levels of the groups
+            joined by ``" × "``.
+        curves: One row per recording or group, as ``template_curves``
+            gives them.
+        parents: For each row of ``curves``, the position of the row of
+            the group it belongs to in the curves of the panel before;
+            None in the first panel, whose templates belong to the top.
+    """
+
+    title: str
+    curves: pd.DataFrame
+    parents: list | None
+
+
+def _key(value) -> tuple:
+    return value if isinstance(value, tuple) else (value,)
+
+
+def template_panels(tables: dict, event_type: str) -> list:
+    """The templates of one event type at each level of a fit.
+
+    The levels go from the top down: with ``Shrink``, the groups of the
+    top grouping level, then those of the level below, and so on, and
+    then the recordings; with ``"recording"`` or ``Group``, the
+    recordings or the groups alone; with ``"all"``, none, as the
+    template is that of ``template_top``.
+
+    Args:
+        tables: The tables of a ``TemplateRecipe``, or of a saved
+            analysis of one.
+        event_type: The event type.
+
+    Returns:
+        A list of ``TemplatePanel``.
+
+    Raises:
+        KeyError: If the templates have no event type of that name.
+    """
+    templates = tables["templates"]
+    levels = [*reversed(group_template_tables(tables)[:-1]), templates]
+    if not _group_names(templates):
+        template_curves(templates, event_type)
+        return []
+    # the recording levels: those of the constants of the recordings
+    if "intercepts" in tables:
+        recordings = tables["intercepts"].index.to_frame(index=False)
+    else:
+        recordings = templates.index.droplevel(["event_id", "offset"]).unique().to_frame(index=False)
+    recording_levels = list(recordings.columns)
+    panels = []
+    before = None
+    for table in levels:
+        names = _group_names(table)
+        curves = template_curves(table, event_type)
+        title = "recording" if names == recording_levels else " × ".join(names)
+        parents = None
+        if before is not None:
+            own = [tuple(row) for row in recordings[names].itertuples(index=False)]
+            above = [tuple(row) for row in recordings[before[0]].itertuples(index=False)]
+            group_of = dict(zip(own, above))
+            position = {_key(key): i for i, key in enumerate(before[1].index)}
+            parents = [position.get(group_of.get(_key(key))) for key in curves.index]
+        panels.append(TemplatePanel(title=title, curves=curves, parents=parents))
+        before = (names, curves)
+    return panels
+
+
+def _nanoseconds(index: pd.Index) -> np.ndarray:
+    """Times in nanoseconds: of an index of timedeltas, or of seconds."""
+    if isinstance(index, pd.TimedeltaIndex):
+        return np.asarray(index.as_unit("ns").asi8, dtype=np.int64)
+    return np.rint(np.asarray(index, dtype=float) * 1e9).astype(np.int64)
+
+
+def _of_recording(frame, recording: tuple):
+    """The rows of one recording, without its levels; None without any."""
+    if frame is None or len(frame) == 0:
+        return None
+    try:
+        return frame.xs(recording, level=LEVELS, drop_level=True)
+    except KeyError:
+        return None
+
+
+def template_fit(
+    trace: pd.Series,
+    recording,
+    events: pd.DataFrame | None,
+    templates: pd.DataFrame | pd.Series,
+    *,
+    fs: float,
+    intercepts: pd.DataFrame | pd.Series | None = None,
+    scales: pd.DataFrame | None = None,
+) -> pd.Series:
+    """The fit of the templates on the trace of one recording.
+
+    A template is placed as ``build_templates`` and ``fit_event_scales``
+    place it: at the sample nearest the onset of its event, within half a
+    sample (an event without one is left out), with its offsets rounded
+    to samples; the templates of the recording are those whose levels
+    other than ``event_id`` and ``offset`` equal its own. Where the
+    templates of events overlap, they add.
+
+    Without ``scales`` it is the fit of the templates: the constant of the
+    recording (``intercepts``; 0 when it is NaN or not given) plus the
+    template of each event. With ``scales`` it is the fit of the scales of
+    the events: the constant of the event's cluster plus the template of
+    each event times its scale; an event whose ``status`` is not ``"ok"``
+    is left out.
+
+    Args:
+        trace: The data of the recording, indexed by ``time`` (timedeltas,
+            or seconds), increasing: the dF/F or z of a signal of a
+            ``Preprocessed``.
+        recording: The recording: a ``RecordingId`` or the tuple of its
+            five values.
+        events: An events frame; the events of other recordings are left
+            out. Not read with ``scales``, which has a row per event.
+        templates: ``TemplateFit.templates``, or the frame of it that a
+            recipe saves (one column, ``template``).
+        fs: The sampling rate of the trace in Hz.
+        intercepts: ``TemplateFit.intercepts``, or the frame of it that a
+            recipe saves, indexed by the recording levels.
+        scales: The table of ``fit_event_scales``.
+
+    Returns:
+        A Series named ``fit`` on the index of ``trace``: NaN at the
+        samples that no template covers.
+    """
+    if isinstance(recording, RecordingId):
+        recording = astuple(recording)
+    recording = tuple(recording)
+    if isinstance(templates, pd.DataFrame):
+        templates = templates.iloc[:, 0]
+    nothing = pd.Series(np.nan, index=trace.index, name="fit")
+    if len(trace) == 0:
+        return nothing
+    # the templates of the recording: {event type: (sample offsets, values)}
+    levels = [n for n in templates.index.names if n not in ("event_id", "offset")]
+    own = templates
+    if levels:
+        try:
+            own = templates.xs(
+                tuple(recording[LEVELS.index(n)] for n in levels), level=levels, drop_level=True
+            )
+        except KeyError:
+            return nothing
+    placed = {}
+    for name, values in own.groupby(level="event_id", sort=False):
+        offsets = values.index.get_level_values("offset").to_numpy(dtype=float)
+        placed[name] = (np.rint(offsets * fs).astype(np.int64), values.to_numpy(dtype=float))
+    # the events, with their weight and the constant under them
+    if scales is not None:
+        rows = _of_recording(scales, recording)
+        if rows is None:
+            return nothing
+        rows = rows[rows["status"].to_numpy() == "ok"]
+        weights = rows["scale"].to_numpy(dtype=float)
+        constants = rows["cluster_intercept"].to_numpy(dtype=float)
+    else:
+        rows = _of_recording(events, recording)
+        if rows is None:
+            return nothing
+        constant = np.nan
+        if intercepts is not None:
+            if isinstance(intercepts, pd.DataFrame):
+                intercepts = intercepts.iloc[:, 0]
+            constant = intercepts.get(recording, np.nan)
+        weights = np.ones(len(rows))
+        constants = np.full(len(rows), float(constant) if np.isfinite(constant) else 0.0)
+    # the samples of the trace on their grid, and the sample of each event
+    time = _nanoseconds(pd.Index(trace.index))
+    grid = np.rint((time - time[0]) * (fs / 1e9)).astype(np.int64)
+    n_grid = int(grid[-1]) + 1
+    onsets = _nanoseconds(pd.Index(rows.index.get_level_values("onset")))
+    nearest = pd.Index(time).get_indexer(
+        pd.Index(onsets), method="nearest", tolerance=pd.to_timedelta(0.5 / fs, unit="s").value
+    )
+    fit = np.zeros(n_grid)
+    base = np.full(n_grid, np.nan)
+    for i, name in enumerate(rows.index.get_level_values("event_id")):
+        if nearest[i] < 0 or name not in placed:
+            continue
+        offsets, values = placed[name]
+        at = grid[nearest[i]] + offsets
+        inside = (at >= 0) & (at < n_grid)
+        np.add.at(fit, at[inside], weights[i] * values[inside])
+        base[at[inside]] = constants[i]
+    return pd.Series((base + fit)[grid], index=trace.index, name="fit")

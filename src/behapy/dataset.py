@@ -15,8 +15,15 @@ read and written through it, and every path is built here, from
       derivatives/preprocess/sub-<subject>/ses-<session>/
         <stem>_rejected-intervals.csv          hand-made inputs to
         <stem>_preprocess.json                 preprocessing
-      derivatives/<name>/sub-<subject>/ses-<session>/fp/
-        <stem>.parquet|.json                   a preprocessed recording
+      derivatives/<name>/
+        dataset_description.json               the derivative, described
+        sub-<subject>/ses-<session>/fp/
+          <stem>.parquet|.json                 a preprocessed recording
+      derivatives/<analysis>/                  an analysis of a derivative
+        dataset_description.json               (save_analysis)
+        analysis.json
+        <table>.parquet
+        script.py
 
 with ``<stem>`` =
 ``sub-<subject>_ses-<session>_task-<task>_run-<run>_label-<label>`` and
@@ -36,6 +43,7 @@ from __future__ import annotations
 
 import enum
 import glob
+import hashlib
 import json
 import logging
 import numbers
@@ -50,7 +58,7 @@ from intervaltree import IntervalTree
 
 from . import __version__
 from . import config as _config
-from .containers import Derivative, OldFormatError, Preprocessed, Raw
+from .containers import Analysis, Derivative, OldFormatError, Preprocessed, Raw
 from .fp.io import downsample
 from .fp.normalise import normalise
 from .fp.rejection import reject
@@ -76,6 +84,17 @@ _STEM_RE = re.compile(
 
 # The format of a stored preprocessed recording, in its JSON file.
 FORMAT_VERSION = 2
+
+# The files at the top of a folder of derivatives/: the BIDS description
+# of a derivative or an analysis, and what only an analysis has
+_DESCRIPTION_FILE = "dataset_description.json"
+_ANALYSIS_FILE = "analysis.json"
+_SCRIPT_FILE = "script.py"
+_BIDS_VERSION = "1.10.0"
+# The format of analysis.json
+_ANALYSIS_FORMAT = 1
+# The name of a table of an analysis, the stem of its parquet file
+_TABLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 # The code that reads a derivative of the old format.
 _OLD_FORMAT_READER = (
@@ -177,6 +196,11 @@ class PreprocessStatus(enum.Enum):
 
     def __bool__(self):
         return self is PreprocessStatus.WRITTEN
+
+
+def _interval_list(intervals: IntervalTree) -> list:
+    """Intervals as the sorted list of their [start, end], for a JSON file."""
+    return [[float(i.begin), float(i.end)] for i in sorted(intervals)]
 
 
 def _filters(filters: dict) -> dict:
@@ -743,8 +767,9 @@ class Dataset:
 
         The file is ``<stem>_rejected-intervals.csv`` in
         ``derivatives/preprocess/sub-<subject>/ses-<session>/``, with the
-        columns ``start_time`` and ``end_time``. An existing file is
-        replaced.
+        columns ``start_time`` and ``end_time`` and one row per interval,
+        sorted, so that the same intervals give the same file. An
+        existing file is replaced.
 
         Args:
             rec: The recording.
@@ -759,7 +784,7 @@ class Dataset:
         fn = self.rejections_path(rec)
         intervals.merge_overlaps()
         df = pd.DataFrame.from_records(
-            [(b[0], b[1]) for b in list(intervals)], columns=["start_time", "end_time"]
+            [(b[0], b[1]) for b in sorted(intervals)], columns=["start_time", "end_time"]
         )
         fn.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(fn, index=False, lineterminator="\n")
@@ -821,6 +846,89 @@ class Dataset:
         with open(fn, "w", newline="\n") as file:
             json.dump(overrides, file, indent=4)
 
+    def update_overrides(
+        self, rec: RecordingId, changes: dict | None = None, *, remove=()
+    ) -> dict:
+        """Change some settings of one recording and keep the others.
+
+        The settings file is read (``load_overrides``); the keys of
+        ``changes`` replace those of the file, key by key within a
+        section, so that the other keys of the section stay; the keys
+        named in ``remove`` are taken out, so that the recording gets the
+        values of the project for them again; and the result is written
+        with ``save_overrides``. A section left without keys is dropped,
+        and the file is removed when nothing is left. The dashboard
+        writes the reference window and the fixed steps of a recording
+        this way.
+
+        Args:
+            rec: The recording.
+            changes: A partial config in the dict form, for example
+                ``{"joint": {"reference_window": [300, 900]}}``; None for
+                none.
+            remove: The names of the keys to take out: ``"section.key"``
+                for a key of a section (``"joint.fixed_steps"``), the key
+                for a key outside one (``"downsample_factor"``), or the
+                name of a section for all of its keys (``"joint"``). One
+                name can be given as a string. A key that the file does
+                not hold is passed over.
+
+        Returns:
+            The settings that the file holds now, as ``load_overrides``
+            returns them: ``{}`` when it was removed.
+
+        Raises:
+            ValueError: If the settings file does not load, ``changes``
+                holds a key or value that the file cannot hold,
+                ``remove`` names a key that the config does not have, or
+                a key is both changed and removed. Nothing is written
+                then.
+        """
+        if isinstance(remove, str):
+            remove = (remove,)
+        remove = list(remove)
+        known = {f.name for f in _config.CONFIG_FIELDS}
+        sections = {f.section for f in _config.CONFIG_FIELDS} - {None}
+        unknown = [name for name in remove if name not in known | sections]
+        if unknown:
+            raise ValueError(
+                f"Cannot remove {', '.join(map(repr, unknown))}: not a key of the "
+                "settings of a recording (behapy.config.CONFIG_FIELDS lists them) "
+                f"or a section ({', '.join(sorted(sections))})."
+            )
+        changes = _check_overrides(
+            {} if changes is None else changes, "The changes to the settings of a recording"
+        )
+        changed = {
+            f"{key}.{item}" if isinstance(value, dict) else key
+            for key, value in changes.items()
+            for item in (value if isinstance(value, dict) else [None])
+        }
+        both = [
+            name
+            for name in remove
+            if name in changed or any(c.startswith(f"{name}.") for c in changed)
+        ]
+        if both:
+            raise ValueError(
+                f"{', '.join(map(repr, both))} would be both changed and removed."
+            )
+        settings = self.load_overrides(rec)
+        for key, value in changes.items():
+            if isinstance(value, dict):
+                settings[key] = {**settings.get(key, {}), **value}
+            else:
+                settings[key] = value
+        for name in remove:
+            section, _, key = name.partition(".")
+            if key:
+                settings.get(section, {}).pop(key, None)
+            else:
+                settings.pop(section, None)
+        settings = _check_overrides(settings, f"The settings of {rec}")
+        self.save_overrides(rec, settings)
+        return settings
+
     # ------------------------------------------------------------------
     # Derivatives
 
@@ -830,7 +938,7 @@ class Dataset:
         A folder of ``derivatives/`` is listed when it holds at least one
         ``sub-*/ses-*/fp/*.parquet``, so folders of other tools are not.
         ``preprocess`` is never listed: it holds the hand-made inputs to
-        preprocessing.
+        preprocessing. Nor is an analysis (``analyses``).
         """
         base = self.root / "derivatives"
         if not base.is_dir():
@@ -840,6 +948,7 @@ class Dataset:
             for folder in base.iterdir()
             if folder.is_dir()
             and folder.name != RESERVED_DERIVATIVE
+            and not (folder / _ANALYSIS_FILE).exists()
             and any(folder.glob("sub-*/ses-*/fp/*.parquet"))
         )
 
@@ -902,6 +1011,120 @@ class Dataset:
             )
         return name
 
+    def effective_config(
+        self, rec: RecordingId, *, overrides: dict | None = None
+    ) -> _config.PreprocessConfig:
+        """The config that ``preprocess`` applies to one recording.
+
+        It is the config of the project with the settings of the
+        recording in them (``PreprocessConfig.with_overrides``): a key
+        that the settings hold has their value, and every other key
+        that of the project.
+
+        Args:
+            rec: The recording.
+            overrides: The settings of the recording, a partial config in
+                the dict form (see ``load_overrides``). None reads them
+                from its settings file; a dict stands for the file, for
+                example settings that are not saved yet, and ``{}`` gives
+                the config of the project.
+
+        Returns:
+            A new PreprocessConfig.
+
+        Raises:
+            ValueError: If the config of the project does not load, the
+                settings hold a key or value that the file cannot hold
+                (the message names the file when they are read from it),
+                or, when the file is read, the recording still has a
+                settings file of an earlier version
+                (``<stem>_joint-settings.json``), which ``preprocess``
+                refuses too and ``behapy convert`` rewrites.
+        """
+        return self._effective_config(rec, self.load_config(), overrides)
+
+    def _effective_config(
+        self, rec: RecordingId, config: _config.PreprocessConfig, overrides
+    ) -> _config.PreprocessConfig:
+        """``config`` with the settings of the recording in it (effective_config)."""
+        if overrides is None:
+            old_settings = self._old_settings_path(rec)
+            if old_settings.exists():
+                raise ValueError(
+                    f"{old_settings} is a settings file of an earlier version of "
+                    "behapy, and this recording is not processed while it is "
+                    "there: its settings would be left out. "
+                    f"'behapy convert {self.root} --apply' rewrites it as "
+                    f"{self.overrides_path(rec).name}."
+                )
+            overrides = self.load_overrides(rec)
+        else:
+            overrides = _check_overrides(overrides, f"The settings given for {rec}")
+        # The settings that belong to this recording replace those of the
+        # config of the project, which apply to every recording.
+        if overrides:
+            logger.info(f"Settings of this recording: {overrides}")
+            config = config.with_overrides(overrides)
+        return config
+
+    def normalise(
+        self,
+        rec: RecordingId,
+        *,
+        intervals: IntervalTree | None = None,
+        overrides: dict | None = None,
+    ) -> Preprocessed:
+        """Normalise one recording as ``preprocess`` does, and store nothing.
+
+        The raw recording is downsampled by the factor of its config
+        (``effective_config``), the samples in the rejected intervals and
+        in the first ``reject_start_s`` seconds are set to NaN
+        (``behapy.fp.reject``), and each signal channel is
+        normalised (``behapy.fp.normalise``). ``preprocess`` stores what
+        this returns, so with the same files the two are equal to the
+        last bit. It is the preview of a front end, which can pass
+        intervals and settings that are not saved yet.
+
+        Args:
+            rec: The recording.
+            intervals: The rejected intervals, in seconds on the clock of
+                the recording. None reads the rejections file. A
+                recording without one is then normalised with nothing
+                rejected, and a warning says that ``preprocess`` does not
+                process it.
+            overrides: The settings of the recording; None reads its
+                settings file. As in ``effective_config``.
+
+        Returns:
+            A ``behapy.containers.Preprocessed``, as ``load_preprocessed``
+            returns the stored recording.
+
+        Raises:
+            FileNotFoundError: The recording has no raw data.
+            ValueError: As ``effective_config``, or when a method cannot
+                normalise the recording.
+        """
+        config = self.load_config()
+        if intervals is None:
+            intervals = self.load_rejections(rec)
+            if intervals is None:
+                logger.warning(
+                    f"Recording {rec} has no rejections file: it is normalised "
+                    "with nothing rejected, and preprocess does not process it "
+                    "until the file exists."
+                )
+                intervals = IntervalTree()
+        return self._normalise(rec, config, intervals, overrides)
+
+    def _normalise(
+        self, rec: RecordingId, config: _config.PreprocessConfig, intervals, overrides
+    ) -> Preprocessed:
+        """The pipeline of ``normalise`` and ``preprocess``, from the config of the project."""
+        config = self._effective_config(rec, config, overrides)
+        raw = self.load_raw(rec)
+        raw = downsample(raw, config.downsample_factor)
+        return normalise(reject(raw, intervals, start_s=config.reject_start_s), config)
+
     def preprocess(
         self, rec: RecordingId, name: str | None = None, overwrite: bool = False
     ) -> PreprocessStatus:
@@ -912,8 +1135,9 @@ class Dataset:
         NaN, and each signal channel is normalised with the method that
         the config gives the type of its reference channel. The config
         is that of the project with the settings of the recording in it
-        (load_overrides), for the downsampling factor and the start
-        rejection as for the methods and their settings. The result is
+        (``effective_config``), for the downsampling factor and the start
+        rejection as for the methods and their settings. What is stored
+        is what ``normalise`` returns for the recording. It is
         written to ``derivatives/<name>/
         sub-<subject>/ses-<session>/fp/`` as a parquet file, with a
         JSON file beside it that holds what else a
@@ -957,11 +1181,17 @@ class Dataset:
                 a settings file of an earlier version
                 (``<stem>_joint-settings.json``), which
                 ``behapy convert`` rewrites. Nothing is written then.
+                Also if the derivative is the folder of an analysis
+                (``save_analysis``).
         """
         config = None
         if name is None and self._derivative is None:
             config = self.load_config()
         name = self._derivative_name(name, config)
+        if (self.root / "derivatives" / name / _ANALYSIS_FILE).exists():
+            raise ValueError(
+                f"derivatives/{name} holds an analysis: preprocess into another derivative."
+            )
         old = self._old_format_file(name)
         if old is not None:
             logger.warning(
@@ -1000,24 +1230,7 @@ class Dataset:
             f"session {rec.session}, task {rec.task}, "
             f"run {rec.run}, label {rec.label}..."
         )
-        old_settings = self._old_settings_path(rec)
-        if old_settings.exists():
-            raise ValueError(
-                f"{old_settings} is a settings file of an earlier version of "
-                "behapy, and this recording is not processed while it is "
-                "there: its settings would be left out. "
-                f"'behapy convert {self.root} --apply' rewrites it as "
-                f"{self.overrides_path(rec).name}."
-            )
-        # The settings that belong to this recording replace those of the
-        # config of the project, which apply to every recording.
-        overrides = self.load_overrides(rec)
-        if overrides:
-            logger.info(f"Settings of this recording: {overrides}")
-            config = config.with_overrides(overrides)
-        raw = self.load_raw(rec)
-        raw = downsample(raw, config.downsample_factor)
-        pre = normalise(reject(raw, intervals, start_s=config.reject_start_s), config)
+        pre = self._normalise(rec, config, intervals, None)
         meta = {
             "format_version": FORMAT_VERSION,
             "behapy_version": __version__,
@@ -1033,8 +1246,21 @@ class Dataset:
             "references": pre.references,
             "fits": pre.fits,
             "config": pre.config,
+            # the rejected intervals it used (preprocessed_is_stale)
+            "rejections": _interval_list(intervals),
         }
         data_fn.parent.mkdir(parents=True, exist_ok=True)
+        self._describe(
+            name,
+            {
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": __version__,
+                     "Description": "Dataset.preprocess"}
+                ],
+                "SourceDatasets": [{"URL": "bids:raw:"}],
+                "DatasetLinks": {"raw": "../../rawdata"},
+            },
+        )
         # The JSON file first: a parquet file without one counts as old.
         with open(meta_fn, "w", newline="\n") as file:
             json.dump(meta, file)
@@ -1155,6 +1381,51 @@ class Dataset:
             config=meta.get("config"),
         )
 
+    def preprocessed_is_stale(self, rec: RecordingId, name: str | None = None) -> list[str]:
+        """What changed since a recording was preprocessed into a derivative.
+
+        ``preprocess`` records the config and the rejected intervals it
+        used in the JSON file of the recording; they are compared with
+        those that ``preprocess`` would use now.
+
+        Args:
+            rec: The recording.
+            name: The derivative; None for the default derivative.
+
+        Returns:
+            Sorted, and empty when the stored result is what
+            ``preprocess`` would store now: ``"config"`` when the config
+            of the project with the settings of the recording in it
+            (``effective_config``) is not the one it was preprocessed
+            with, and ``"rejections"`` when the rejected intervals of the
+            recording are not those it used, or it has no rejections
+            file now. A result that an earlier version of behapy stored
+            does not record its intervals: for it, a rejections file
+            written after it counts as a change.
+
+        Raises:
+            FileNotFoundError, ValueError: As ``load_preprocessed``.
+            ValueError: If the config of the project or the settings of
+                the recording do not load.
+        """
+        name = self._derivative_name(name)
+        meta = self._load_meta(rec, name)
+        changed = []
+        config = json.loads(json.dumps(self.effective_config(rec).to_dict()))
+        if config != meta.get("config"):
+            changed.append("config")
+        intervals = self.load_rejections(rec)
+        if intervals is None:
+            changed.append("rejections")
+        elif "rejections" in meta:
+            if _interval_list(intervals) != meta["rejections"]:
+                changed.append("rejections")
+        else:
+            written = self.preprocessed_path(rec, name, "json").stat().st_mtime
+            if self.rejections_path(rec).stat().st_mtime > written:
+                changed.append("rejections")
+        return changed
+
     def _events_of(self, recordings: list) -> pd.DataFrame:
         """The events of some recordings; no rows for one without an events file."""
         files = {}
@@ -1256,3 +1527,250 @@ class Dataset:
         return Derivative(
             dataset=self, name=name, recordings=recordings, events=self._events_of(found)
         )
+
+    # ------------------------------------------------------------------
+    # Analyses
+
+    def _describe(self, name: str, fields: dict) -> None:
+        """Write ``dataset_description.json`` of a folder of derivatives/
+        when it has none; one that is there is kept as it is."""
+        fn = self.root / "derivatives" / name / _DESCRIPTION_FILE
+        if fn.exists():
+            return
+        description = {
+            "Name": name,
+            "BIDSVersion": _BIDS_VERSION,
+            "DatasetType": "derivative",
+            **fields,
+        }
+        fn.parent.mkdir(parents=True, exist_ok=True)
+        with open(fn, "w", newline="\n") as file:
+            json.dump(description, file, indent=4)
+
+    def analyses(self) -> list[str]:
+        """The names of the analyses saved in the project, sorted.
+
+        An analysis is a folder of ``derivatives/`` that holds
+        ``analysis.json`` (``save_analysis``).
+        """
+        base = self.root / "derivatives"
+        if not base.is_dir():
+            return []
+        return sorted(
+            folder.name
+            for folder in base.iterdir()
+            if folder.is_dir() and (folder / _ANALYSIS_FILE).is_file()
+        )
+
+    def _fingerprint(self, rec: RecordingId, source: str) -> str:
+        """The SHA-256 of the stored files of a recording in a derivative
+        and of the events file of its run (empty when it has none)."""
+        digest = hashlib.sha256()
+        for fn in (
+            self.preprocessed_path(rec, source),
+            self.preprocessed_path(rec, source, "json"),
+            self.events_path(rec),
+        ):
+            data = fn.read_bytes() if fn.is_file() else b""
+            digest.update(f"{fn.name}:{len(data)}:".encode())
+            digest.update(data)
+        return digest.hexdigest()
+
+    def save_analysis(
+        self,
+        name: str,
+        tables: dict,
+        *,
+        source: str | None = None,
+        recipe: dict | None = None,
+        script: str | None = None,
+        overwrite: bool = False,
+    ) -> Path:
+        """Save an analysis of a derivative as ``derivatives/<name>/``.
+
+        The folder is a BIDS derivative of its own: its
+        ``dataset_description.json`` names the derivative it analysed in
+        ``SourceDatasets`` (the BIDS URI ``bids:source:``, with
+        ``DatasetLinks`` mapping ``source`` to ``../<source>``).
+        ``analysis.json`` holds the name of the source, the recipe, the
+        names of the tables, and for each recording of the source the
+        config it was preprocessed with and a fingerprint of its files
+        (``analysis_is_stale``). Each table is written as
+        ``<table>.parquet``, and the script as ``script.py``.
+
+        Args:
+            name: The name of the analysis: a folder of ``derivatives/``
+                that is not a derivative of preprocessed data.
+            tables: The outputs, frames by name; a name is letters,
+                digits, ``_`` and ``-``.
+            source: The derivative that was analysed; None for the
+                default derivative. The analysis is taken to have read
+                every recording of it, as the scripts of the workbench
+                do.
+            recipe: The arguments of the calls that made the tables, in
+                a form that JSON holds, or None.
+            script: A script that makes the tables again, or None.
+            overwrite: Whether to replace an analysis of that name.
+
+        Returns:
+            The folder of the analysis.
+
+        Raises:
+            ValueError: The name is not one that a folder of derivatives/
+                can have, names a derivative of preprocessed data or the
+                source itself, or a table is not a DataFrame or has a
+                name that is not allowed.
+            FileExistsError: An analysis of that name exists and
+                ``overwrite`` is False.
+            FileNotFoundError: The source holds no recording.
+        """
+        if name is None:
+            raise ValueError("An analysis needs a name.")
+        name = self._derivative_name(name)
+        source = self._derivative_name(source)
+        if name == source:
+            raise ValueError(f"An analysis cannot be saved into its source {source!r}.")
+        if name in self.derivatives():
+            raise ValueError(
+                f"derivatives/{name} holds preprocessed data: give the analysis another name."
+            )
+        for table, frame in tables.items():
+            if not isinstance(table, str) or not _TABLE_RE.fullmatch(table):
+                raise ValueError(
+                    f"The name of a table is letters, digits, '_' and '-', not {table!r}."
+                )
+            if not isinstance(frame, pd.DataFrame):
+                raise ValueError(f"The table {table!r} is not a DataFrame.")
+        folder = self.root / "derivatives" / name
+        if name in self.analyses() and not overwrite:
+            raise FileExistsError(
+                f"The analysis {name!r} exists; give overwrite=True to replace it."
+            )
+        recordings = self.preprocessed(source)
+        if not recordings:
+            raise FileNotFoundError(
+                f"No preprocessed recording in {self.root / 'derivatives' / source}."
+            )
+        stored = []
+        for rec in recordings:
+            stored.append(
+                {
+                    "id": {level: getattr(rec, level) for level in RecordingId.LEVELS},
+                    "sha256": self._fingerprint(rec, source),
+                    "config": self._load_meta(rec, source).get("config"),
+                }
+            )
+        # what an earlier analysis of the name wrote goes
+        if folder.is_dir():
+            for fn in folder.glob("*.parquet"):
+                fn.unlink()
+            for fn in (folder / _SCRIPT_FILE, folder / _ANALYSIS_FILE, folder / _DESCRIPTION_FILE):
+                if fn.exists():
+                    fn.unlink()
+        folder.mkdir(parents=True, exist_ok=True)
+        self._describe(
+            name,
+            {
+                "GeneratedBy": [
+                    {"Name": "behapy", "Version": __version__,
+                     "Description": "Dataset.save_analysis"}
+                ],
+                "SourceDatasets": [{"URL": "bids:source:"}],
+                "DatasetLinks": {"source": f"../{source}"},
+            },
+        )
+        for table, frame in tables.items():
+            frame.to_parquet(folder / f"{table}.parquet", engine="pyarrow")
+        if script is not None:
+            with open(folder / _SCRIPT_FILE, "w", newline="\n") as file:
+                file.write(script)
+        record = {
+            "format_version": _ANALYSIS_FORMAT,
+            "behapy_version": __version__,
+            "source": source,
+            "recipe": recipe,
+            "tables": sorted(tables),
+            "recordings": stored,
+        }
+        # analysis.json last: a folder without it is no analysis
+        with open(folder / _ANALYSIS_FILE, "w", newline="\n") as file:
+            json.dump(record, file, indent=4)
+        return folder
+
+    def _analysis_record(self, name: str) -> dict:
+        if name not in self.analyses():
+            raise FileNotFoundError(
+                f"No analysis {name!r} in {self.root / 'derivatives'}; the analyses "
+                f"are {self.analyses()}."
+            )
+        with open(self.root / "derivatives" / name / _ANALYSIS_FILE) as file:
+            record = json.load(file)
+        if record.get("format_version") != _ANALYSIS_FORMAT:
+            raise ValueError(
+                f"The analysis {name!r} is of format {record.get('format_version')!r}, "
+                f"which this version of behapy does not read."
+            )
+        return record
+
+    def load_analysis(self, name: str, *, tables: bool = True) -> Analysis:
+        """Load an analysis that ``save_analysis`` saved.
+
+        Args:
+            name: The name of the analysis.
+            tables: Whether to read its tables; without them
+                ``Analysis.tables`` is empty and the rest is read.
+
+        Raises:
+            FileNotFoundError: The project has no analysis of that name.
+            ValueError: Its ``analysis.json`` is of a format that this
+                version does not read.
+        """
+        record = self._analysis_record(name)
+        folder = self.root / "derivatives" / name
+        script_fn = folder / _SCRIPT_FILE
+        script = None
+        if script_fn.exists():
+            with open(script_fn) as file:
+                script = file.read()
+        recordings = [RecordingId(**r["id"]) for r in record["recordings"]]
+        return Analysis(
+            name=name,
+            source=record["source"],
+            tables={
+                table: pd.read_parquet(folder / f"{table}.parquet")
+                for table in record["tables"]
+            } if tables else {},
+            table_names=sorted(record["tables"]),
+            recipe=record["recipe"],
+            script=script,
+            recordings=recordings,
+            fingerprints={
+                rec: r["sha256"] for rec, r in zip(recordings, record["recordings"])
+            },
+            configs={rec: r["config"] for rec, r in zip(recordings, record["recordings"])},
+            behapy_version=record["behapy_version"],
+        )
+
+    def analysis_is_stale(self, name: str) -> list[RecordingId]:
+        """The recordings whose data changed since an analysis was saved.
+
+        Returns:
+            Sorted: the recordings of the source whose stored files or
+            events file differ from those the analysis read, those it
+            read that the source no longer holds, and those the source
+            holds now that it did not read. Empty when the analysis is
+            up to date.
+
+        Raises:
+            FileNotFoundError, ValueError: As ``load_analysis``.
+        """
+        record = self._analysis_record(name)
+        source = record["source"]
+        saved = {RecordingId(**r["id"]): r["sha256"] for r in record["recordings"]}
+        now = set(self.preprocessed(source))
+        changed = {rec for rec in saved if rec not in now}
+        changed |= {rec for rec in now if rec not in saved}
+        changed |= {
+            rec for rec in now & set(saved) if self._fingerprint(rec, source) != saved[rec]
+        }
+        return sorted(changed)

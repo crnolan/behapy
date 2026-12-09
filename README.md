@@ -2,8 +2,8 @@
 
 Fibre photometry preprocessing and analysis for behavioural neuroscience:
 raw recordings in a BIDS-like project folder, rejected intervals and
-settings set in a dashboard, normalisation to dF/F, and response
-templates of behavioural events.
+settings set in a dashboard or the desktop app, normalisation to dF/F,
+and event-related traces and response templates of behavioural events.
 
 Version 0.9.0.
 [CHANGELOG.md](https://github.com/crnolan/behapy/blob/dev/CHANGELOG.md)
@@ -15,20 +15,24 @@ them is rewritten.
 behapy needs Python 3.14 or later. The pre-release is on PyPI:
 
 ```bash
-pip install --pre "behapy[dashboard]"
+pip install --pre "behapy[desktop]"     # with the desktop app
+pip install --pre "behapy[dashboard]"   # with the dashboard and the viewer
 ```
 
 From the folder of the repository:
 
 ```bash
-pip install -e .                     # the package and the behapy command
-pip install -e ".[dashboard]"        # with the dashboard and the viewer
-pip install -e ".[dashboard,test]"   # and pytest, to run the tests
+pip install -e .                             # the package and the behapy command
+pip install -e ".[desktop]"                  # with the desktop app
+pip install -e ".[dashboard]"                # with the dashboard and the viewer
+pip install -e ".[desktop,dashboard,test]"   # all, and pytest, to run the tests
 ```
 
-The extra `dashboard` installs `panel`, `holoviews`, `bokeh` and
-`param`; without it `behapy dashboard` and `behapy view` name the
-command that installs them. Or with conda, from conda-forge:
+The extra `desktop` installs `PySide6-Essentials` (Qt) and `pyqtgraph`,
+and the extra `dashboard` installs `panel`, `holoviews`, `bokeh` and
+`param`; without them `behapy desktop`, `behapy dashboard` and
+`behapy view` name the command that installs them. Or with conda, from
+conda-forge:
 
 ```bash
 conda env create -f environment.yaml
@@ -45,6 +49,12 @@ behapy tdt2bids <session_fn> <experiment_fn> <root> [--sourcedata-root DIR]
 behapy dashboard <root>
 behapy preprocess <root> [<derivative>] [--overwrite]
 behapy view <root> [<derivative>]
+```
+
+or, after `tdt2bids`, all of it in one window:
+
+```
+behapy desktop <root>
 ```
 
 1. **`behapy tdt2bids`** converts the TDT tanks that a sessions file
@@ -91,10 +101,88 @@ behapy view <root> [<derivative>]
    of a derivative with the panels of the dashboard.
 5. **Analysis** is a script that loads the derivative with `Dataset`
    and fits response templates with `behapy.templates`; see the worked
-   example below.
+   example below. The desktop app runs the same calls, saves their
+   tables in the project and writes the script that makes them.
 
 Each subcommand has `--help`. An error is printed as `ERROR: <message>`
 and gives exit status 1.
+
+## The desktop app
+
+```
+behapy desktop <root>
+```
+
+`behapy desktop` opens the desktop app, a window with two tabs on one
+project (the root can be left out and the project opened from the
+window). It needs the extra `desktop`. The dashboard and the viewer stay
+as they are; the app does what they do on the same files, and adds event
+extraction.
+
+- **Preprocessing** is the dashboard in a window: the table of the
+  recordings with what each has for preprocessing, the raw trace of the
+  open recording, the three modes (Shift and a drag rejects, sets the
+  reference window or adds a fixed step; a double click keeps an
+  interval or removes a step) with undo and redo, the config of the
+  project and the settings of the recording (the seconds rejected at its
+  start among them, drawn on the trace), a preview of what
+  `preprocess` would store (a recording that the chosen derivative
+  stores opens with the stored result in the preview; once the marks or
+  the settings change, the preview is greyed out until it is made
+  again), and preprocessing of the selected recordings, or of all, into
+  a derivative. A drag without Shift pans
+  and the wheel zooms the time axis. The trace is drawn from a min/max
+  pyramid, so recordings of millions of samples pan and zoom smoothly.
+- **Event extraction** runs on a derivative: the signal and `dff` or
+  `z`; the event types of the events files and the values of the
+  recording levels (subject, session and so on), each checked to keep it
+  or unchecked to leave it out (a value goes with its recordings, their
+  events and their data); the
+  events recipe, steps that rename event types by a recording
+  level, find events by the events around them (`find_events`) or keep
+  some types, with the events per recording and type after them; the
+  event-related traces (`extract_erts`), shown as the mean and standard
+  error per type, as a heat map of the traces of one type, or as the
+  mean per recording; and the templates with the scales of the events
+  (`two_level_fit`): on top, the templates of the checked types (the
+  template of all recordings, or the mean and standard error of those of
+  the recordings or groups), and beside it a panel per level of the fit
+  for the selected type, down to the recordings, where a click on a
+  curve shows what it pools in the panels to its right; then the events
+  placed and skipped, and the scales with their distribution. Under them, the trace of one recording is drawn with
+  its events, as a raster above it or as spans on it, and with the fit
+  of the templates, each scaled by its event's fit or not. The data, the
+  events and the saved analyses are panes one above the other on the
+  left; on the right, the tab of the traces and the tab of the templates
+  each have the form of their run beside the view.
+
+The plots follow the light or dark mode of the system, and change when
+it does.
+
+Previews, batches and runs take place in worker processes, with progress
+and cancel, so the window never waits for a fit. A result is saved as an
+analysis of the project, or exported into a folder as parquet or CSV
+with `recipe.json` and `script.py`, a script that makes the same tables
+with behapy alone, to the last bit.
+
+An analysis is a folder of its own beside the derivative it read,
+BIDS style:
+
+```
+<root>/derivatives/<analysis>/
+  dataset_description.json             names the derivative it read
+  analysis.json                        the recipe, and for each recording
+                                       its config and a SHA-256 of its files
+  <table>.parquet                      erts, or templates, intercepts,
+                                       n_events, n_unmatched, scales and,
+                                       shrunk, group_templates_<k>
+  script.py                            makes the tables again
+```
+
+The app lists the analyses of a project and marks one stale when a
+recording it read has changed since, or was added or taken out, naming
+the recordings. `script.py` finds the project from its own path, so it
+still runs after the project is moved.
 
 ## A project folder
 
@@ -107,8 +195,13 @@ and gives exit status 1.
   derivatives/preprocess/sub-<s>/ses-<s>/
     <stem>_rejected-intervals.csv      the rejected intervals of a recording
     <stem>_preprocess.json             the settings of a recording
-  derivatives/<derivative>/sub-<s>/ses-<s>/fp/
-    <stem>.parquet, <stem>.json        a recording as preprocess stored it
+  derivatives/<derivative>/
+    dataset_description.json           what preprocess made, from rawdata
+    sub-<s>/ses-<s>/fp/
+      <stem>.parquet, <stem>.json      a recording as preprocess stored it,
+                                       with the config and the rejected
+                                       intervals it used
+  derivatives/<analysis>/              an analysis of a derivative
 ```
 
 A recording is named by its subject, session, task, run and label (the
@@ -199,8 +292,11 @@ config of the same form (any key but `default_derivative`), for example
 `{"reject_start_s": 10}`. They replace the values of the project for
 that recording; the other keys keep the values of the project. The
 dashboard writes the seconds rejected at the start, the reference
-window and the fixed steps, and `Dataset.load_overrides` and
-`Dataset.save_overrides` read and write the file.
+window and the fixed steps. `Dataset.load_overrides` and
+`Dataset.save_overrides` read and write the file,
+`Dataset.update_overrides` changes some of its keys and keeps the
+others, and `Dataset.effective_config` gives the config that a recording
+gets, that of the project with its settings in it.
 
 ## The API
 
@@ -208,9 +304,15 @@ window and the fixed steps, and `Dataset.load_overrides` and
   recordings (`recordings`, `preprocessed`, `derivatives`), loads them
   (`load_raw`, `load_events`, `load_rejections`, `load_overrides`,
   `load_preprocessed`, `derivative`), stores them (`save_rejections`,
-  `save_overrides`, `save_config`), gives their paths, and preprocesses
-  (`preprocess` returns a `PreprocessStatus`). `RecordingId(subject,
-  session, task, run, label)` names a recording.
+  `save_overrides`, `update_overrides`, `save_config`), gives their
+  paths, and preprocesses (`preprocess` returns a `PreprocessStatus`;
+  `normalise` returns what `preprocess` would store, without storing it,
+  and takes intervals and settings that are not saved yet). It saves an
+  analysis of a derivative (`save_analysis`), lists and loads them
+  (`analyses`, `load_analysis`), and says which recordings changed since
+  one was saved (`analysis_is_stale`) and whether a stored recording is
+  what `preprocess` would store now (`preprocessed_is_stale`).
+  `RecordingId(subject, session, task, run, label)` names a recording.
 - **`behapy.containers`**: `Raw` is a raw recording (`data`, `fs`,
   `types`, `references`). `Preprocessed` is a normalised one:
   `pre[signal]` has the stored quantities of a signal (`dff`, `raw`,
@@ -222,7 +324,8 @@ window and the fixed steps, and `Dataset.load_overrides` and
   has one row per recording and signal with its method and sampling
   rate, and `der.fs(signal)` and `der.events` are the sampling rate and
   the events. A derivative that an earlier version wrote raises
-  `OldFormatError`.
+  `OldFormatError`. `Analysis` is a saved analysis: its tables, recipe,
+  script and the derivative and recordings it read.
 - **`behapy.fp`**: `normalise(raw, config)`; `downsample`,
   `find_disconnects`, `intervals_to_mask` and `reject`, which take a
   `Raw` or a frame of channels; `METHODS`, the registry of the methods
@@ -231,7 +334,10 @@ window and the fixed steps, and `Dataset.load_overrides` and
   `debleach_arrays` and `detrend_arrays`, which work on numpy arrays
   without a config.
 - **`behapy.config`**: `PreprocessConfig`, with `from_dict`, `to_dict`
-  and `with_overrides`; `JointSettings` and `DetrendSettings`.
+  and `with_overrides`; `JointSettings` and `DetrendSettings`;
+  `CONFIG_FIELDS`, a `ConfigField` for each key (its section, kind,
+  default, label, help and, for a method, the names it takes), for
+  forms that are generated from the config.
 - **`behapy.events`**: an events frame is indexed by the recording,
   `onset` and `event_id`. `find_events` names events by what precedes or
   follows them; `fixed_window_erts`, `per_event_erts` and `extract_erts`
@@ -240,10 +346,30 @@ window and the fixed steps, and `Dataset.load_overrides` and
   pooling=)` fits a response template per event type by regression and
   returns a `TemplateFit`; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
-  chosen by cross-validation). `fit_event_scales` fits one scale per
+  chosen by cross-validation, which also returns the templates of the
+  groups it shrinks towards; the search for the penalties fits the model
+  up to a few hundred times, and its time grows with about the fourth
+  power of the number of event types, so leave out the types that you do
+  not model). `fit_event_scales` fits one scale per
   event on the template of its type, zero or above unless
   `non_negative=False`, and `two_level_fit` does both and returns a
   `TwoLevelFit`.
+- **`behapy.workbench`**: what the desktop app does, without a window,
+  on the names above only. `ProjectSession(root)` has the table
+  of the recordings and what each has for preprocessing, and opens a
+  recording as a `RecordingEditor`: its rejected intervals, reference
+  window and fixed steps, edited as the dashboard edits them and saved
+  at once, with undo, and a preview of what `preprocess` would store.
+  `JobPool` runs long calls in worker processes, with progress, logs and
+  cancel. `EventsRecipe`, `ErtRecipe` and `TemplateRecipe` hold the
+  arguments of an analysis: `run(derivative)` makes the calls, and
+  `to_script(derivative, output)` writes a script that makes the same
+  calls with behapy alone and gives the same tables to the last bit.
+  `save_analysis(derivative, result, name)` saves the tables as an
+  analysis with the recipe (`recipe_to_dict`, read back with
+  `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes
+  what the app draws of the traces and templates, as frames, and
+  `template_fit` the fit of the templates on the trace of a recording.
 
 ## Worked example
 

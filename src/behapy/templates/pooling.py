@@ -131,6 +131,7 @@ def block_statistics(
     chunk_size: Optional[int] = 1 << 16,
     n_folds: Optional[int] = None,
     basis: Optional[np.ndarray] = None,
+    progress=None,
 ) -> BlockStatistics:
     """``template_statistics`` per time block of every recording.
 
@@ -149,6 +150,8 @@ def block_statistics(
         block_s: block length in seconds. Block k of a recording holds its samples from
             ``k * block_s`` to ``(k + 1) * block_s`` after the recording's first sample.
         n_folds: if given, the number of folds to accumulate into.
+        progress: optional ``progress(done, total, key)``, called after each recording of
+            each block (or fold): ``done`` of ``total`` counts recordings times blocks.
 
     Returns:
         BlockStatistics.
@@ -163,11 +166,15 @@ def block_statistics(
         v = blk == k
         if base is not None:
             v &= base
+        # the recordings of block k count after those of the blocks before
+        step = None if progress is None else (
+            lambda done, total, key, k=k: progress(k * total + done, K * total, key)
+        )
         parts.append(
             template_statistics(
                 data, events, window, event_scales=event_scales,
                 valid=pd.Series(v, index=data.index), event_types=event_types, chunk_size=chunk_size,
-                basis=basis,
+                basis=basis, progress=step,
             )
         )
     A = np.stack([p.A for p in parts])
@@ -237,10 +244,21 @@ def _inv_psd(M: np.ndarray) -> np.ndarray:
     """
     d = np.sqrt(np.clip(np.diagonal(M, axis1=-2, axis2=-1), 0.0, None))
     s = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 1.0)
-    Ms = s[..., :, None] * M * s[..., None, :]
+    Ms = M * s[..., :, None]
+    Ms *= s[..., None, :]
+    # A row of zeros (the columns of an event type that a recording has no
+    # event of, under a penalty of 0) makes the matrix singular. Its
+    # pseudo-inverse is the inverse of the other rows and columns, with
+    # zeros in that row and column: a 1 on the diagonal of the row keeps the
+    # factorisation of the whole stack, and the row is zeroed after.
+    empty = ~np.any(M != 0, axis=-1)
+    if empty.any():
+        diagonal = np.arange(M.shape[-1])
+        Ms[..., diagonal, diagonal] += empty
     try:
         L = np.linalg.cholesky(Ms)
         Li = np.linalg.inv(L)
+        del L
         inv = np.swapaxes(Li, -1, -2) @ Li
     except np.linalg.LinAlgError:
         inv = np.empty_like(Ms)
@@ -251,7 +269,14 @@ def _inv_psd(M: np.ndarray) -> np.ndarray:
                 inv[i] = Li.T @ Li
             except np.linalg.LinAlgError:
                 inv[i] = np.linalg.pinv(Ms[i], hermitian=True)
-    return s[..., :, None] * inv * s[..., None, :]
+    del Ms
+    if empty.any():
+        keep = ~empty
+        inv *= keep[..., :, None]
+        inv *= keep[..., None, :]
+    inv *= s[..., :, None]
+    inv *= s[..., None, :]
+    return inv
 
 
 def tree_from_levels(keys: Sequence[tuple], id_names: Sequence[str], levels: Sequence[Sequence[str]]):
@@ -278,6 +303,24 @@ def tree_from_levels(keys: Sequence[tuple], id_names: Sequence[str], levels: Seq
         df = pd.DataFrame({"c": out[j - 1], "p": out[j]})
         if (df.groupby("c")["p"].nunique() > 1).any():
             raise ValueError(f"Grouping level {levels[j - 1]} is not nested in {levels[j]}")
+    return out
+
+
+def level_keys(keys: Sequence[tuple], id_names: Sequence[str], levels: Sequence[Sequence[str]]) -> list:
+    """Key of every node at each grouping level, in the order of the codes of ``tree_from_levels``.
+
+    Args:
+        keys, id_names, levels: as in ``tree_from_levels``.
+
+    Returns:
+        list per level of the tuples of the values of its names, node by node.
+    """
+    out = []
+    for lev in levels:
+        pos = [list(id_names).index(n) for n in lev]
+        lab = [tuple(k[i] for i in pos) for k in keys]
+        _, uniques = pd.factorize(pd.Series(lab, dtype=object))
+        out.append([tuple(u) for u in uniques])
     return out
 
 
@@ -337,10 +380,14 @@ def solve_hierarchy(
         lam = lam_t[col_type]
         scale = max(1.0, float(np.max(np.abs(np.diagonal(P, axis1=1, axis2=2)))) if P.size else 1.0)
         lam = np.where(np.isinf(lam), big * scale, lam)
-        M = P + lam[None, :, None] * np.eye(p)[None]
+        M = P.copy()
+        M[:, np.arange(p), np.arange(p)] += lam
         Minv = _inv_psd(M)
-        C = lam[None, :, None] * (Minv @ P)
-        C = 0.5 * (C + np.swapaxes(C, -1, -2))
+        del M
+        C = Minv @ P
+        C *= lam[None, :, None]
+        C = C + np.swapaxes(C, -1, -2)
+        C *= 0.5
         d = lam[None, :] * np.einsum("nij,nj->ni", Minv, q)
         Pn = np.zeros((G, p, p))
         qn = np.zeros((G, p))
@@ -447,7 +494,12 @@ class BlockCV:
     def error(self, groups, lambdas, per_recording=False):
         """Held-out mean squared error (in squared units of the data) of the shrinkage fit with
         ``groups`` and ``lambdas`` (as ``solve_hierarchy``), over all folds and samples. With
-        ``per_recording``, the (R,) held-out residual sums of squares instead."""
+        ``per_recording``, the (R,) held-out residual sums of squares instead.
+
+        The folds are fitted one after another: OpenBLAS, which NumPy's wheels use, can fail
+        with an access violation when LAPACK is called from several threads at once (seen on
+        Windows, 2026-12-09, in ``np.linalg.pinv``).
+        """
         rss = np.zeros(len(self.keys))
         for f in range(self.n_folds):
             beta, c = self.fit_fold(f, groups, lambdas)
@@ -471,7 +523,7 @@ DEFAULT_GRID = np.r_[0.0, np.logspace(-1, 4, 11), INF]
 
 
 def choose_lambdas(cv: BlockCV, groups, n_edges: Optional[int] = None, grid=DEFAULT_GRID, rounds: int = 2,
-                   init: float = 10.0, fixed: Optional[dict] = None):
+                   init: float = 10.0, fixed: Optional[dict] = None, progress=None):
     """Coordinate search for one penalty per event type and edge, minimising the held-out error.
 
     Every penalty starts at ``init``. In each round, each penalty in turn is set to every value
@@ -488,6 +540,9 @@ def choose_lambdas(cv: BlockCV, groups, n_edges: Optional[int] = None, grid=DEFA
         rounds: the largest number of rounds.
         init: starting value of every penalty, in events.
         fixed: {(edge, type index): value} entries that are not searched.
+        progress: None, or a function called as ``progress(done, total, "penalty search")``
+            after each held-out error: ``done`` of at most ``total``, which counts every round;
+            a search that stops early ends before ``total``.
 
     Returns:
         (lambdas, best error, trace DataFrame of every evaluation): ``lambdas`` as
@@ -500,7 +555,18 @@ def choose_lambdas(cv: BlockCV, groups, n_edges: Optional[int] = None, grid=DEFA
     fixed = fixed or {}
     for (e, t), v in fixed.items():
         lam[e][t] = v
+    searched = sum(1 for e in range(n_edges) for t in range(nt) if (e, t) not in fixed)
+    total = 1 + rounds * searched * len(grid)
+    done = 0
+
+    def evaluated():
+        nonlocal done
+        done += 1
+        if progress is not None:
+            progress(done, total, "penalty search")
+
     best = cv.error(groups, lam)
+    evaluated()
     trace = [dict(round=0, edge=-1, type="", value=np.nan, error=best)]
     for r in range(rounds):
         moved = False
@@ -513,6 +579,7 @@ def choose_lambdas(cv: BlockCV, groups, n_edges: Optional[int] = None, grid=DEFA
                     trial = [x.copy() for x in lam]
                     trial[e][t] = g
                     err = cv.error(groups, trial)
+                    evaluated()
                     errs.append(err)
                     trace.append(dict(round=r + 1, edge=e, type=cv.types[t], value=g, error=err))
                 k = int(np.argmin(errs))

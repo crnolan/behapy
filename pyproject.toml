@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "behapy"
-version = "0.9.0rc1"
+version = "0.9.0rc2"
 authors = [{name="Chris Nolan", email="cnolan@gmail.com"}]
 description = "Behavioural neuroscience data wrangling and analysis tools"
 readme = "README.md"
@@ -32,8 +32,14 @@ dashboard = [
     "bokeh",
     "param",
 ]
+# behapy desktop
+desktop = [
+    "PySide6-Essentials>=6.12",
+    "pyqtgraph>=0.14",
+]
 test = [
     "pytest",
+    "pytest-qt",
 ]
 
 [project.scripts]

@@ -1194,7 +1194,57 @@ class ShrinkTests(unittest.TestCase):
             self.assertEqual(list(fit.templates.index.names), ["event_id", "offset"])
             self.assertIsNone(fit.cv_error)
             self.assertEqual(fit.event_types, ["a", "b"])
+            # a group level and the root, without rows
+            self.assertEqual(len(fit.group_templates), 2)
+            for group in fit.group_templates:
+                self.assertEqual(len(group), 0)
+                self.assertEqual(group.name, "template")
         self.assertEqual(fit.penalties, [[30.0, 30.0], [100.0, 100.0]])
+
+    def test_group_templates(self):
+        scale = np.abs(self.rec.to_numpy()).max()
+        fit = self.base_fit
+        subject, root = fit.group_templates
+        for group, names in ((subject, ["subject"]), (root, [])):
+            self.assertEqual(group.name, "template")
+            self.assertEqual(group.attrs, {})
+            self.assertEqual(list(group.index.names), [*names, "event_id", "offset"])
+            self.assertTrue(group.index.is_monotonic_increasing)
+            self.assertTrue(np.isfinite(group.to_numpy()).all())
+        self.assertEqual(list(dict.fromkeys(subject.index.get_level_values("subject"))), ["s1", "s2"])
+        self.assertTrue(root.index.identical(self.every.index))
+        # they lie between the recordings and the root
+        self.assertGreater(np.abs(subject.to_numpy() - self.subject.to_numpy()).max(), 1e-3)
+        self.assertGreater(np.abs(root.to_numpy() - self.every.to_numpy()).max(), 1e-3)
+        # the limits: recordings tied to their subject, subjects free,
+        # gives the templates of Group(subject); everything tied gives
+        # those of "all" at the root
+        tied = self._fit(("subject",), (np.inf, 0.0))
+        self.assertTrue(tied.group_templates[0].index.identical(self.subject.index))
+        np.testing.assert_allclose(
+            tied.group_templates[0].to_numpy(), self.subject.to_numpy(), atol=1e-6 * scale
+        )
+        full = self._fit(("subject",), np.inf)
+        for group in full.group_templates:
+            for key, value in group.groupby(level=["event_id", "offset"]):
+                self.assertLess(np.abs(value.to_numpy() - self.every.loc[key]).max(), 1e-6 * scale)
+        # nested levels, from the recording upwards; the root alone
+        # without levels
+        nested = self._fit([("subject", "label"), ("subject",)], (30.0, 10.0, 100.0))
+        self.assertEqual(
+            [list(group.index.names) for group in nested.group_templates],
+            [["subject", "label", "event_id", "offset"], ["subject", "event_id", "offset"],
+             ["event_id", "offset"]],
+        )
+        site = nested.group_templates[0].index.droplevel(["event_id", "offset"]).unique()
+        self.assertEqual(list(site), sorted({(key[0], key[4]) for key in RECORDINGS}))
+        alone = self._fit((), (30.0,))
+        self.assertEqual(len(alone.group_templates), 1)
+        self.assertTrue(alone.group_templates[0].index.identical(self.every.index))
+        # the other poolings have none
+        self.assertIsNone(self.rec_fit.group_templates)
+        self.assertIsNone(_all(self.data, self.events).group_templates)
+        self.assertIsNone(_group(self.data, self.events, ("subject",)).group_templates)
 
 
 class TwoLevelFitTests(unittest.TestCase):
@@ -1311,6 +1361,115 @@ class TwoLevelFitTests(unittest.TestCase):
         event_id = both.scales.index.get_level_values("event_id")
         self.assertTrue((status[event_id == "b"] == "no_template").all())
         self.assertTrue((status[event_id == "a"] == "ok").all())
+
+
+class ProgressTests(unittest.TestCase):
+    """The progress of build_templates, fit_event_scales and two_level_fit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data, cls.events, _ = _synthetic()
+        cls.keys = [tuple(rec) for rec in RECORDINGS]
+
+    @staticmethod
+    def _with_calls(call):
+        """The result of ``call(progress)`` and the calls of progress."""
+        calls = []
+        result = call(lambda done, total, recording: calls.append((done, total, recording)))
+        return result, calls
+
+    def test_build_templates(self):
+        for pooling in ("all", "recording", Group(("subject",))):
+            with self.subTest(pooling=pooling):
+                fit, calls = self._with_calls(
+                    lambda progress: build_templates(
+                        self.data, self.events, WINDOW, fs=FS, pooling=pooling,
+                        progress=progress,
+                    )
+                )
+                self.assertEqual(calls, [(i + 1, 4, key) for i, key in enumerate(self.keys)])
+                plain = build_templates(self.data, self.events, WINDOW, fs=FS, pooling=pooling)
+                pd.testing.assert_series_equal(fit.templates, plain.templates, check_exact=True)
+
+    def test_shrink_counts_the_recordings_of_each_time_block(self):
+        # 600 s in blocks of 300 s: two blocks
+        pooling = Shrink(("subject",), (30.0, 100.0), block_s=300.0)
+        fit, calls = self._with_calls(
+            lambda progress: build_templates(
+                self.data, self.events, WINDOW, fs=FS, pooling=pooling, progress=progress
+            )
+        )
+        self.assertEqual(
+            calls, [(i + 1, 8, key) for i, key in enumerate(self.keys + self.keys)]
+        )
+        plain = build_templates(self.data, self.events, WINDOW, fs=FS, pooling=pooling)
+        pd.testing.assert_series_equal(fit.templates, plain.templates, check_exact=True)
+
+    def test_shrink_counts_the_fits_of_the_penalty_search(self):
+        pooling = Shrink(("subject",), penalty="cv", block_s=300.0, folds=2)
+        fit, calls = self._with_calls(
+            lambda progress: build_templates(
+                self.data, self.events, WINDOW, fs=FS, pooling=pooling, progress=progress
+            )
+        )
+        # the statistics of the recordings in each block, then the search
+        self.assertEqual(
+            calls[:8], [(i + 1, 8, key) for i, key in enumerate(self.keys + self.keys)]
+        )
+        search = calls[8:]
+        edges, types = 2, len(fit.event_types)
+        total = 1 + 2 * edges * types * len(PL.DEFAULT_GRID)
+        self.assertEqual(search, [(i + 1, total, "penalty search") for i in range(len(search))])
+        # one round at least, two at most
+        self.assertGreaterEqual(len(search), 1 + edges * types * len(PL.DEFAULT_GRID))
+        plain = build_templates(self.data, self.events, WINDOW, fs=FS, pooling=pooling)
+        pd.testing.assert_series_equal(fit.templates, plain.templates, check_exact=True)
+        self.assertEqual(fit.penalties, plain.penalties)
+
+    def test_fit_event_scales_and_two_level_fit(self):
+        fit = _rec(self.data, self.events)
+        scales, calls = self._with_calls(
+            lambda progress: fit_event_scales(
+                self.data, self.events, fit, fs=FS, progress=progress
+            )
+        )
+        once = [(i + 1, 4, key) for i, key in enumerate(self.keys)]
+        self.assertEqual(calls, once)
+        pd.testing.assert_frame_equal(
+            scales, fit_event_scales(self.data, self.events, fit, fs=FS), check_exact=True
+        )
+        # both levels count the recordings, one after the other
+        both, calls = self._with_calls(
+            lambda progress: two_level_fit(
+                self.data, self.events, WINDOW, fs=FS, pooling="recording", progress=progress
+            )
+        )
+        self.assertEqual(calls, once + once)
+        pd.testing.assert_frame_equal(both.scales, scales, check_exact=True)
+
+    def test_an_exception_ends_the_call_and_a_value_that_cannot_be_called_raises(self):
+        class Stop(Exception):
+            pass
+
+        def stop(done, total, recording):
+            if done == 2:
+                raise Stop
+
+        calls = {
+            "build_templates": lambda progress: _rec(self.data, self.events, progress=progress),
+            "fit_event_scales": lambda progress: fit_event_scales(
+                self.data, self.events, _all(self.data, self.events), fs=FS, progress=progress
+            ),
+            "two_level_fit": lambda progress: two_level_fit(
+                self.data, self.events, WINDOW, fs=FS, pooling="all", progress=progress
+            ),
+        }
+        for name, call in calls.items():
+            with self.subTest(call=name):
+                with self.assertRaises(Stop):
+                    call(stop)
+                with self.assertRaisesRegex(TypeError, "progress"):
+                    call("bar")
 
 
 class EventWeightsTests(unittest.TestCase):

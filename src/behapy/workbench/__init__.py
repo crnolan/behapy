@@ -1,0 +1,64 @@
+"""The workbench: what the desktop app does, without a window.
+
+``behapy.workbench`` is the layer between the public API of behapy and
+the desktop app. It imports only public names of behapy, and reads and
+writes no file of a project itself: every file goes through
+``behapy.dataset.Dataset``. Nothing in it draws, so it runs and is
+tested without a display.
+
+- ``ProjectSession`` and ``RecordingEditor`` (``behapy.workbench.session``):
+  the table of the recordings of a project, and one recording opened for
+  the edits of preprocessing, with undo; ``preprocess_recordings`` for a
+  batch.
+- ``JobPool`` (``behapy.workbench.jobs``): worker processes that run the
+  long calls, with progress, logs and cancel.
+- ``EventsRecipe``, ``ErtRecipe`` and ``TemplateRecipe``
+  (``behapy.workbench.recipes``): the calls of event extraction as data,
+  run on a derivative, written as a script, or saved with their tables
+  as an analysis of the project; ``recipe_to_dict`` and
+  ``recipe_from_dict`` give a recipe as JSON holds it, and back.
+- ``behapy.workbench.panels``: what a preview of preprocessing draws,
+  panel by panel, for the dashboard and the app.
+"""
+
+from .jobs import PROGRESS, Job, JobPool, JobState, LogEntry
+from .recipes import (
+    ErtRecipe,
+    EventsRecipe,
+    FindEvents,
+    Relabel,
+    SelectTypes,
+    TemplateRecipe,
+    recipe_from_dict,
+    recipe_to_dict,
+)
+from .session import (
+    BatchResult,
+    Marks,
+    Mode,
+    ProjectSession,
+    RecordingEditor,
+    preprocess_recordings,
+)
+
+__all__ = [
+    "PROGRESS",
+    "BatchResult",
+    "ErtRecipe",
+    "EventsRecipe",
+    "FindEvents",
+    "Job",
+    "JobPool",
+    "JobState",
+    "LogEntry",
+    "Marks",
+    "Mode",
+    "ProjectSession",
+    "RecordingEditor",
+    "Relabel",
+    "SelectTypes",
+    "TemplateRecipe",
+    "preprocess_recordings",
+    "recipe_from_dict",
+    "recipe_to_dict",
+]

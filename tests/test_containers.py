@@ -212,7 +212,8 @@ class PreprocessedTests(unittest.TestCase):
 
     def test_the_exported_names(self):
         self.assertEqual(
-            containers.__all__, ["Raw", "Preprocessed", "Derivative", "OldFormatError", "QUANTITIES"]
+            containers.__all__,
+            ["Raw", "Preprocessed", "Derivative", "Analysis", "OldFormatError", "QUANTITIES"],
         )
         self.assertTrue(issubclass(OldFormatError, ValueError))
 

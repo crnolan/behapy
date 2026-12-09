@@ -35,6 +35,10 @@ root> --apply``.
 
 The settings of one recording are a partial config in the same form
 (``Dataset.load_overrides``), applied with ``with_overrides``.
+
+``CONFIG_FIELDS`` describes every key of the dict form but
+``default_derivative``, for a form or a table of the settings: its
+section, kind, default, a label and a line of help.
 """
 from __future__ import annotations
 
@@ -47,7 +51,9 @@ from .fp.methods import METHODS
 from .fp.settings import DetrendSettings, JointSettings
 
 __all__ = [
+    "CONFIG_FIELDS",
     "REFERENCE_TYPES",
+    "ConfigField",
     "DetrendSettings",
     "JointSettings",
     "PreprocessConfig",
@@ -59,27 +65,118 @@ __all__ = [
 # channel of a signal, ``raw`` for a signal without one.
 REFERENCE_TYPES = ("raw", "isosbestic", "control", "ratiometric")
 
-# What a value of each key has to be (see _value).
+
+@dataclass(frozen=True)
+class ConfigField:
+    """One key of the preprocess config, as a form or a table shows it.
+
+    Attributes:
+        section: The section that holds the key (``"normalisation"``,
+            ``"detrend"`` or ``"joint"``), or None for
+            ``downsample_factor`` and ``reject_start_s``, which are in
+            none.
+        key: The name of the key in its section.
+        kind: What a value must be, as ``check_config_dict`` checks it:
+            ``"method"`` (one of ``choices``), ``"bool"``, ``"whole"`` (a
+            whole number), ``"number"`` (a finite number),
+            ``"seconds"`` (a finite number that is not negative),
+            ``"number or null"``, ``"numbers or null"`` (a list of
+            numbers, or null),
+            ``"window"`` (null, or ``[start, end]`` in seconds with start
+            before end) or ``"times"`` (a list of times in seconds).
+        default: The value of ``PreprocessConfig()``: a tuple where the
+            dict form has a list.
+        label: A short name for the key, with its unit.
+        help: What the value does, in a sentence or two.
+        choices: For a method, the names it can take, in the order of
+            ``behapy.fp.METHODS``: for ``normalisation.raw`` only the
+            methods that need no control channel
+            (``METHODS[name].needs_control``). None for other kinds.
+    """
+
+    section: str | None
+    key: str
+    kind: str
+    default: object
+    label: str
+    help: str
+    choices: tuple[str, ...] | None = None
+
+    @property
+    def name(self) -> str:
+        """``section.key``, or the key alone outside a section: the name in messages."""
+        return self.key if self.section is None else f"{self.section}.{self.key}"
+
+
+# What each key is: (section, key, kind, label, help). The defaults and
+# the method names are added below; the kinds are what _value checks.
+_FIELDS = (
+    (None, "downsample_factor", "whole", "Downsample factor",
+     "The raw recording is downsampled by this whole factor first."),
+    (None, "reject_start_s", "seconds", "Reject at the start (s)",
+     "Seconds from the first sample of each recording that are rejected "
+     "with its rejected intervals, for a fall at light-on that is faster "
+     "than the bleaching fit; 0: none. A recording can have a value of "
+     "its own."),
+    ("normalisation", "raw", "method", "Raw method",
+     "Method for a signal without a reference channel."),
+    ("normalisation", "isosbestic", "method", "Isosbestic method",
+     "Method for a signal with an isosbestic control."),
+    ("normalisation", "control", "method", "Control method",
+     "Method for a signal with a control channel."),
+    ("normalisation", "ratiometric", "method", "Ratiometric method",
+     "Method for a signal with a ratiometric channel."),
+    ("detrend", "hp_numtaps", "whole", "High-pass filter taps (n)",
+     "Length of the high-pass filter in samples (odd)."),
+    ("detrend", "hp_cutoff", "number", "High-pass cutoff (Hz)",
+     "Cutoff frequency of the high-pass filter."),
+    ("detrend", "lp_numtaps", "whole", "Low-pass filter taps (n)",
+     "Length of the low-pass filter in samples."),
+    ("detrend", "lp_cutoff", "number", "Low-pass cutoff (Hz)",
+     "Cutoff frequency of the low-pass filter."),
+    ("detrend", "scale", "bool", "Scale by the low-pass filtered channel",
+     "On: dF/F is the high-pass filtered channel divided by the low-pass "
+     "filtered channel sample by sample. Off: by its mean."),
+    ("joint", "inverted_sensor", "bool", "Inverted sensor",
+     "Whether fluorescence falls with the measured quantity."),
+    ("joint", "control_ranges", "numbers or null",
+     "Control coefficient range edges (Hz)",
+     "Edge frequencies of the ranges in which the control coefficient is "
+     "fitted. The coefficient is 1 below the first edge and is fitted in "
+     "each range above it. The defaults come from dLight recordings with "
+     "a 405 nm control; check the saved coefficients for other preparations."),
+    ("joint", "control_min_samples", "number",
+     "Minimum independent samples per range",
+     "A range with fewer independent samples (2 x bandwidth x valid "
+     "duration) is merged with the range above it, so short recordings "
+     "get fewer coefficients."),
+    ("joint", "control_max_coefficient", "number or null",
+     "Maximum control coefficient",
+     "Upper limit for the fitted control coefficients; empty for no limit. "
+     "Larger coefficients can mean that the control follows the sensor signal."),
+    ("joint", "reference_window", "window", "Reference window (s)",
+     "[start, end] of the period that sets the zero of dF/F, for every "
+     "recording; empty: chosen for each recording. A recording can have "
+     "a window of its own (the settings of the recording)."),
+    ("joint", "fixed_steps", "times", "Fixed steps (s)",
+     "Times of known instrument changes, for every recording. A recording "
+     "can have steps of its own (the settings of the recording)."),
+    ("joint", "gap_step_s", "number or null",
+     "Free step at rejected intervals of at least (s)",
+     "Rejected intervals at least this long get a free step; empty: none do."),
+    ("joint", "min_step", "number or null", "Minimum step (fraction of the level)",
+     "Detected steps smaller than this fraction of the level are pruned; "
+     "empty or 0: none are."),
+    ("joint", "n_starts", "whole", "Starts of each stage", "1: the usual start only."),
+    ("joint", "seed", "whole", "Seed",
+     "Seed of the generator that draws the random starts."),
+)
+
+# What a value of each key of the sections of settings has to be (see
+# _value).
 _KINDS = {
-    "detrend": {
-        "hp_numtaps": "whole",
-        "hp_cutoff": "number",
-        "lp_numtaps": "whole",
-        "lp_cutoff": "number",
-        "scale": "bool",
-    },
-    "joint": {
-        "inverted_sensor": "bool",
-        "control_ranges": "numbers or null",
-        "control_min_samples": "number",
-        "control_max_coefficient": "number or null",
-        "reference_window": "window",
-        "fixed_steps": "times",
-        "gap_step_s": "number or null",
-        "min_step": "number or null",
-        "n_starts": "whole",
-        "seed": "whole",
-    },
+    section: {key: kind for s, key, kind, _, _ in _FIELDS if s == section}
+    for section in ("detrend", "joint")
 }
 _SETTINGS = {"detrend": DetrendSettings, "joint": JointSettings}
 assert all(
@@ -378,3 +475,27 @@ class PreprocessConfig:
             else:
                 merged[key] = value
         return type(self).from_dict(merged)
+
+
+def _config_fields() -> tuple[ConfigField, ...]:
+    defaults = PreprocessConfig()
+    without_control = tuple(m for m in METHODS if not METHODS[m].needs_control)
+    out = []
+    for section, key, kind, label, help_ in _FIELDS:
+        if section is None:
+            default = getattr(defaults, key)
+        elif section == "normalisation":
+            default = defaults.normalisation[key]
+        else:
+            default = getattr(getattr(defaults, section), key)
+        choices = None
+        if kind == "method":
+            choices = without_control if key == "raw" else tuple(METHODS)
+        out.append(ConfigField(section, key, kind, default, label, help_, choices))
+    return tuple(out)
+
+
+# Every key of the dict form but default_derivative, which names a
+# derivative and is no setting of preprocessing, in the order of the
+# dict form.
+CONFIG_FIELDS = _config_fields()
