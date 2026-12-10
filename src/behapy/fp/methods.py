@@ -54,10 +54,12 @@ recording.
 levels fit at detected transitions: ``start``, ``end`` in s and
 ``step``, the fitted step of the sensor level relative to the control
 as a fraction), ``gap_steps`` and ``instrument_steps`` (``time`` in s,
-``step`` and ``control_step`` as fractions; ``step`` is None for a step
-inside a transition), ``pruned`` (``start``, ``end``, ``step``),
-``n_detected`` and ``n_edge`` (transitions detected, and dropped or
-merged by the edge rule). ``reference`` is the zero level (``rule``,
+``step`` and ``control_step`` as fractions: the steps of the sensor and
+the control level; for an instrument step, and a gap step merged with
+one, the steps the baselines take there; ``step`` is None for a gap
+step inside a detected transition), ``pruned`` (``start``, ``end``,
+``step``), ``n_detected`` and ``n_edge`` (transitions detected, and
+dropped or merged by the edge rule). ``reference`` is the zero level (``rule``,
 ``start``, ``end``, ``kept_s``, ``short``, ``fallback``, ``c_ref``,
 ...), ``control_ranges`` the output of fit_control_ranges, and
 ``optimiser`` holds ``status``, ``cost`` and ``nfev`` (number of

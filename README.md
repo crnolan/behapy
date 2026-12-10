@@ -225,19 +225,7 @@ method returns dF/F and a fit record (`Preprocessed.fits[signal]`) that
 holds the method, `zero_level` (the rule that sets the zero of dF/F),
 the baselines, every setting and the diagnostics of the fit.
 
-- **`joint`** (the default for every type of control). The sensor and
-  the control each get a double-exponential bleaching baseline, and the
-  level of the sensor relative to the control may step: at a detected
-  tonic change of the sensor, across a rejected interval of at least
-  `gap_step_s`, and at the `fixed_steps` given. The control, divided by
-  its baseline, divides the sensor, with a coefficient fitted per
-  frequency range (`control_ranges`), so that artefacts shared by both
-  channels are removed. **The zero** (`zero_level` `"reference"`) is
-  the level of the reference segment: the `reference_window`, or the
-  first segment with at least 120 s of kept data; dF/F averages about 0
-  over it. **Slow changes** of the sensor stay in dF/F, apart from the
-  steps, which the fit takes out. The fit runs from `n_starts` starts
-  (32) and keeps the best.
+- **`joint`** (the default for every type of control). The sensor and the control each get a double-exponential bleaching baseline, and the level of the sensor relative to the control may step: at a detected tonic change of the sensor, across a rejected interval of at least `gap_step_s`, and at the `fixed_steps` given. The control, divided by its baseline, divides the sensor, with a coefficient fitted per frequency range (`control_ranges`), so that artefacts shared by both channels are removed. **The zero** (`zero_level` `"reference"`) is the level of the reference segment: the `reference_window`, or the first segment with at least 120 s of kept data; dF/F averages about 0 over it. **Slow changes** of the sensor stay in dF/F, apart from the steps, which the fit takes out. The fit runs from `n_starts` starts (32) and keeps the best. A fixed step is a known instrument change: both baselines step there, so dF/F does not, whichever channel it moved. A detected step that the fit cannot place apart from one (its strongest 30 s change next to the one across the fixed step) goes into the baselines with it, so a real tonic change within about 30 to 45 s of a fixed step is taken out of dF/F too. A detected step further away is cut back to its strongest change where the 120 s window stretched it towards the fixed step, and stays in dF/F; in synthetic tests one 60 s or more before, or 75 s or more after, a fixed step was always kept, and between those and 30 s it depends on where the 30 s bins fall.
 - **`sequential`**. Each channel gets a double-exponential baseline
   through all its valid samples, and a robust regression of the sensor
   on the control (both divided by their baselines) gives
@@ -290,17 +278,7 @@ not have, or a method name that is not a method, raises: `behapy
 convert` rewrites a config of an earlier version. Times are in seconds
 on the clock of the recording.
 
-The settings of one recording, `<stem>_preprocess.json`, are a partial
-config of the same form (any key but `default_derivative`), for example
-`{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}` or
-`{"reject_start_s": 10}`. They replace the values of the project for
-that recording; the other keys keep the values of the project. The
-dashboard writes the seconds rejected at the start, the reference
-window and the fixed steps. `Dataset.load_overrides` and
-`Dataset.save_overrides` read and write the file,
-`Dataset.update_overrides` changes some of its keys and keeps the
-others, and `Dataset.effective_config` gives the config that a recording
-gets, that of the project with its settings in it.
+The settings of one recording, `<stem>_preprocess.json`, are a partial config of the same form (any key but `default_derivative`), for example `{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}` or `{"reject_start_s": 10}`. They replace the values of the project for that recording; the other keys keep the values of the project. A recording's `fixed_steps` replace those of the project, and `[]` gives it none. The dashboard writes the seconds rejected at the start, the reference window and the fixed steps. `Dataset.load_overrides` and `Dataset.save_overrides` read and write the file, `Dataset.update_overrides` changes some of its keys and keeps the others, and `Dataset.effective_config` gives the config that a recording gets, that of the project with its settings in it.
 
 ## The API
 
@@ -506,15 +484,7 @@ not converted: set `normalisation` and `detrend` by hand.
   longer than about 35 s its local level follows it, so it is rejected
   for at most about 5 s at an edge and can be left whole. Check the
   intervals in the dashboard.
-- **The joint fit.** Step detection marks about one transition per
-  simulated recording that has no shift, and gradual drifts are
-  untested. An instrument step inside a detected transition leaves its
-  sensor part in the signal. A transition at the edge of a recording is
-  not modelled as a step, and pruning treats a tonic change below
-  `min_step` as no step. From 32 starts the fit still depends on the
-  seed in some recorded recordings (in 10 of 70, dF/F differed by more
-  than 0.001 between 20 seeds, in most of them only in the first 120 s);
-  a recording that matters can be fitted again with another `seed`.
+- **The joint fit.** Step detection marks about one transition per simulated recording that has no shift, and gradual drifts are untested. A real tonic change within about 30 to 45 s of an instrument step is taken out of dF/F with it (see `joint` above). A transition at the edge of a recording is not modelled as a step, and pruning treats a tonic change below `min_step` as no step. From 32 starts the fit still depends on the seed in some recorded recordings (in 10 of 70, dF/F differed by more than 0.001 between 20 seeds, in most of them only in the first 120 s); a recording that matters can be fitted again with another `seed`.
 - **A control that carries inverted sensor signal** (a 405 nm channel
   away from the isosbestic point, or the second wavelength of a
   ratiometric sensor). With the control `1 + r s` and `r < 0`, below
