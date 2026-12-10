@@ -102,6 +102,24 @@ def test_a_tonic_shift_beside_a_power_step_goes_with_it():
         assert inst["control_step"] == pytest.approx(-0.2, abs=0.01)
 
 
+@pytest.mark.parametrize("shift_at, power_at", [(740.0, 800.0), (690.0, 600.0)])
+def test_a_tonic_shift_a_minute_or_more_from_a_power_step_stays_in_dff(shift_at, power_at):
+    # the 120 s window stretches the detected transition towards the power step; it is cut back
+    # to its strongest change, which a 10 s bin separates from the power step. With few bins
+    # between the two, how the fit splits the jump between them is uncertain by a percent or two.
+    for seed in range(3):
+        t, Fa, Fb = recording(seed=seed, power=[power_at], sensor=0.79, control=0.80, shift=(shift_at, 1.05))
+        res = fit(t, Fa, Fb, fixed_steps=(power_at,))
+        assert steps._in_baselines(res.diagnostics).tolist().count(False) == 1
+        (tr,) = record_steps(res)["transitions"]
+        assert tr["start"] < shift_at < tr["end"]
+        assert tr["step"] == pytest.approx(0.05, abs=0.03)
+        first, last = min(shift_at, power_at), max(shift_at, power_at)
+        assert level_change(res, t, (first + last) / 2, gap=(last - first) / 2 + 30.0, span=200.0) == pytest.approx(
+            0.05, abs=0.03)
+        assert abs(level_change(res, t, power_at, gap=20.0, span=20.0)) < 0.02
+
+
 def test_a_tonic_shift_away_from_a_power_step_stays_in_dff():
     t, Fa, Fb = recording(power=[400.0], shift=(800.0, 1.05))
     res = fit(t, Fa, Fb, fixed_steps=(400.0,))

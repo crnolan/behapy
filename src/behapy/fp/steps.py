@@ -21,7 +21,9 @@ on simulations 5-49:
    bins between it and the start or the end of the recording is dropped,
    and two transitions with less than EDGE_S of bins between them are
    merged. Without it such a transition has a step that no data
-   constrain.
+   constrain. A transition that would merge with an instrument step is
+   then cut back towards its strongest change where that separates them
+   (``apart_from_instruments``).
 4. Levels fit (``fit_steps_levels``). 10 s bins: least squares on the
    log-ratio levels with a free step after each transition and the bins
    within 15 s of a transition left out; control level by soft-L1.
@@ -87,6 +89,13 @@ Detected transitions and fixed steps (instrument and gap steps):
   neither can be assumed to follow the control (a power step of one
   LED moves one channel only). A real tonic change that close to an
   instrument step is taken out of dF/F with it.
+- Before the levels fit, a detected transition that would merge with an
+  instrument step is cut back towards its strongest 30 s change, as far
+  as a 10 s bin then separates the two (``apart_from_instruments``):
+  the 120 s window can stretch a transition a minute or more beyond its
+  step, and a tonic change 45 s or more from an instrument step stays
+  in dF/F. One whose strongest change is the one beside the change
+  that straddles the instrument step cannot be separated and merges.
 - Fixed steps that the bins of a fit cannot tell apart (no bin between
   them, as for a time given twice) share one control step, at the first
   of them (``distinct_steps``); the others get 0.
@@ -353,19 +362,7 @@ def find_transitions(x, b3, dscale, fixed_steps=(), hb=None):
         of the bins before the first and after the last flagged change
         of each run.
     """
-    xa, xb = np.asarray(x[:4]), np.asarray(x[4:8])
-    t0, tb = b3["t0"], b3["t"]
-    pb = log_base(xb, tb, t0)
-    if len(fixed_steps) and hb is not None:
-        pb = pb + np.asarray(hb) @ step_matrix(tb, fixed_steps)
-    rr = np.diff((b3["la"] - b3["lb"]) - (log_base(xa, tb, t0) - pb))
-    ok = adjacent(b3, fixed_steps)
-    # grid of changes: change j is between grid bins j and j + 1
-    K = int(b3["k"][-1]) + 1
-    r = np.full(K - 1, np.nan)
-    r[b3["k"][:-1][ok]] = rr[ok]
-    tgrid = np.full(K, np.nan)
-    tgrid[b3["k"]] = tb
+    r, tgrid = _change_grid(x, b3, fixed_steps, hb)
     fin = np.isfinite(r)
     med = np.median(r[fin])
     flag = np.zeros(r.size, bool)
@@ -390,10 +387,93 @@ def find_transitions(x, b3, dscale, fixed_steps=(), hb=None):
     return sorted((float(_grid_time(tgrid, k0, b3)), float(_grid_time(tgrid, k1 + 1, b3))) for k0, k1 in runs)
 
 
+def _change_grid(x, b3, fixed_steps=(), hb=None):
+    """Residual changes of the changes fit on the 30 s grid.
+
+    Returns:
+        ``r``: the residual change of the log ratio between grid bins
+        ``j`` and ``j + 1`` (NaN where the change is not formed: a bin
+        missing, or a fixed step between them), and ``tgrid``: the time
+        of each grid bin (NaN if the bin is not used).
+    """
+    xa, xb = np.asarray(x[:4]), np.asarray(x[4:8])
+    t0, tb = b3["t0"], b3["t"]
+    pb = log_base(xb, tb, t0)
+    if len(fixed_steps) and hb is not None:
+        pb = pb + np.asarray(hb) @ step_matrix(tb, fixed_steps)
+    rr = np.diff((b3["la"] - b3["lb"]) - (log_base(xa, tb, t0) - pb))
+    ok = adjacent(b3, fixed_steps)
+    K = int(b3["k"][-1]) + 1
+    r = np.full(K - 1, np.nan)
+    r[b3["k"][:-1][ok]] = rr[ok]
+    tgrid = np.full(K, np.nan)
+    tgrid[b3["k"]] = tb
+    return r, tgrid
+
+
 def _grid_time(tgrid, k, b3):
     """Time of grid bin ``k``: its mean sample time, or its centre if the bin is not used."""
     v = tgrid[k]
     return v if np.isfinite(v) else b3["t0"] + (k + 0.5) * b3["width"]
+
+
+def apart_from_instruments(transitions, instrument_steps, tb, x, b3, fixed_steps=(), hb=None):
+    """Cut detected transitions back so that a real change beside an instrument step stays apart from it.
+
+    A detected transition spans its run of flagged 30 s changes, and the
+    120 s window can stretch the run a minute or more beyond its
+    strongest change. Where a transition would merge with an instrument
+    step (no 10 s bin between their pads, merge_transitions), it is cut
+    back towards its strongest change, only as far as a 10 s bin then
+    separates the two. If even its strongest change cannot be separated
+    (it is the instrument step seen in the 30 s change beside the one
+    that straddles it, as for a step marked a few seconds late), it is
+    left as it is, merges, and goes into the baselines with the
+    instrument step.
+
+    Args:
+        transitions: Detected transitions after the edge rule, ``(start,
+            end)`` in seconds.
+        instrument_steps: Times in seconds of the instrument steps.
+        tb: Times of the 10 s bins in seconds.
+        x: The 8 baseline parameters of the changes fit.
+        b3: 30 s bins from bin_channels.
+        fixed_steps: Times in seconds of the gap and instrument steps.
+        hb: Control step at each fixed step from the changes fit (log
+            units).
+
+    Returns:
+        The transitions, cut where needed, in time order.
+    """
+    if not len(instrument_steps) or not len(transitions):
+        return list(transitions)
+    r, tgrid = _change_grid(x, b3, fixed_steps, hb)
+    fin = np.isfinite(r)
+    med = np.median(r[fin])
+    times = np.array([_grid_time(tgrid, k, b3) for k in range(tgrid.size)])
+
+    def apart(lo, hi):
+        return bool(np.any((tb > lo + TRANSITION_PAD_S) & (tb < hi - TRANSITION_PAD_S)))
+
+    out = []
+    for a, b in transitions:
+        # changes of the transition: between grid bins k and k + 1, both within it
+        ks = [k for k in np.flatnonzero(fin) if times[k] >= a - 1e-9 and times[k + 1] <= b + 1e-9]
+        if not ks:
+            out.append((a, b))
+            continue
+        top = max(ks, key=lambda k: abs(r[k] - med))
+        for s in sorted(instrument_steps):
+            if (s > b and apart(b, s)) or (s < a and apart(s, a)):
+                continue
+            if s >= times[top + 1]:
+                ends = [times[k + 1] for k in range(top, r.size) if times[k + 1] <= b + 1e-9 and apart(times[k + 1], s)]
+                b = max(ends) if ends else b
+            elif s <= times[top]:
+                starts = [times[k] for k in range(top + 1) if times[k] >= a - 1e-9 and apart(s, times[k])]
+                a = min(starts) if starts else a
+        out.append((float(a), float(b)))
+    return sorted(out)
 
 
 def fit_steps_levels(x_start, bounds, b10, transitions, fixed_steps=()):
@@ -646,7 +726,7 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
     """Step-aware baselines of one recording.
 
     The order of the fit: changes fit from all starts; find_transitions;
-    edge_rule; levels fit from all starts; then, while a detected
+    edge_rule; apart_from_instruments; levels fit from all starts; then, while a detected
     transition has a step below ``min_step``, those transitions are
     removed and the levels are fitted again from all starts (MAX_PRUNE
     passes at most). A detected transition merged with a fixed step is
@@ -686,8 +766,8 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
         ``x``: the 8 baseline parameters (``a1, a2, b1, b2`` of sensor
         and control; time from ``t[0]``).
 
-        ``transitions``: the detected transitions after the edge rule
-        and pruning, a list of ``(start, end)`` in seconds.
+        ``transitions``: the detected transitions after the edge rule,
+        apart_from_instruments and pruning, a list of ``(start, end)`` in seconds.
 
         ``diagnostics``: a dict with the solution of the changes fit
         (``x_deriv``, ``stage1_cost``), the spread ``dscale``, the
@@ -741,6 +821,7 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
     trans = find_transitions(x_deriv, b3, dscale, fixed_steps, hb_d)
     n_detected, pruned = len(trans), []
     trans, n_edge = edge_rule(trans, b10["t"], EDGE_S)
+    trans = apart_from_instruments(trans, instrument, b10["t"], x_deriv, b3, fixed_steps, hb_d)
 
     def levels(tr):
         fits = [fit_steps_levels(xs, bounds, b10, tr, fixed_steps) for xs in [x_deriv] + extra()]
