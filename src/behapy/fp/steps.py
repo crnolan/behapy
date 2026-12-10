@@ -93,9 +93,11 @@ Detected transitions and fixed steps (instrument and gap steps):
   instrument step is cut back towards its strongest 30 s change, as far
   as a 10 s bin then separates the two (``apart_from_instruments``):
   the 120 s window can stretch a transition a minute or more beyond its
-  step, and a tonic change 45 s or more from an instrument step stays
-  in dF/F. One whose strongest change is the one beside the change
-  that straddles the instrument step cannot be separated and merges.
+  step. In synthetic tests a tonic change 60 s or more before an
+  instrument step, or 75 s or more after it, stayed in dF/F; closer
+  than that it depends on where the 30 s bins fall. One whose strongest
+  change is the one beside the change that straddles the instrument
+  step cannot be separated and merges.
 - Fixed steps that the bins of a fit cannot tell apart (no bin between
   them, as for a time given twice) share one control step, at the first
   of them (``distinct_steps``); the others get 0.
