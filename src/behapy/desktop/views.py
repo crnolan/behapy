@@ -25,7 +25,7 @@ from behapy.workbench.summaries import (
     template_top,
 )
 
-from .theme import colors, restyle
+from .theme import STALE_OPACITY, colors, error_style, restyle
 from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
 
@@ -42,6 +42,23 @@ def type_color(n: int) -> str:
     """The colour of the n-th type of a list: black is white in dark mode."""
     color = _PALETTE[n % len(_PALETTE)]
     return colors().ink if color == "#000000" else color
+
+
+def _stale_label() -> QtWidgets.QLabel:
+    """The label that says why a view is out of date; hidden when it is
+    not."""
+    label = QtWidgets.QLabel("")
+    label.setWordWrap(True)
+    label.setVisible(False)
+    return label
+
+
+def _show_stale(label: QtWidgets.QLabel, plots, text) -> None:
+    label.setText(text or "")
+    label.setStyleSheet(error_style(warning=True))
+    label.setVisible(bool(text))
+    for plot in plots:
+        plot.setOpacity(STALE_OPACITY if text else 1.0)
 
 
 def _plot_widget(y_label: str) -> pg.PlotWidget:
@@ -76,7 +93,9 @@ class ErtView(QtWidgets.QWidget):
     event type, the traces of one type as a heat map (one row per event),
     or the mean of one type per recording.
 
-    ``set_erts(erts, fs)`` shows the traces of ``extract_erts``.
+    ``set_erts(erts, fs)`` shows the traces of ``extract_erts``, and
+    ``set_stale(text)`` greys them out with the reason when they are out
+    of date.
     """
 
     def __init__(self, parent=None):
@@ -98,6 +117,8 @@ class ErtView(QtWidgets.QWidget):
         self.types.itemChanged.connect(lambda _: self._draw_means())
         self.info = QtWidgets.QLabel("No traces yet: run the event-related traces.")
         self.info.setWordWrap(True)
+        self.stale = _stale_label()
+        self.stale_text = None
 
         self.mean_plot = _plot_widget("Mean")
         self.mean_plot.getPlotItem().addLegend(brush=colors().legend)
@@ -129,9 +150,17 @@ class ErtView(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(row)
+        layout.addWidget(self.stale)
         layout.addWidget(self.info)
         layout.addLayout(body, 1)
         self._shown()
+
+    def set_stale(self, text: str | None) -> None:
+        """Grey out the traces and say why, when ``text``; or show them as
+        they are."""
+        self.stale_text = text or None
+        plots = (self.mean_plot.getPlotItem(), self.heatmap_plot, self.recording_plot.getPlotItem())
+        _show_stale(self.stale, plots, self.stale_text)
 
     def _shown(self, *_) -> None:
         index = self.show.currentIndex()
@@ -260,7 +289,9 @@ class TemplateView(QtWidgets.QWidget):
     ``set_tables(tables, info, order=)`` shows the tables of a
     ``TemplateRecipe`` (``templates``, ``intercepts``, ``n_events``,
     ``n_unmatched``, ``scales`` with ``per_event``, and the
-    ``group_templates_<k>`` of a shrunk fit) and a dict about the fit.
+    ``group_templates_<k>`` of a shrunk fit) and a dict about the fit;
+    ``set_stale(text)`` greys them out with the reason when they are out
+    of date.
     """
 
     def __init__(self, parent=None):
@@ -285,6 +316,8 @@ class TemplateView(QtWidgets.QWidget):
         self.types.currentRowChanged.connect(lambda _: self._type_changed())
         self.info = QtWidgets.QLabel("No templates yet: run the templates.")
         self.info.setWordWrap(True)
+        self.stale = _stale_label()
+        self.stale_text = None
         self.top_plot = _plot_widget("Template")
         self.top_plot.getPlotItem().setTitle("All recordings", size="9pt")
         self.top_plot.setMinimumWidth(200)
@@ -330,6 +363,7 @@ class TemplateView(QtWidgets.QWidget):
         top = QtWidgets.QWidget()
         top_layout = QtWidgets.QVBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.addWidget(self.stale)
         top_layout.addWidget(self.info)
         top_layout.addWidget(plots, 1)
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
@@ -345,6 +379,14 @@ class TemplateView(QtWidgets.QWidget):
     def clear(self) -> None:
         self.set_tables({}, None)
         self.info.setText("No templates yet: run the templates.")
+
+    def set_stale(self, text: str | None) -> None:
+        """Grey out the templates and say why, when ``text``; or show them
+        as they are."""
+        self.stale_text = text or None
+        plots = [self.top_plot.getPlotItem(), self.histogram.getPlotItem()]
+        plots += [widget.getPlotItem() for widget in self.panel_plots]
+        _show_stale(self.stale, plots, self.stale_text)
 
     def set_tables(self, tables: dict, info: dict | None = None, *, order=None) -> None:
         """Show the tables of a fit.
@@ -526,6 +568,8 @@ class TemplateView(QtWidgets.QWidget):
             self.panel_curves.append(curves)
             self.panel_plots.append(widget)
             self.levels_layout.addWidget(widget, 1)
+            # a panel made while the fit is out of date is greyed out too
+            plot.setOpacity(STALE_OPACITY if self.stale_text else 1.0)
         if not self.panels and name:
             note = QtWidgets.QLabel(
                 "One template for all recordings: it is the curve on top."

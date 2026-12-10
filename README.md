@@ -154,7 +154,11 @@ extraction.
   of the templates, each scaled by its event's fit or not. The data, the
   events and the saved analyses are panes one above the other on the
   left; on the right, the tab of the traces and the tab of the templates
-  each have the form of their run beside the view.
+  each have the form of their run beside the view. The form of the
+  templates lists the event types after the steps to check those to fit;
+  a type that a step adds comes checked. A result is greyed out, with a
+  note of what changed, once the data, the events or its run form are
+  not those it ran with.
 
 The plots follow the light or dark mode of the system, and change when
 it does.

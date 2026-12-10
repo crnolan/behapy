@@ -9,7 +9,8 @@ the templates with the scales of the events (``two_level_fit``). Under
 the views, the trace of a recording is drawn with its events and the fit
 of the templates shown. A run takes place in a worker process
 (``JobPool``), with progress and cancel.
-A result is shown in its views, saved as an analysis of the project
+A result is shown in its views, greyed out once the data, the events or
+its run form are not those it ran with; it is saved as an analysis of the project
 (``derivatives/<name>/``, through ``Dataset.save_analysis``) or exported
 to a folder with its recipe and the script that makes it again. The
 saved analyses are listed, each marked when the recordings it read have
@@ -114,6 +115,12 @@ def _windows(recipe, types: list) -> dict | None:
     return {name: tuple(window) for name in fitted}
 
 
+# what changed since a result drawn ran, in words
+_STALE_WHAT = {"data": "data", "events": "events", "form": "run form"}
+# the views and the runs of the kinds of results
+_RUN_NAMES = {"erts": "traces", "templates": "templates"}
+
+
 def _duration(seconds: float) -> str:
     """A time to wait, to the minute: "under a minute", "4 min", "2 h 5 min"."""
     minutes = round(seconds / 60)
@@ -202,6 +209,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-analyses")
         self._listing = None
         self._list_again = False
+        # the recipe of the result drawn in a view, and the name of the
+        # derivative it ran on, by kind ("erts", "templates")
+        self._drawn: dict = {}
         # the events after the steps (None when a step fails), and what
         # the view of a recording read last: (key, trace, fs) and
         # (derivative, events recipe, events)
@@ -209,6 +219,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._view_trace = None
         self._view_events = None
         self._build()
+        # a view is greyed out once what its result ran with changes
+        self.ert_form.changed.connect(self.update_stale)
+        self.template_form.changed.connect(self.update_stale)
+        self.signal_box.currentIndexChanged.connect(lambda _: self.update_stale())
+        self.quantity_box.currentIndexChanged.connect(lambda _: self.update_stale())
+        self.mixed.toggled.connect(lambda _: self.update_stale())
         self.log_handler = QtLogHandler(logging.INFO)
         self.log_handler.emitter.record.connect(self.log.add)
         logging.getLogger("behapy").addHandler(self.log_handler)
@@ -345,6 +361,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """Draw the views again in the colours of the mode of the app."""
         self.ert_view.refresh_colors()
         self.template_view.refresh_colors()
+        self.update_stale()
         self.update_recording_view()
 
     def fold_forms(self, folded: bool) -> None:
@@ -845,6 +862,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if self.derivative is None:
             self.counts_model.set_frame(None)
             self.events_message.setText("")
+            self.template_form.set_types([])
+            self.update_stale()
             self.update_recording_view()
             return
         recipe = self.events_recipe()
@@ -862,6 +881,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 break
         else:
             self._events_now = events
+            # the types that the templates can fit; unchanged when a step fails
+            self.template_form.set_types(sorted(set(events.index.get_level_values("event_id"))))
             self.events_message.setStyleSheet("")
             left_out = f" ({', '.join(excluded)} left out)" if excluded else ""
             n_out = self._n_recordings(self.derivative) - self._n_recordings(recipe.kept(self.derivative))
@@ -872,6 +893,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             )
         self.counts_model.set_frame(event_counts(events))
         self.counts_table.resizeColumnsToContents()
+        self.update_stale()
         self.update_recording_view()
 
     def add_step(self, step, index: int | None = None) -> None:
@@ -1026,6 +1048,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if shown is None:
             self.ert_view.clear()
             self.template_view.clear()
+            self._drawn = {}
+            self.update_stale()
             self.script.setPlainText("")
             self.shown_label.setText("Nothing is shown yet.")
             self._update_actions()
@@ -1034,11 +1058,24 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         recipe = shown["recipe"]
         tables = shown["tables"]
         if isinstance(recipe, ErtRecipe) or (recipe is None and "erts" in tables):
+            kind = "erts"
+        elif isinstance(recipe, TemplateRecipe) or "templates" in tables:
+            kind = "templates"
+        else:
+            kind = None
+        # a result is judged against the forms when its recipe and its
+        # derivative are known
+        if kind is not None:
+            self._drawn.pop(kind, None)
+            if recipe is not None and shown["derivative"] is not None:
+                self._drawn[kind] = (recipe, shown["derivative"].name)
+        self.update_stale()
+        if kind == "erts":
             fs = shown.get("fs") or _fs_of(tables["erts"])
             if fs is not None:
                 self.ert_view.set_erts(tables["erts"], fs)
             self.results.setCurrentWidget(self.ert_tab)
-        elif isinstance(recipe, TemplateRecipe) or "templates" in tables:
+        elif kind == "templates":
             # the colours of the event types are those of the trace below
             order = None
             if recipe is not None and self.derivative is not None:
@@ -1065,6 +1102,51 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.shown_label.setText(f"{title}: the saved analysis {shown['analysis']!r}.")
         self._update_actions()
         self.update_recording_view()
+
+    def stale_changes(self, kind: str) -> list:
+        """What changed since the result drawn in the view of ``kind``
+        (``"erts"`` or ``"templates"``) ran: some of ``"data"`` (the
+        derivative, the signal, the quantity or the mixing of methods),
+        ``"events"`` (the steps, or the types or the recordings left out)
+        and ``"form"`` (its run form, or a field of it that does not
+        read); [] when nothing did, or when the view shows no result with
+        a recipe."""
+        drawn = self._drawn.get(kind)
+        if drawn is None:
+            return []
+        recipe, source = drawn
+        changes = []
+        data = (self.signal_box.currentText(), self.quantity_box.currentText(), self.mixed_methods())
+        if (
+            self.derivative is None or self.derivative.name != source
+            or data != (recipe.signal, recipe.quantity, recipe.mixed_methods)
+        ):
+            changes.append("data")
+        if self.derivative is not None and self.events_recipe() != recipe.events:
+            changes.append("events")
+        form = self.ert_form if kind == "erts" else self.template_form
+        try:
+            now = replace(recipe, **form.values())
+        except (ValueError, TypeError):
+            now = None
+        if now != recipe:
+            changes.append("form")
+        return changes
+
+    def update_stale(self) -> None:
+        """Grey out a view whose result ran with other data, events or
+        run form than those chosen now, and say which changed."""
+        for kind, view in (("erts", self.ert_view), ("templates", self.template_view)):
+            changes = self.stale_changes(kind)
+            text = None
+            if changes:
+                what = " and the ".join(_STALE_WHAT[c] for c in changes)
+                run = _RUN_NAMES[kind]
+                text = (
+                    f"Out of date: the {what} changed since these {run} ran. "
+                    f"Run the {run} again to update them."
+                )
+            view.set_stale(text)
 
     # ------------------------------------------------------------------
     # The trace of a recording
