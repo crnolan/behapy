@@ -294,15 +294,35 @@ def _json_safe(value):
 def _steps_summary(fit: JointFit) -> dict:
     """The steps of a joint fit, for ``fit_params["steps"]``."""
     diag = fit.diagnostics
-    fitted = list(zip(diag["transitions_with_fixed"], diag["h"]))
-    own_step = {round(a, 9): h for (a, b), h in fitted if a == b}
-    control_step = dict(zip(diag["fixed_steps"], diag["hb"]))
+    in_baselines = steps._in_baselines(diag)
+    fitted = list(zip(diag["transitions_with_fixed"], diag["h"], in_baselines))
+    own_step = {round(a, 9): h for (a, b), h, _ in fitted if a == b}
+    # by time; a time given twice has the sum of its steps (one of them 0)
+    control_step = {}
+    for s, v in zip(diag["fixed_steps"], diag["hb"]):
+        control_step[s] = control_step.get(s, 0.0) + v
+    # the sensor step that the baselines take at each fixed step in them;
+    # None in a transition whose step is not fitted
+    unfitted = [(a, b) for (a, b), h, holds in fitted if holds and not np.isfinite(h)]
+    sensor_step = {}
+    for s, va, _ in steps.baseline_steps(diag):
+        if any(a - 1e-9 <= s <= b + 1e-9 for a, b in unfitted):
+            sensor_step[s] = None
+        elif sensor_step.get(s, 0.0) is not None:
+            sensor_step[s] = sensor_step.get(s, 0.0) + va
+
+    def control_in(a, b):
+        # the control steps of the fixed steps in a transition: what stays
+        # in dF/F is its step relative to them
+        return sum(v for s, v in control_step.items() if a - 1e-9 <= s <= b + 1e-9)
 
     def fixed(times):
         return [
             {
                 "time": s,
-                "step": _fraction(own_step.get(round(s, 9))),
+                "step": _fraction(
+                    sensor_step[s] if s in sensor_step else own_step.get(round(s, 9))
+                ),
                 "control_step": _fraction(control_step.get(s)),
             }
             for s in times
@@ -310,7 +330,9 @@ def _steps_summary(fit: JointFit) -> dict:
 
     return {
         "transitions": [
-            {"start": a, "end": b, "step": _fraction(h)} for (a, b), h in fitted if a < b
+            {"start": a, "end": b, "step": _fraction(h - control_in(a, b))}
+            for (a, b), h, holds in fitted
+            if a < b and not holds
         ],
         "gap_steps": fixed(diag["gap_steps"]),
         "instrument_steps": fixed(diag["instrument_steps"]),

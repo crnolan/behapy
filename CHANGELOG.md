@@ -171,6 +171,7 @@ preprocess again under a new derivative name.
   `gap_step_s`, takes fixed steps and a reference window, fits the
   control coefficient per frequency range, and runs from `n_starts`
   starts (32 by default). The rolling-window fits are gone.
+- Fixed steps of the joint fit (the instrument steps of `fixed_steps` and the gap steps) are not detected and do not count toward the six detected steps the fit keeps at most. An instrument step wins over what the levels fit merges with it (within about 30 s): other instrument steps, gap steps and detected transitions go into both baselines with it, so no part of a known instrument change is left in dF/F, whichever channel it moved. A detected transition there is most often the instrument step itself, seen in the 30 s bin that straddles it; a real tonic change that close to an instrument step is taken out with it. `steps` in the fit record gives a transition's step relative to the control steps of the gap steps it holds. Fixed steps that no bin separates, such as a time given twice, share one control step. A time given twice in `fixed_steps` raises, and so does a recording with fewer than two changes between adjacent 30 s bins once its rejected intervals and fixed steps are taken out.
 - `debleach` and `sequential` fit a double exponential through all
   valid samples; `fit_points` is gone.
 - `detrend` gives NaN at rejected samples (`dff`, `highpass`, `lowpass`),
@@ -340,6 +341,7 @@ preprocess again under a new derivative name.
   box selection on the raw trace rejects an interval, sets the reference
   window or adds a fixed step, as the mode above the trace says; a double
   tap removes an interval or a step.
+- The fixed steps of a recording: `None` takes those of the project, which the trace draws, and `[]` gives the recording none. Adding or removing a step on the trace starts from the steps the recording takes, those of the project included, and saves them as the recording's own; a time it has already is passed over.
 - It normalises with the settings of the recording, as `preprocess`
   does, and for a joint fit draws the reference segment, the detected
   transitions and the gap and instrument steps of the fit.
@@ -416,35 +418,7 @@ preprocess again under a new derivative name.
 
 ### The desktop app (preprocessing)
 
-- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`)
-  opens the desktop app, a Qt
-  (PySide6) window on the workbench that needs PySide6 and pyqtgraph,
-  with a tab for preprocessing and one for event extraction on the same
-  project. Its plots follow the light or dark mode of the system, and
-  change when it does. The preprocessing tab does what the dashboard does, on the
-  same files: the table of the
-  recordings with what each has for preprocessing (rejections file and
-  intervals, settings, a problem with its config, and the method of each
-  signal stored in the chosen derivative); the raw trace of the open
-  recording, one plot per channel, downsampled as the dashboard draws it
-  or at the full rate; the three modes of the dashboard on the trace
-  (Shift and a drag rejects, sets the reference window or adds a fixed
-  step; a double click keeps an interval or removes a step), saved at
-  once, with undo and redo; the config of the project in a form made
-  from `CONFIG_FIELDS`, saved as it changes, with a value the config
-  refuses shown and not saved; the seconds rejected at the start of the
-  recording (`reject_start_s`, drawn on the trace), and its reference
-  window and fixed steps, typed or drawn, with what its settings file
-  holds and the config it gets; a preview, made in a worker process, of what
-  `preprocess` would store, in the panels of the dashboard linked to the
-  trace's time axis, with the marks of a joint fit and its whole fit
-  record in a tree (a recording that the chosen derivative stores opens
-  with the stored result there, and the preview, stored or made, is
-  greyed out with a note of what changed once it is no longer what
-  `preprocess` would store); and preprocessing of the selected recordings, or of
-  all, into a derivative in a worker, with progress, cancel and the
-  counts at the end. The log of the window holds the warnings of its
-  jobs.
+- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`) opens the desktop app, a Qt (PySide6) window on the workbench that needs PySide6 and pyqtgraph, with a tab for preprocessing and one for event extraction on the same project. Its plots follow the light or dark mode of the system, and change when it does. The preprocessing tab does what the dashboard does, on the same files: the table of the recordings with what each has for preprocessing (rejections file and intervals, settings, a problem with its config, and the method of each signal stored in the chosen derivative); the raw trace of the open recording, one plot per channel, downsampled as the dashboard draws it or at the full rate; the three modes of the dashboard on the trace (Shift and a drag rejects, sets the reference window or adds a fixed step; a double click keeps an interval or removes a step), saved at once, with undo and redo; the config of the project in a form made from `CONFIG_FIELDS`, saved as it changes, with a value the config refuses shown and not saved; the seconds rejected at the start of the recording (`reject_start_s`, drawn on the trace), and its reference window and fixed steps, typed or drawn (an empty field takes the fixed steps of the project, `none` gives the recording none), with what its settings file holds and the config it gets; a preview, made in a worker process, of what `preprocess` would store, in the panels of the dashboard linked to the trace's time axis, with the marks of a joint fit and its whole fit record in a tree (a recording that the chosen derivative stores opens with the stored result there, and the preview, stored or made, is greyed out with a note of what changed once it is no longer what `preprocess` would store); and preprocessing of the selected recordings, or of all, into a derivative in a worker, with progress, cancel and the counts at the end. The log of the window holds the warnings of its jobs.
 - The trace is drawn from a min/max pyramid of each channel, one (max,
   min) pair per bin of half a pixel to a pixel, aligned to the data, so
   that a recording of millions of samples pans and zooms smoothly and

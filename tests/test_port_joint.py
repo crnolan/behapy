@@ -13,6 +13,10 @@ Two kinds of check:
 
 Every fixture stores the arguments of its call (``min_step``, ``n_starts``, ``seed`` besides the
 others); the random starts must be drawn exactly as the reference draws them.
+
+behapy departs from the reference on purpose where a fixture is in ``DEPARTS``: there the steps
+(transitions, pruning, gap and instrument steps, the reference segment) must still agree, and
+the baselines and dF/F are checked against the rule that behapy has instead.
 """
 import numpy as np
 import pytest
@@ -20,6 +24,15 @@ import pytest
 from conftest_port import BASES, FIXTURES, JOINT, PREFIT_RTOL, api, close_nan, max_abs, pf
 
 pytestmark = pytest.mark.skipif(not FIXTURES.exists(), reason="port fixtures not found (set PORT_FIXTURES)")
+
+# Fixtures whose baselines and dF/F behapy gives differently from the reference, on purpose.
+DEPARTS = {
+    # An instrument step (sensor x0.8, control x0.7 at 901 s) merged with a detected tonic
+    # shift (796-886 s). The reference keeps the whole sensor step of the instrument in dF/F;
+    # behapy puts what is merged with an instrument step into both baselines with it, so the
+    # tonic shift goes too, and dF/F has no step across the merged transition.
+    "bright2_signal_shift__instrument_in_transition",
+}
 
 
 def run(f, stored_start: bool):
@@ -33,6 +46,7 @@ def run(f, stored_start: bool):
 
 def check(res, f, own_start: bool):
     m, e = f["meta"], f["meta"]["expected"]
+    departs = m["name"] in DEPARTS
     sfx = "_own_start" if own_start else ""
     assert np.allclose(np.asarray(res.transitions, float).reshape(-1, 2), np.asarray(e["transitions"], float).reshape(-1, 2), atol=1e-6)
     assert res.n_detected == e["n_detected"] and res.n_edge == e["n_edge"]
@@ -40,6 +54,8 @@ def check(res, f, own_start: bool):
     assert np.allclose(np.asarray(res.pruned, float).reshape(-1, 3)[:, 2], np.asarray(e["pruned"], float).reshape(-1, 3)[:, 2], atol=1e-4)
     assert np.allclose(np.asarray(res.gap_steps, float), np.asarray(e["gap_steps"], float), atol=1e-6)
     assert np.allclose(np.asarray(res.instrument_steps, float), np.asarray(e["instrument_steps"], float), atol=1e-6)
+    if departs:
+        return check_departure(res, f)
     for k in ("start", "end", "kept_s"):
         assert abs(res.reference[k] - e["reference"][k]) <= 1e-6, k
     assert bool(res.reference["short"]) == e["reference"]["short"]
@@ -54,6 +70,33 @@ def check(res, f, own_start: bool):
     assert np.allclose(np.asarray(res.Pa)[::S][valid], f["Pa_sub"][valid], rtol=m["rtol_P" + sfx], atol=0)
     assert np.allclose(np.asarray(res.Pb)[::S][valid], f["Pb_sub"][valid], rtol=m["rtol_P" + sfx], atol=0)
     assert np.allclose(np.asarray(res.control_ratio)[::S], f["N_sub"], rtol=0, atol=10 * m["atol_g" + sfx], equal_nan=True)
+
+
+def check_departure(res, f):
+    """The instrument step of an instrument_in_transition fixture: the transition it is merged
+    with goes into both baselines with it, so that it no longer ends the reference segment, dF/F
+    keeps the reference's level before the transition and has no step across it."""
+    assert f["meta"]["transform"] == "instrument_step"
+    s = float(f["meta"]["transform_arg"])
+    diag = res.diagnostics
+    (entry, h), = [(e, h) for e, h in zip(diag["transitions_with_fixed"], diag["h"]) if e[0] <= s <= e[1]]
+    assert entry[0] < s
+    e = f["meta"]["expected"]
+    assert res.reference["start"] == pytest.approx(e["reference"]["start"], abs=1e-6)
+    assert e["reference"]["end"] == pytest.approx(entry[0], abs=1e-6)
+    assert res.reference["end"] > entry[1]
+    hb = dict(zip(diag["fixed_steps"], diag["hb"]))[s]
+    assert np.exp(hb) == pytest.approx(0.7, abs=0.01)
+    t = np.asarray(f["t"], float)
+    k = np.searchsorted(t, s, side="right")   # the first sample after the step
+    Pa, Pb = np.asarray(res.Pa, float), np.asarray(res.Pb, float)
+    assert Pa[k] / Pa[k - 1] == pytest.approx(np.exp(h), rel=1e-3)
+    assert Pb[k] / Pb[k - 1] == pytest.approx(np.exp(hb), rel=1e-3)
+    g, ref = 1 + np.asarray(res.dff, float), 1 + np.asarray(f["g"], float)
+    before = (t > 100.0) & (t < entry[0] - 60.0)
+    after = (t > entry[1] + 120.0) & (t < 2300.0)
+    assert np.nanmedian(g[before] / ref[before]) == pytest.approx(1.0, abs=0.005)
+    assert np.nanmedian(g[after]) / np.nanmedian(g[before]) == pytest.approx(1.0, abs=0.01)
 
 
 @pytest.mark.parametrize("name", JOINT)

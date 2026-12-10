@@ -198,12 +198,13 @@ class Marks:
         reference_window: ``(start, end)`` of the reference window of the
             recording's joint fit, or None for that of the project.
         fixed_steps: The fixed steps of the recording's joint fit in
-            seconds, sorted; empty for those of the project.
+            seconds, sorted; empty for none, and None for those of the
+            project.
     """
 
     rejected: tuple = ()
     reference_window: tuple | None = None
-    fixed_steps: tuple = ()
+    fixed_steps: tuple | None = None
 
 
 def _merged(intervals) -> tuple:
@@ -225,8 +226,10 @@ class RecordingEditor:
     reference window and the fixed steps) is written at once: the
     intervals with ``Dataset.save_rejections``, the other two with
     ``Dataset.update_overrides``, which keeps the other keys of the
-    settings file; a setting that is emptied is removed from the file.
-    The marks are then read back from the files. An edit that changes
+    settings file; a setting set back to that of the project (None) is
+    removed from the file, and fixed steps set to none are written as
+    ``[]``, which the config of the recording takes for none. The marks
+    are then read back from the files. An edit that changes
     nothing writes nothing. Each edit can be undone and redone; undoing
     writes the marks as they were. Undoing the first edit of a recording
     that had no rejections file leaves a file without intervals.
@@ -340,11 +343,27 @@ class RecordingEditor:
         """The rejected intervals, the reference window and the fixed steps."""
         joint = self._settings.get("joint", {})
         window = joint.get("reference_window")
+        steps = joint.get("fixed_steps")
         return Marks(
             rejected=tuple(sorted((float(i.begin), float(i.end)) for i in self._intervals)),
             reference_window=None if window is None else (float(window[0]), float(window[1])),
-            fixed_steps=tuple(sorted(float(s) for s in joint.get("fixed_steps", ()))),
+            fixed_steps=None if steps is None else tuple(sorted(float(s) for s in steps)),
         )
+
+    def project_fixed_steps(self) -> tuple:
+        """The fixed steps of the config of the project, sorted; empty
+        when it does not load."""
+        try:
+            steps = self.dataset.load_config().joint.fixed_steps
+        except ValueError:
+            return ()
+        return tuple(sorted(float(s) for s in steps))
+
+    def fixed_steps(self) -> tuple:
+        """The fixed steps that the recording's joint fit takes, sorted:
+        its own, or those of the project when it has none of its own."""
+        steps = self.marks.fixed_steps
+        return self.project_fixed_steps() if steps is None else steps
 
     def config(self) -> PreprocessConfig:
         """The config that ``Dataset.preprocess`` applies to the recording
@@ -366,10 +385,10 @@ class RecordingEditor:
                 remove.append("joint.reference_window")
             else:
                 joint["reference_window"] = list(new.reference_window)
-            if new.fixed_steps:
-                joint["fixed_steps"] = list(new.fixed_steps)
-            else:
+            if new.fixed_steps is None:
                 remove.append("joint.fixed_steps")
+            else:
+                joint["fixed_steps"] = list(new.fixed_steps)
             self._settings = self.dataset.update_overrides(
                 self.recording, {"joint": joint} if joint else None, remove=remove
             )
@@ -482,23 +501,28 @@ class RecordingEditor:
         return self._change(reference_window=None)
 
     def add_fixed_step(self, time: float) -> bool:
-        """Add a fixed step at ``time`` s."""
-        steps = self.marks.fixed_steps
+        """Add a fixed step at ``time`` s to those that the recording
+        takes (``fixed_steps``); the recording then has them as its own."""
+        steps = self.fixed_steps()
         if float(time) in steps:
             return False
         return self._change(fixed_steps=tuple(sorted(steps + (float(time),))))
 
     def remove_fixed_step_near(self, time: float) -> bool:
-        """Remove the fixed step nearest to ``time`` s, if there is one."""
-        steps = list(self.marks.fixed_steps)
+        """Remove the fixed step nearest to ``time`` s from those that
+        the recording takes, if there is one; the recording then has the
+        others as its own, none if none are left."""
+        steps = list(self.fixed_steps())
         if not steps:
             return False
         steps.remove(min(steps, key=lambda s: abs(s - time)))
         return self._change(fixed_steps=tuple(steps))
 
     def set_fixed_steps(self, steps) -> bool:
-        """Make ``steps`` (in seconds) the fixed steps; empty for those of
-        the project."""
+        """Make ``steps`` (in seconds) the fixed steps of the recording:
+        empty for none, None for those of the project."""
+        if steps is None:
+            return self._change(fixed_steps=None)
         return self._change(fixed_steps=tuple(sorted(float(s) for s in steps)))
 
     # -- the gestures on the trace

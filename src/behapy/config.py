@@ -83,7 +83,7 @@ class ConfigField:
             ``"number or null"``, ``"numbers or null"`` (a list of
             numbers, or null),
             ``"window"`` (null, or ``[start, end]`` in seconds with start
-            before end) or ``"times"`` (a list of times in seconds).
+            before end) or ``"times"`` (a list of times in seconds, each once).
         default: The value of ``PreprocessConfig()``: a tuple where the
             dict form has a list.
         label: A short name for the key, with its unit.
@@ -217,7 +217,7 @@ def _value(name: str, kind: str, value):
             negative), ``"number or null"``, ``"numbers or null"``
             (a list of numbers), ``"window"`` (null, or two times with
             the first before the second) or ``"times"`` (a list of
-            times). A boolean is not a number.
+            times, each once). A boolean is not a number.
         value: The value given.
 
     Returns:
@@ -263,7 +263,14 @@ def _value(name: str, kind: str, value):
         expected = "null or [start, end] in seconds with start < end"
     elif kind == "times":
         if isinstance(value, (list, tuple)) and all(_is_number(v) for v in value):
-            return [float(v) for v in value]
+            times = [float(v) for v in value]
+            twice = sorted({v for v in times if times.count(v) > 1})
+            if twice:
+                raise ValueError(
+                    f"'{name}' holds {', '.join(f'{v:g}' for v in twice)} more than "
+                    "once; give each time once."
+                )
+            return times
         expected = "a list of times in seconds"
     else:  # pragma: no cover
         raise AssertionError(kind)

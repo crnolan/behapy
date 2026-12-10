@@ -225,19 +225,7 @@ method returns dF/F and a fit record (`Preprocessed.fits[signal]`) that
 holds the method, `zero_level` (the rule that sets the zero of dF/F),
 the baselines, every setting and the diagnostics of the fit.
 
-- **`joint`** (the default for every type of control). The sensor and
-  the control each get a double-exponential bleaching baseline, and the
-  level of the sensor relative to the control may step: at a detected
-  tonic change of the sensor, across a rejected interval of at least
-  `gap_step_s`, and at the `fixed_steps` given. The control, divided by
-  its baseline, divides the sensor, with a coefficient fitted per
-  frequency range (`control_ranges`), so that artefacts shared by both
-  channels are removed. **The zero** (`zero_level` `"reference"`) is
-  the level of the reference segment: the `reference_window`, or the
-  first segment with at least 120 s of kept data; dF/F averages about 0
-  over it. **Slow changes** of the sensor stay in dF/F, apart from the
-  steps, which the fit takes out. The fit runs from `n_starts` starts
-  (32) and keeps the best.
+- **`joint`** (the default for every type of control). The sensor and the control each get a double-exponential bleaching baseline, and the level of the sensor relative to the control may step: at a detected tonic change of the sensor, across a rejected interval of at least `gap_step_s`, and at the `fixed_steps` given. The control, divided by its baseline, divides the sensor, with a coefficient fitted per frequency range (`control_ranges`), so that artefacts shared by both channels are removed. **The zero** (`zero_level` `"reference"`) is the level of the reference segment: the `reference_window`, or the first segment with at least 120 s of kept data; dF/F averages about 0 over it. **Slow changes** of the sensor stay in dF/F, apart from the steps, which the fit takes out. The fit runs from `n_starts` starts (32) and keeps the best. A fixed step is a known instrument change: both baselines step there, so dF/F does not, whichever channel it moved. A detected step within about 30 s of one cannot be told apart from it and goes into the baselines with it, so a real tonic change that close to a fixed step is taken out of dF/F too.
 - **`sequential`**. Each channel gets a double-exponential baseline
   through all its valid samples, and a robust regression of the sensor
   on the control (both divided by their baselines) gives
@@ -290,17 +278,7 @@ not have, or a method name that is not a method, raises: `behapy
 convert` rewrites a config of an earlier version. Times are in seconds
 on the clock of the recording.
 
-The settings of one recording, `<stem>_preprocess.json`, are a partial
-config of the same form (any key but `default_derivative`), for example
-`{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}` or
-`{"reject_start_s": 10}`. They replace the values of the project for
-that recording; the other keys keep the values of the project. The
-dashboard writes the seconds rejected at the start, the reference
-window and the fixed steps. `Dataset.load_overrides` and
-`Dataset.save_overrides` read and write the file,
-`Dataset.update_overrides` changes some of its keys and keeps the
-others, and `Dataset.effective_config` gives the config that a recording
-gets, that of the project with its settings in it.
+The settings of one recording, `<stem>_preprocess.json`, are a partial config of the same form (any key but `default_derivative`), for example `{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}` or `{"reject_start_s": 10}`. They replace the values of the project for that recording; the other keys keep the values of the project. A recording's `fixed_steps` replace those of the project, and `[]` gives it none. The dashboard writes the seconds rejected at the start, the reference window and the fixed steps. `Dataset.load_overrides` and `Dataset.save_overrides` read and write the file, `Dataset.update_overrides` changes some of its keys and keeps the others, and `Dataset.effective_config` gives the config that a recording gets, that of the project with its settings in it.
 
 ## The API
 

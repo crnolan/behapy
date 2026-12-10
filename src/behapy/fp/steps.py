@@ -68,14 +68,37 @@ Rejected samples (NaN in either channel) and gaps:
   moved by up to 2% across some power steps). A gap that contains a
   fixed step gets no gap step of its own.
 
+Detected transitions and fixed steps (instrument and gap steps):
+
+- Fixed steps are not detected and do not count toward MAX_STEPS; the
+  30 s change across each is not formed. The levels fit gives each a
+  zero-length transition (``merge_transitions``), and transitions with
+  no 10 s bin between their pads are merged into one.
+- An instrument step wins over what is merged with it: a transition of
+  the levels fit that holds an instrument step goes into the baselines
+  as a whole (``baseline_steps``), detected transitions and gap steps
+  in it included. Pb steps by the control step of each fixed step in
+  it, and Pa by the same plus, at its first instrument step, the rest
+  of the fitted sensor step, so that no step is left in dF/F there. A
+  detected transition beside an instrument step is most often the
+  instrument step itself, seen in the 30 s bin that straddles it or in
+  the settling of the light; the sensor's part of an instrument step
+  cannot be told from a tonic change within about 30 s of it, and
+  neither can be assumed to follow the control (a power step of one
+  LED moves one channel only). A real tonic change that close to an
+  instrument step is taken out of dF/F with it.
+- Fixed steps that the bins of a fit cannot tell apart (no bin between
+  them, as for a time given twice) share one control step, at the first
+  of them (``distinct_steps``); the others get 0.
+
 Zero level of dF/F (``segments``, ``reference_level``). The zero is the
 fitted log-ratio level ``c_ref`` of a reference: by default the first
 segment between zero-moving steps with at least MIN_REF_S of kept 10 s
 bins, so dF/F averages about 0 there; or the kept bins of a window given
 by the user. Detected transitions and gap steps delimit the segments;
-instrument steps do not (their steps are in Pa and Pb already). Against
-the downstream baselines a gap step moves the log ratio by ``h - hb``,
-since its control step stays out of Pb.
+transitions that hold an instrument step do not (their steps are in Pa
+and Pb already). Against the downstream baselines a gap step moves the
+log ratio by ``h - hb``, since its control step stays out of Pb.
 
 ``baselines`` gives the baselines on the samples, and
 ``behapy.fp.joint.joint_fit_arrays`` the control ratio and dF/F.
@@ -101,6 +124,7 @@ EDGE_S = 60.0             # edge rule: level bins needed between a transition an
 MIN_STEP = 0.015          # pruning: detected steps smaller than this fraction are removed from the model
 MAX_PRUNE = 8             # pruning passes at most
 N_STARTS = 32             # starts of the changes fit and of every levels fit
+MIN_CHANGES = 2           # changes between adjacent 30 s bins that the changes fit needs at least
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +229,40 @@ def step_matrix(tb, times, pad=0.0):
     return np.array([(tb > s + pad).astype(float) for s in times]).reshape(len(times), tb.size)
 
 
+def distinct_steps(H):
+    """The rows of a step matrix that the bins can tell apart.
+
+    Two steps with no bin between them (a time given twice, or two times
+    in the same gap between bins) have the same row, and free steps at
+    both would not be identified: only their sum would be. They share
+    one parameter, that of the first of them.
+
+    Args:
+        H: Step regressors from step_matrix, one row per step.
+
+    Returns:
+        ``(rows, first)``: ``rows`` the indices of the rows that differ
+        from every row before them, in order; ``first`` a boolean per
+        step, True for those rows. With all rows distinct ``rows`` is
+        every index.
+    """
+    rows = []
+    for i in range(H.shape[0]):
+        if not any(np.array_equal(H[i], H[j]) for j in rows):
+            rows.append(i)
+    first = np.zeros(H.shape[0], bool)
+    first[rows] = True
+    return rows, first
+
+
+def _per_step(values, first):
+    """Parameters of the distinct steps spread to every step: each first
+    step its value, the steps that share it 0."""
+    out = np.zeros(first.size)
+    out[first] = values
+    return out
+
+
 def robust_spread(d):
     """Robust standard deviation of ``d``: 1.4826 x the median absolute deviation."""
     return 1.4826 * np.median(np.abs(d - np.median(d)))
@@ -226,7 +284,8 @@ def fit_changes(x_start, bounds, b3, dscale, fixed_steps=()):
     The residuals are the changes between adjacent 30 s bins of the log
     ratio against the baselines (soft-L1 at scale ``dscale``) and the
     log control against its baseline (soft-L1 at scale SOFT_SCALE). The
-    control baseline has a free step at each fixed step.
+    control baseline has a free step at each fixed step; steps that the
+    bins cannot tell apart share one (distinct_steps).
 
     Args:
         x_start: Starting values of the 8 baseline parameters,
@@ -240,12 +299,14 @@ def fit_changes(x_start, bounds, b3, dscale, fixed_steps=()):
     Returns:
         ``x`` (the 8 baseline parameters), the cost (half the sum of
         squared residuals) and the ``scipy.optimize.least_squares``
-        result, whose ``x[10:]`` holds the control step at each fixed
-        step (log units).
+        result, whose ``x[10:]`` holds the control step at each distinct
+        fixed step (log units; ``distinct_steps`` of
+        ``step_matrix(b3["t"], fixed_steps)``).
     """
     ok = adjacent(b3, fixed_steps)
     Hf = step_matrix(b3["t"], fixed_steps)
-    nf = len(fixed_steps)
+    Hf = Hf[distinct_steps(Hf)[0]]
+    nf = Hf.shape[0]
     t0, tb = b3["t0"], b3["t"]
     all_ok = ok.all()
 
@@ -341,7 +402,8 @@ def fit_steps_levels(x_start, bounds, b10, transitions, fixed_steps=()):
     Each fixed step also counts as a transition of zero length (free
     ratio step, bins within 15 s left out) unless it lies in a detected
     one. The control level is fitted with a soft-L1 loss, with a free
-    step at each fixed step.
+    step at each fixed step; steps that the bins cannot tell apart share
+    one, at the first of them (distinct_steps).
 
     Args:
         x_start: Starting values of the 8 baseline parameters.
@@ -355,7 +417,7 @@ def fit_steps_levels(x_start, bounds, b10, transitions, fixed_steps=()):
         steps in log units: ``h`` (ratio, one per transition of
         merge_transitions, fixed steps included, in time order; NaN
         where fewer than two kept bins follow) and ``hb`` (control, one
-        per fixed step).
+        per fixed step; 0 for a step that shares that of an earlier one).
     """
     tb, t0 = b10["t"], b10["t0"]
     transitions = merge_transitions(tb, transitions, fixed_steps)
@@ -368,7 +430,9 @@ def fit_steps_levels(x_start, bounds, b10, transitions, fixed_steps=()):
     ident = H[:, keep].sum(axis=1) >= 2
     H = H[ident]
     Hf = step_matrix(tb, fixed_steps)
-    nh, nf = int(ident.sum()), len(fixed_steps)
+    rows, first = distinct_steps(Hf)
+    Hf = Hf[rows]
+    nh, nf = int(ident.sum()), len(rows)
 
     def res(q):
         xa, xb, c, h, hb = q[:4], q[4:8], q[8:10], q[10:10 + nh], q[10 + nh:]
@@ -387,7 +451,7 @@ def fit_steps_levels(x_start, bounds, b10, transitions, fixed_steps=()):
     r = least_squares(res, p0, bounds=(lo, hi), x_scale="jac", max_nfev=5000)
     h = np.full(len(transitions), np.nan)
     h[ident] = r.x[10:10 + nh]
-    return r.x[:8], float(r.cost), r, h, r.x[10 + nh:]
+    return r.x[:8], float(r.cost), r, h, _per_step(r.x[10 + nh:], first)
 
 
 def merge_transitions(tb, transitions, fixed_steps=()):
@@ -414,6 +478,11 @@ def merge_transitions(tb, transitions, fixed_steps=()):
         else:
             out.append((a, b))
     return out
+
+
+def _holds(entry, s):
+    """Whether the transition ``entry`` (``(start, end)``) holds the time ``s``."""
+    return entry[0] - 1e-9 <= s <= entry[1] + 1e-9
 
 
 def edge_rule(transitions, tb, min_s=EDGE_S):
@@ -580,7 +649,8 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
     edge_rule; levels fit from all starts; then, while a detected
     transition has a step below ``min_step``, those transitions are
     removed and the levels are fitted again from all starts (MAX_PRUNE
-    passes at most).
+    passes at most). A detected transition merged with a fixed step is
+    not pruned.
 
     The random starts come from one generator,
     ``numpy.random.default_rng(seed)``, per call. Every multi-start fit
@@ -631,6 +701,11 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
         edge rule), ``pruned`` (list of ``(start, end, step)``, the step
         as a fraction), the ``segments`` between the steps that move the
         zero level and the ``reference`` of the zero level.
+
+    Raises:
+        ValueError: If fewer than MIN_CHANGES changes between adjacent
+            30 s bins are left once rejected intervals and fixed steps
+            are taken out, or the changes have no spread.
     """
     t = np.asarray(t, float)
     if x0 is None or bounds is None:
@@ -643,13 +718,26 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
     b10 = bin_channels(t, Fa, Fb, BIN_S)
     b3 = bin_channels(t, Fa, Fb, DERIV_BIN_S)
     ok = adjacent(b3, fixed_steps)
+    if ok.sum() < MIN_CHANGES:
+        raise ValueError(
+            f"The joint fit needs at least {MIN_CHANGES} changes between adjacent {DERIV_BIN_S:.0f} s bins that "
+            f"no rejected interval or fixed step interrupts, and this recording has {int(ok.sum())} "
+            f"({b3['t'].size} usable {DERIV_BIN_S:.0f} s bins; fixed steps at "
+            f"{', '.join(f'{s:g}' for s in instrument) or 'none'} s). Remove fixed steps or rejected intervals, "
+            "or use the sequential or debleach method."
+        )
     dr = np.diff(b3["la"] - b3["lb"])[ok]
     dscale = robust_spread(dr)
+    if not dscale > 0:
+        raise ValueError(
+            f"The changes of the log ratio between adjacent {DERIV_BIN_S:.0f} s bins have no spread "
+            f"({int(ok.sum())} changes), so the joint fit cannot weigh them. Use the sequential or debleach method."
+        )
     rng = np.random.default_rng(seed)
     extra = (lambda: random_starts(bounds, n_starts - 1, rng)) if n_starts > 1 else (lambda: [])
     fits = [fit_changes(xs, bounds, b3, dscale, fixed_steps) for xs in [x0] + extra()]
     x_deriv, cost_d, r_d = fits[int(np.argmin([f[1] for f in fits]))]
-    hb_d = r_d.x[10:]
+    hb_d = _per_step(r_d.x[10:], distinct_steps(step_matrix(b3["t"], fixed_steps))[1])
     trans = find_transitions(x_deriv, b3, dscale, fixed_steps, hb_d)
     n_detected, pruned = len(trans), []
     trans, n_edge = edge_rule(trans, b10["t"], EDGE_S)
@@ -716,22 +804,54 @@ def levels_residual(x, b10, transitions, h, fixed_steps=(), hb=()):
 # zero level of dF/F
 # ---------------------------------------------------------------------------
 def _in_baselines(diag):
-    """Mask over transitions_with_fixed: True for the zero-length entries of instrument steps, whose
-    ratio step ``baselines`` puts into Pa (as there: an instrument step merged into a detected
-    transition has no entry of its own and its sensor step stays in the signal)."""
-    inst = {round(s, 9) for s in diag["instrument_steps"]}
-    return np.array([a == b and round(a, 9) in inst for a, b in diag["transitions_with_fixed"]], bool)
+    """Mask over transitions_with_fixed: True for the transitions that hold an instrument step, whose
+    steps ``baselines`` puts into Pa and Pb as a whole (see baseline_steps)."""
+    inst = diag["instrument_steps"]
+    return np.array([any(_holds(e, s) for s in inst) for e in diag["transitions_with_fixed"]], bool)
+
+
+def baseline_steps(diag):
+    """The steps that ``baselines`` puts into Pa and Pb.
+
+    Every transition of the levels fit that holds an instrument step
+    (``_in_baselines``), detected transitions and gap steps in it
+    included, goes into the baselines as a whole: at each fixed step in
+    it Pb steps by that step's control step ``hb``, and Pa by the same,
+    except at the first instrument step in it, where Pa steps by the
+    fitted sensor step ``h`` of the transition less the control steps of
+    the other fixed steps in it. Across the transition Pa therefore
+    steps by ``h`` and Pb by the sum of the control steps. For a
+    transition that holds one instrument step alone, Pa steps by ``h``
+    and Pb by ``hb`` there. An ``h`` that is not fitted (NaN) counts as
+    0.
+
+    Args:
+        diag: The diagnostics of fit_baselines.
+
+    Returns:
+        A list of ``(time, Pa step, Pb step)``: time in s, the steps in
+        log units, in the order of the fixed steps.
+    """
+    fixed, hb = diag["fixed_steps"], diag["hb"]
+    inst = diag["instrument_steps"]
+    out = []
+    for e, h, whole in zip(diag["transitions_with_fixed"], diag["h"], _in_baselines(diag)):
+        if not whole:
+            continue
+        members = [i for i, s in enumerate(fixed) if _holds(e, s)]
+        lead = next(i for i in members if fixed[i] in inst)
+        rest = sum(hb[i] for i in members if i != lead)
+        out += [(fixed[i], np.nan_to_num(h) - rest if i == lead else hb[i], hb[i]) for i in members]
+    return out
 
 
 def _downstream_log_ratio(x, diag, tb):
     """log Pa - log Pb of ``baselines(x, t, diag)`` (unscaled, instrument steps included) at times tb."""
     t0 = diag["b10"]["t0"]
     pa, pb = log_base(x[:4], tb, t0), log_base(x[4:8], tb, t0)
-    hstep = {round(a, 9): v for (a, b), v in zip(diag["transitions_with_fixed"], diag["h"]) if a == b}
-    for s, v in zip(diag["fixed_steps"], diag["hb"]):
-        if s in diag["instrument_steps"]:
-            pb = pb + np.where(tb > s, v, 0.0)
-            pa = pa + np.where(tb > s, np.nan_to_num(hstep.get(round(s, 9), 0.0)), 0.0)
+    for s, va, vb in baseline_steps(diag):
+        pb = pb + np.where(tb > s, vb, 0.0)
+        pa = pa + np.where(tb > s, va, 0.0)
     return pa - pb
 
 
@@ -757,12 +877,13 @@ def segments(x, diag):
     """Segments between the steps that move the zero level, with their fitted log-ratio level.
 
     The levels fit is ``la - lb = pa - (pb + hb Hf) + c_ratio + h H``;
-    ``baselines`` puts the ratio and control steps of instrument steps
-    into Pa and Pb, so against those baselines the log ratio is
-    ``c_ratio + sum(h)`` over the detected transitions and ``h - hb``
+    ``baselines`` puts the transitions that hold an instrument step into
+    Pa and Pb (baseline_steps), so against those baselines the log ratio
+    is ``c_ratio + sum(h)`` over the detected transitions and ``h - hb``
     over the gap steps (whose control step is kept out of Pb and divided
-    out by N downstream). Instrument steps therefore do not delimit
-    segments and add nothing; their +-15 s bins are still left out.
+    out by N downstream). Transitions that hold an instrument step
+    therefore do not delimit segments and add nothing; their +-15 s bins
+    are still left out.
     Unidentified steps (h NaN) count as 0.
 
     Args:
@@ -865,9 +986,9 @@ def baselines(x, t, diag=None):
     ``exp(h)`` after every instrument step (gap steps stay out of both
     baselines; see the module docstring). The ratio term is ``la - lb``
     against ``pa - (pb + hb) + h``, and ``lb`` follows ``pb + hb``, so
-    the sensor level steps by ``h``. An instrument step inside a
-    detected transition has no ratio step of its own; its sensor step
-    then stays in the signal.
+    the sensor level steps by ``h``. What the levels fit merges with an
+    instrument step, detected transitions included, goes in with it
+    (baseline_steps).
 
     Args:
         x: The 8 baseline parameters.
@@ -884,9 +1005,7 @@ def baselines(x, t, diag=None):
     Pb = 1.0 + np.expm1(log_base(x[4:8], t, t[0]))
     if diag is None:
         return Pa, Pb
-    hstep = {round(a, 9): v for (a, b), v in zip(diag["transitions_with_fixed"], diag["h"]) if a == b}
-    for s, v in zip(diag["fixed_steps"], diag["hb"]):
-        if s in diag["instrument_steps"]:
-            Pb = Pb * np.where(t > s, np.exp(v), 1.0)
-            Pa = Pa * np.where(t > s, np.exp(np.nan_to_num(hstep.get(round(s, 9), 0.0))), 1.0)
+    for s, va, vb in baseline_steps(diag):
+        Pb = Pb * np.where(t > s, np.exp(vb), 1.0)
+        Pa = Pa * np.where(t > s, np.exp(va), 1.0)
     return Pa, Pb

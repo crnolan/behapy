@@ -512,7 +512,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.trace.set_marks(
             "Window", [] if marks.reference_window is None else [marks.reference_window]
         )
-        self.trace.set_marks("Steps", marks.fixed_steps)
+        self.trace.set_marks("Steps", editor.fixed_steps())
 
     def _show_settings(self) -> None:
         editor = self.editor

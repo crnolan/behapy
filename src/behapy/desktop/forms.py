@@ -52,6 +52,14 @@ def _numbers(text: str) -> list:
         raise ValueError(f"{text!r} is not a list of numbers.") from None
 
 
+def _steps_text(steps) -> str:
+    """Fixed steps as the settings form shows them: the times, ``none``
+    for none, and an empty field for those of the project (None)."""
+    if steps is None:
+        return ""
+    return ", ".join(_number(s) for s in steps) if len(steps) else "none"
+
+
 def parse_value(kind: str, text: str):
     """The value of the config that the text of a field of ``kind`` gives.
 
@@ -256,8 +264,9 @@ class RecordingSettingsForm(QtWidgets.QWidget):
             to take the setting of the project.
         windowEdited(object): ``(start, end)`` in s, or None to take the
             window of the project.
-        stepsEdited(object): The fixed steps in s, a tuple; empty to take
-            those of the project.
+        stepsEdited(object): The fixed steps in s, a tuple; empty for
+            none (typed as ``none``), or None to take those of the
+            project (an empty field).
     """
 
     startEdited = QtCore.Signal(object)
@@ -267,7 +276,7 @@ class RecordingSettingsForm(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._window = None
-        self._steps = ()
+        self._steps = None
         self._reject_start = None
         self.reject_start = QtWidgets.QLineEdit()
         self.reject_start.setPlaceholderText("that of the project")
@@ -292,8 +301,9 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         form.addRow("", self.clear_window)
         form.addRow("Fixed steps (s)", self.steps)
         help_text = QtWidgets.QLabel(
-            "Empty fields take the setting of the project. These settings are "
-            "saved in the recording's settings file, which keeps its other keys."
+            "Empty fields take the setting of the project; 'none' in Fixed steps "
+            "gives the recording no fixed steps. These settings are saved in the "
+            "recording's settings file, which keeps its other keys."
         )
         help_text.setWordWrap(True)
         layout = QtWidgets.QVBoxLayout(self)
@@ -322,12 +332,17 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         """
         self.setEnabled(marks is not None)
         self._window = None if marks is None else marks.reference_window
-        self._steps = () if marks is None else marks.fixed_steps
+        self._steps = None if marks is None else marks.fixed_steps
         self._reject_start = None if marks is None else settings.get("reject_start_s")
         self.reject_start.setText("" if self._reject_start is None else _number(self._reject_start))
         self.start.setText("" if self._window is None else _number(self._window[0]))
         self.end.setText("" if self._window is None else _number(self._window[1]))
-        self.steps.setText(", ".join(_number(s) for s in self._steps))
+        self.steps.setText(_steps_text(self._steps))
+        project = None if effective is None else effective.get("joint", {}).get("fixed_steps")
+        self.steps.setPlaceholderText(
+            "those of the project"
+            + ("" if self._steps is not None or project is None else f": {_steps_text(project)}")
+        )
         self.set_message(problem)
         self.tree.clear()
         if marks is not None:
@@ -371,11 +386,17 @@ class RecordingSettingsForm(QtWidgets.QWidget):
             self.windowEdited.emit(window)
 
     def _steps_typed(self) -> None:
+        text = self.steps.text().strip()
         try:
-            steps = tuple(sorted(_numbers(self.steps.text())))
+            if not text:
+                steps = None
+            elif text.lower() == "none":
+                steps = ()
+            else:
+                steps = tuple(sorted(_numbers(text)))
         except ValueError as e:
-            self.set_message(str(e))
+            self.set_message(f"{e} Type the times, 'none', or nothing for those of the project.")
             return
         self.set_message("")
-        if steps != tuple(self._steps):
+        if steps != self._steps:
             self.stepsEdited.emit(steps)

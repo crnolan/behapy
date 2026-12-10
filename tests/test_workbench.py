@@ -253,10 +253,11 @@ class EditorTests(_TempRoot):
         """The marks as the files hold them."""
         joint = self.dataset.load_overrides(REC).get("joint", {})
         window = joint.get("reference_window")
+        steps = joint.get("fixed_steps")
         return Marks(
             rejected=tuple(sorted((i.begin, i.end) for i in self.dataset.load_rejections(REC))),
             reference_window=None if window is None else tuple(window),
-            fixed_steps=tuple(joint.get("fixed_steps", ())),
+            fixed_steps=None if steps is None else tuple(steps),
         )
 
     def test_the_gestures_in_each_mode(self):
@@ -299,10 +300,19 @@ class EditorTests(_TempRoot):
              "joint": {"n_starts": 2, "reference_window": [10.0, 20.0], "fixed_steps": [5.0, 30.0]}},
         )
         editor.clear_reference_window()
+        # no fixed steps for this recording is [], kept in the file
         editor.set_fixed_steps([])
+        self.assertEqual(
+            self.dataset.load_overrides(REC),
+            {"downsample_factor": 1, "joint": {"n_starts": 2, "fixed_steps": []}},
+        )
+        self.assertEqual(editor.marks.fixed_steps, ())
+        # None takes those of the project: the key goes
+        editor.set_fixed_steps(None)
         self.assertEqual(
             self.dataset.load_overrides(REC), {"downsample_factor": 1, "joint": {"n_starts": 2}}
         )
+        self.assertIsNone(editor.marks.fixed_steps)
         # with nothing else in it, the file goes
         editor.update_settings(remove=["downsample_factor", "joint"])
         editor.set_reference_window(1.0, 2.0)
@@ -310,6 +320,32 @@ class EditorTests(_TempRoot):
         editor.clear_reference_window()
         self.assertFalse(self.dataset.overrides_path(REC).exists())
         self.assertEqual(editor.settings, {})
+
+    def test_fixed_steps_of_the_project_until_the_recording_has_its_own(self):
+        config = {**SEQUENTIAL, "joint": {"fixed_steps": [400.0, 100.0]}}
+        (Path(self.root) / "etc" / "preprocess.json").write_text(json.dumps(config))
+        editor = ProjectSession(self.root).open(REC)
+        self.assertIsNone(editor.marks.fixed_steps)
+        self.assertEqual(editor.project_fixed_steps(), (100.0, 400.0))
+        self.assertEqual(editor.fixed_steps(), (100.0, 400.0))
+        # a step added or removed starts from those the recording takes
+        self.assertTrue(editor.add_fixed_step(250.0))
+        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": [100.0, 250.0, 400.0]}})
+        self.assertFalse(editor.add_fixed_step(250.0))
+        self.assertTrue(editor.set_fixed_steps(None))
+        self.assertTrue(editor.remove_fixed_step_near(90.0))
+        self.assertEqual(editor.marks.fixed_steps, (400.0,))
+        self.assertTrue(editor.remove_fixed_step_near(0.0))
+        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
+        self.assertEqual(editor.fixed_steps(), ())
+        self.assertEqual(editor.config().joint.fixed_steps, ())
+        self.assertFalse(editor.remove_fixed_step_near(0.0))
+        # undoing the two removals gives the recording the steps of the project again
+        self.assertTrue(editor.undo())
+        self.assertEqual(editor.marks.fixed_steps, (400.0,))
+        self.assertTrue(editor.undo())
+        self.assertIsNone(editor.marks.fixed_steps)
+        self.assertFalse(self.dataset.overrides_path(REC).exists())
 
     def test_undo_and_redo(self):
         editor = self.editor

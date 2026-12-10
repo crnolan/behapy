@@ -302,11 +302,13 @@ def test_the_gestures_in_three_modes_with_undo(window, tmp_path):
     assert _spans(view, "Window") == []
     w.redo_action.trigger()
     assert dataset.load_overrides(REC)["joint"]["reference_window"] == window_set
-    # Fixed step: a double click removes the nearest step
+    # Fixed step: a double click removes the nearest step; with the last one gone the
+    # recording has none ([]), not those of the project
     w.mode_actions[Mode.FIXED_STEP].trigger()
     double_click(view, step + 10.0)
     assert dataset.load_overrides(REC) == {
-        "detrend": {"hp_cutoff": 0.1}, "joint": {"reference_window": window_set}
+        "detrend": {"hp_cutoff": 0.1},
+        "joint": {"reference_window": window_set, "fixed_steps": []},
     }
     assert view.marks("Steps").tolist() == []
 
@@ -330,6 +332,11 @@ def test_the_settings_of_the_recording(window, tmp_path):
     _type(form.steps, "200, 100.5")
     assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == [100.5, 200.0]
     assert w.trace.marks("Steps").tolist() == [100.5, 200.0]
+    # 'none': no fixed steps for this recording
+    _type(form.steps, "none")
+    assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == []
+    assert w.trace.marks("Steps").tolist() == []
+    assert form.steps.text() == "none"
     # emptied: the settings of the project again, the other keys stay
     form.clear_window.click()
     _type(form.steps, "")
@@ -339,7 +346,28 @@ def test_the_settings_of_the_recording(window, tmp_path):
     assert form.tree.find("Config the recording gets", "joint", "n_starts").text(1) == "2"
     # the typed edits are edits of the marks: they undo
     w.undo_action.trigger()
+    assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == []
+    w.undo_action.trigger()   # the window again
+    w.undo_action.trigger()
     assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == [100.5, 200.0]
+
+
+def test_the_fixed_steps_of_the_project(window, tmp_path):
+    _project(tmp_path, (REC,), config={**JOINT, "joint": {**JOINT["joint"], "fixed_steps": [250.0]}})
+    w = window(tmp_path)
+    _open(w)
+    form = w.settings_form
+    assert form.steps.text() == ""
+    assert form.steps.placeholderText() == "those of the project: 250.0"
+    assert w.trace.marks("Steps").tolist() == [250.0]
+    _type(form.steps, "none")
+    assert Dataset(tmp_path).load_overrides(REC) == {"joint": {"fixed_steps": []}}
+    assert w.trace.marks("Steps").tolist() == []
+    _type(form.steps, "1, x")
+    assert "'none'" in form.message.text()
+    _type(form.steps, "")
+    assert not Dataset(tmp_path).overrides_path(REC).exists()
+    assert w.trace.marks("Steps").tolist() == [250.0]
 
 
 def test_the_start_rejected_by_the_settings(window, tmp_path):

@@ -503,8 +503,8 @@ class RecordingSettings(param.Parameterized):
         default=None, allow_None=True, label="Reference window end (s)",
     )
     fixed_steps = param.List(
-        default=[], item_type=(int, float), label="Fixed steps (s)",
-        doc="Times of known instrument changes in this recording; empty: those of the project.",
+        default=None, allow_None=True, item_type=(int, float), label="Fixed steps (s)",
+        doc="Times of known instrument changes in this recording; []: none; None: those of the project.",
     )
     automatic = param.String(default="", doc="The reference segment that the last fit used")
     message = param.String(default="", doc="Why the settings were not written")
@@ -542,7 +542,7 @@ class RecordingSettings(param.Parameterized):
             reject_start_s=overrides.get("reject_start_s"),
             reference_start=None if window is None else window[0],
             reference_end=None if window is None else window[1],
-            fixed_steps=list(joint.get("fixed_steps", [])),
+            fixed_steps=None if joint.get("fixed_steps") is None else list(joint["fixed_steps"]),
             automatic="",
             message=message,
         )
@@ -558,16 +558,38 @@ class RecordingSettings(param.Parameterized):
         self._set(reference_start=float(start), reference_end=float(end))
         self.save()
 
+    def project_steps(self) -> list:
+        """The fixed steps of the config of the project; [] when it does
+        not load or no recording is shown."""
+        if self._dataset is None:
+            return []
+        try:
+            return sorted(self._dataset.load_config().joint.fixed_steps)
+        except ValueError:
+            return []
+
+    @property
+    def steps(self) -> list:
+        """The fixed steps that the recording's joint fit takes: its own,
+        or those of the project when it has none of its own."""
+        return self.project_steps() if self.fixed_steps is None else sorted(self.fixed_steps)
+
     def add_step(self, time: float) -> None:
-        self._set(fixed_steps=sorted([*self.fixed_steps, float(time)]))
+        """Add a step at ``time`` s to those the recording takes, which
+        then become its own; a time it has already is passed over."""
+        steps = self.steps
+        if float(time) in steps:
+            return
+        self._set(fixed_steps=sorted([*steps, float(time)]))
         self.save()
 
     def remove_step_near(self, time: float) -> None:
-        if not self.fixed_steps:
+        """Remove the step nearest to ``time`` s from those the recording
+        takes; the others become its own ([] when none is left)."""
+        steps = self.steps
+        if not steps:
             return
-        nearest = min(self.fixed_steps, key=lambda s: abs(s - time))
-        steps = list(self.fixed_steps)
-        steps.remove(nearest)
+        steps.remove(min(steps, key=lambda s: abs(s - time)))
         self._set(fixed_steps=steps)
         self.save()
 
@@ -589,16 +611,17 @@ class RecordingSettings(param.Parameterized):
         if (self.reference_start is None) != (self.reference_end is None):
             self.message = "Set both ends of the reference window, or neither."
             return False
-        # an empty setting is removed: the recording takes that of the project
+        # an empty setting (None) is removed: the recording takes that of the
+        # project; fixed steps of [] are kept, for none
         joint, remove = {}, []
         if self.window is not None:
             joint["reference_window"] = self.window
         else:
             remove.append("joint.reference_window")
-        if self.fixed_steps:
-            joint["fixed_steps"] = sorted(self.fixed_steps)
-        else:
+        if self.fixed_steps is None:
             remove.append("joint.fixed_steps")
+        else:
+            joint["fixed_steps"] = sorted(self.fixed_steps)
         changes = {"joint": joint}
         if self.reject_start_s is not None:
             changes["reject_start_s"] = self.reject_start_s
@@ -958,7 +981,7 @@ class PreprocessDashboard(pn.viewable.Viewer):
                 _mark("Rejected", rejected),
                 _mark("Start", [] if start is None else [(start.begin, start.end)]),
                 _mark("Window", [tuple(window)] if window else []),
-                _mark("Steps", list(self.recording_settings.fixed_steps)),
+                _mark("Steps", self.recording_settings.steps),
             ]
         )
 

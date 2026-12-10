@@ -219,10 +219,13 @@ class SelectionModeTests(unittest.TestCase):
         # a double tap removes the step nearest to it
         dashboard.on_double_tap(290.0)
         self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": [120.0]}})
-        # and the file goes with the last setting
+        # the last one removed, the recording has none ([]), not those of the project
         dashboard.on_double_tap(0.0)
-        self.assertFalse(dataset.overrides_path(REC).exists())
+        self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
         dashboard.on_double_tap(0.0)   # no step left: nothing happens
+        self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
+        # None takes those of the project again, and the file goes with the last setting
+        dashboard.recording_settings.fixed_steps = None
         self.assertFalse(dataset.overrides_path(REC).exists())
         self.assertEqual(dataset.load_rejections(REC), IntervalTree.from_tuples([(50.0, 53.0)]))
 
@@ -340,7 +343,7 @@ class RecordingSettingsTests(unittest.TestCase):
         dashboard = _open(self.root)
         settings = dashboard.recording_settings
         self.assertIsNone(settings.window)
-        self.assertEqual(settings.fixed_steps, [])
+        self.assertIsNone(settings.fixed_steps)
         # the widgets write as they change
         settings.reference_start = 100.0
         self.assertIn("Set both ends", settings.message)
@@ -358,10 +361,34 @@ class RecordingSettingsTests(unittest.TestCase):
         again = _open(self.root).recording_settings
         self.assertEqual(again.window, [100.0, 200.0])
         self.assertEqual(again.fixed_steps, [150.0, 300.0])
-        # emptied, each setting is removed, and the other keys stay
+        # [] is no fixed steps for this recording
         settings.fixed_steps = []
+        self.assertEqual(dataset.load_overrides(REC)["joint"]["fixed_steps"], [])
+        # emptied (None), each setting is removed, and the other keys stay
+        settings.fixed_steps = None
         settings.param.update(reference_start=None, reference_end=None)
         self.assertEqual(dataset.load_overrides(REC), other)
+
+    def test_the_steps_of_the_project_until_the_recording_has_its_own(self):
+        config = {**JOINT, "joint": {**JOINT["joint"], "fixed_steps": [400.0]}}
+        (Path(self.root) / "etc" / "preprocess.json").write_text(json.dumps(config))
+        dashboard = _open(self.root)
+        settings = dashboard.recording_settings
+        self.assertIsNone(settings.fixed_steps)
+        self.assertEqual(settings.steps, [400.0])
+        steps = [e for e in dashboard.marks_overlay() if e.group == "Steps"][0]
+        self.assertEqual(list(steps.dimension_values(0)), [400.0])
+        # a step added starts from those of the project, which become the recording's own
+        settings.add_step(120.0)
+        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": [120.0, 400.0]}})
+        settings.add_step(120.0)   # a time it has already: nothing changes
+        self.assertEqual(settings.fixed_steps, [120.0, 400.0])
+        # with both removed the recording has none, not those of the project
+        settings.remove_step_near(410.0)
+        settings.remove_step_near(0.0)
+        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
+        self.assertEqual(settings.steps, [])
+        self.assertEqual(dashboard.recording_config().joint.fixed_steps, ())
 
     def test_the_start_rejected_in_one_recording(self):
         dataset = self.dataset
