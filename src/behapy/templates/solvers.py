@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -246,26 +246,35 @@ def raised_cosine_basis(offsets: np.ndarray, n_basis: int) -> np.ndarray:
 class TemplateStatistics:
     """Per-recording normal-equation statistics of the level-1 FIR model.
 
-    Columns of ``A`` and ``b`` are ``n_types x n_coef`` regressors (type-major) followed by one
-    constant column (last). ``n_coef`` is the number of offsets, or of basis functions if a basis
-    has been applied. Statistics are over all valid samples of each recording; the constant column
-    is 1 on every valid sample, so ``A[:, -1, -1]`` is the number of valid samples.
+    Columns of ``A`` and ``b`` are the regressors of the event types (type-major) followed by one
+    constant column (last). With one window and one basis (or none) for every type, each type has
+    ``n_coef`` columns: the number of offsets, or of basis functions if a basis has been applied.
+    With a window per event type (``in_window``), a type has one column per offset of its own
+    window, in the order of the offsets, or one per function of its own basis; ``col_type``
+    gives the type of every column. Statistics are over all valid samples of each recording; the
+    constant column is 1 on every valid sample, so ``A[:, -1, -1]`` is the number of valid
+    samples.
 
     Attributes:
         keys: recording ids (tuples, one per recording), ``id_names`` their level names.
         event_types: event types (column blocks), sorted.
-        offsets: window offsets in samples (int).
+        offsets: window offsets in samples (int); with a window per event type, the offsets
+            from the earliest start to the latest end of the windows.
         fs: sampling rate.
-        basis: (n_offsets, n_coef) basis applied to every type, or None (FIR, identity).
+        basis: (n_offsets, n_coef) basis applied to every type; or a list with one basis per
+            event type, in the order of ``event_types``, each with a row per offset of that
+            type's window; or None (FIR, identity).
         A: (R, q, q); b: (R, q); yy: (R,) sum of y^2 over valid samples.
         yy_in_window, n_in_window: (R,) over valid samples inside any event window (the rows
             the fit without an intercept uses, as the dense code).
         counts: (R, n_types, n_offsets) valid samples where each FIR column is non-zero
             (the count that ``min_events`` is compared with); kept at FIR resolution after a
-            basis is applied.
+            basis is applied; 0 at the offsets outside a type's window.
         n_events: (R, n_types) events placed; n_unmatched: (R,) events with no data sample within
             half a sample (skipped); n_unknown_type: (R,) events whose type is not in
             ``event_types`` (skipped).
+        in_window: None when every type uses every offset (one window); otherwise an
+            (n_types, n_offsets) boolean array, True at the offsets of each type's window.
     """
 
     keys: list
@@ -283,6 +292,7 @@ class TemplateStatistics:
     n_events: np.ndarray
     n_unmatched: np.ndarray
     n_unknown_type: np.ndarray
+    in_window: Optional[np.ndarray] = None
 
     @property
     def n_types(self) -> int:
@@ -290,7 +300,50 @@ class TemplateStatistics:
 
     @property
     def n_coef(self) -> int:
-        return len(self.offsets) if self.basis is None else self.basis.shape[1]
+        """Columns per event type: offsets, or basis functions. Where the types differ in
+        their number of columns (a window or a basis per event type), the largest number of
+        a type; ``col_type`` gives the columns of each type."""
+        if self.basis is None:
+            if self.in_window is None:
+                return len(self.offsets)
+            return int(self.in_window.sum(axis=1).max()) if self.n_types else 0
+        if isinstance(self.basis, list):
+            return max((B.shape[1] for B in self.basis), default=0)
+        return self.basis.shape[1]
+
+    @property
+    def columns(self) -> np.ndarray:
+        """(n FIR columns,) position of every FIR column in the (n_types, n_offsets) grid of
+        ``counts``, flattened: all of them with one window, those of each type's window
+        otherwise."""
+        E, L = self.n_types, len(self.offsets)
+        if self.in_window is None:
+            return np.arange(E * L)
+        return np.flatnonzero(self.in_window.ravel())
+
+    @property
+    def col_type(self) -> np.ndarray:
+        """(n coefficient columns,) index into ``event_types`` of every column but the
+        constant."""
+        if self.basis is None and self.in_window is not None:
+            return self.columns // len(self.offsets)
+        if isinstance(self.basis, list):
+            return np.repeat(np.arange(self.n_types), [B.shape[1] for B in self.basis])
+        return np.repeat(np.arange(self.n_types), self.n_coef)
+
+    def type_offsets(self, e: int) -> np.ndarray:
+        """Offsets in samples of the window of event type number ``e``."""
+        if self.in_window is None:
+            return self.offsets
+        return self.offsets[self.in_window[e]]
+
+    def type_bases(self) -> Optional[list]:
+        """The basis of every event type, or None without a basis."""
+        if self.basis is None:
+            return None
+        if isinstance(self.basis, list):
+            return list(self.basis)
+        return [self.basis] * self.n_types
 
     @property
     def n_valid(self) -> np.ndarray:
@@ -302,10 +355,11 @@ class TemplateStatistics:
         return pd.MultiIndex.from_tuples(self.keys, names=self.id_names)
 
     def transform(self) -> np.ndarray:
-        """(n_types * n_offsets + 1, q) map from coefficients to FIR columns plus constant."""
-        L = len(self.offsets)
-        B = np.eye(L) if self.basis is None else self.basis
-        T = linalg.block_diag(*([B] * self.n_types), np.ones((1, 1)))
+        """(n FIR columns + 1, q) map from coefficients to FIR columns plus constant."""
+        bases = self.type_bases()
+        if bases is None:
+            bases = [np.eye(len(self.type_offsets(e))) for e in range(self.n_types)]
+        T = linalg.block_diag(*bases, np.ones((1, 1)))
         return T
 
     def project(self, basis: np.ndarray) -> "TemplateStatistics":
@@ -315,6 +369,11 @@ class TemplateStatistics:
         """
         if self.basis is not None:
             raise ValueError("Statistics already have a basis")
+        if self.in_window is not None:
+            raise ValueError(
+                "Statistics with a window per event type take their bases at accumulation "
+                "(template_statistics(..., basis={event type: basis}))"
+            )
         basis = np.asarray(basis, dtype=float)
         if basis.shape[0] != len(self.offsets):
             raise ValueError(f"basis has {basis.shape[0]} rows for {len(self.offsets)} offsets")
@@ -344,14 +403,89 @@ def _replace(s: TemplateStatistics, **kw) -> TemplateStatistics:
     return TemplateStatistics(**d)
 
 
+def _window_grid(window, event_types: list, fs: float) -> tuple:
+    """The offsets of the statistics and the offsets of each event type's window.
+
+    Args:
+        window: ``(start, end)`` in seconds for every type, or a mapping of one such pair per
+            event type.
+        event_types: the event types of the statistics.
+        fs: sampling rate.
+
+    Returns:
+        ``(offsets, in_window)``: the offsets in samples, ``arange(round(start * fs),
+        round(end * fs))`` of the one window, or from the earliest start to the latest end of
+        the windows of the types; and None when every type has the same window, otherwise an
+        (n_types, n_offsets) boolean array, True at the offsets of each type's window.
+
+    Raises:
+        ValueError: if a type has no window in the mapping, or a window of the mapping has no
+            offset.
+    """
+    if not isinstance(window, Mapping):
+        return np.arange(*np.round(np.array(window) * fs).astype(int)), None
+    missing = [e for e in event_types if e not in window]
+    if missing:
+        raise ValueError(f"No window for the event types {missing}")
+    if not event_types:
+        return np.zeros(0, dtype=int), None
+    bounds = np.array(
+        [np.round(np.asarray(window[e], dtype=float) * fs).astype(int) for e in event_types]
+    ).reshape(-1, 2)
+    empty = [e for e, (lo, hi) in zip(event_types, bounds) if hi <= lo]
+    if empty:
+        raise ValueError(
+            f"The windows of the event types {empty} hold no sample offset at {fs:g} Hz"
+        )
+    if (bounds == bounds[0]).all():
+        return np.arange(*bounds[0]), None
+    offsets = np.arange(bounds[:, 0].min(), bounds[:, 1].max())
+    in_window = (offsets[None, :] >= bounds[:, :1]) & (offsets[None, :] < bounds[:, 1:])
+    return offsets, in_window
+
+
+def _bases(basis, event_types: list, offsets: np.ndarray, in_window) -> tuple:
+    """``basis`` as stored in the statistics, and the matrix that maps FIR columns to it.
+
+    Returns ``(basis, Tb)``: ``basis`` as one array or a list of one array per event type,
+    and ``Tb`` the sparse (n FIR columns, n coefficient columns) block-diagonal map; or
+    ``(None, None)`` without a basis.
+    """
+    if basis is None:
+        return None, None
+    E = len(event_types)
+    if isinstance(basis, Mapping):
+        missing = [e for e in event_types if e not in basis]
+        if missing:
+            raise ValueError(f"No basis for the event types {missing}")
+        blocks = [np.asarray(basis[e], dtype=float) for e in event_types]
+        for e, B in zip(event_types, blocks):
+            n = int(in_window[event_types.index(e)].sum()) if in_window is not None else offsets.size
+            if B.ndim != 2 or B.shape[0] != n:
+                raise ValueError(f"basis of {e!r} has shape {B.shape} for {n} offsets")
+        stored = blocks
+    else:
+        if in_window is not None:
+            raise ValueError(
+                "With a window per event type, give the basis as a dict with one array per "
+                "event type, each with a row per offset of that type's window"
+            )
+        stored = np.asarray(basis, dtype=float)
+        if stored.shape[0] != offsets.size:
+            raise ValueError(f"basis has {stored.shape[0]} rows for {offsets.size} offsets")
+        blocks = [stored] * E
+    Tb = sparse.block_diag([sparse.csr_matrix(B) for B in blocks], format="csr") if E else None
+    return stored, Tb
+
+
 def template_statistics(
     data: pd.DataFrame | pd.Series,
     events: pd.DataFrame,
-    window: tuple[float, float],
+    window,
     event_scales: Optional[pd.Series] = None,
     valid: Optional[pd.Series] = None,
     event_types: Optional[Iterable] = None,
-    basis: Optional[np.ndarray] = None,
+    basis=None,
     chunk_size: Optional[int] = 1 << 16,
     progress=None,
 ) -> TemplateStatistics:
@@ -362,7 +496,11 @@ def template_statistics(
             are excluded.
         events: indexed by recording levels + onset, with ``event_id``.
         window: (start, end) of the FIR window in seconds; offsets are
-            ``arange(round(start * fs), round(end * fs))`` samples, as in the dense code.
+            ``arange(round(start * fs), round(end * fs))`` samples, as in the dense code. Or a
+            dict with one such pair per event type: each type's template then has the offsets
+            of its own window, and the statistics hold only those columns (``in_window``).
+            Every event type of the statistics needs a window. A dict whose windows are all
+            the same gives the statistics of that one window.
         event_scales: optional weight per event (same index as ``events``); an event's
             regressors are multiplied by its weight. Events of the same type on the same sample
             add up.
@@ -371,7 +509,9 @@ def template_statistics(
         event_types: event types to model (default: all in ``events``, sorted). Events of other
             types are skipped and counted.
         basis: optional (n_offsets, n_coef) basis applied per chunk (same result as
-            ``.project(basis)`` on FIR statistics, with q^2 instead of p^2 memory).
+            ``.project(basis)`` on FIR statistics, with q^2 instead of p^2 memory); or a dict
+            with one basis per event type, each with a row per offset of that type's window
+            (needed with a window per event type).
         chunk_size: samples per accumulation chunk (None: whole recording at once). Memory per
             chunk is O(events in chunk x offsets) for the sparse design plus ``chunk_size`` floats.
         progress: optional ``progress(done, total, key)``, called after each recording with
@@ -383,23 +523,27 @@ def template_statistics(
     if isinstance(data, pd.Series):
         data = data.to_frame()
     fs = float(data.attrs["fs"])
-    offsets = np.arange(*np.round(np.array(window) * fs).astype(int))
-    L = offsets.size
     if event_types is None:
         event_types = sorted(pd.unique(events["event_id"].dropna()))
     event_types = list(event_types)
     E = len(event_types)
+    offsets, in_window = _window_grid(window, event_types, fs)
+    L = offsets.size
     code_of = {e: i for i, e in enumerate(event_types)}
-    if basis is not None:
-        basis = np.asarray(basis, dtype=float)
-        if basis.shape[0] != L:
-            raise ValueError(f"basis has {basis.shape[0]} rows for {L} offsets")
-        K = basis.shape[1]
-        Tb = sparse.block_diag([sparse.csr_matrix(basis)] * E, format="csr")
+    if in_window is None:
+        # every type has every offset: FIR column = type * L + offset
+        colmap = None
+        P = E * L
     else:
-        K = L
-        Tb = None
-    q = E * K + 1
+        # only the offsets of each type's window: FIR column number of each (type, offset)
+        flat = in_window.ravel()
+        P = int(flat.sum())
+        colmap = np.full(E * L, -1, dtype=np.int64)
+        colmap[flat] = np.arange(P)
+    basis, Tb = _bases(basis, event_types, offsets, in_window)
+    n_coef_cols = P if basis is None else (Tb.shape[1] if Tb is not None else 0)
+    q = n_coef_cols + 1
+    lo_off, hi_off = (int(offsets[0]), int(offsets[-1])) if L else (0, -1)
     if event_scales is not None:
         w_all = np.asarray(event_scales, dtype=float)
         if not np.isfinite(w_all).all():
@@ -436,10 +580,10 @@ def template_statistics(
         s, codes, w = s[order], codes[order], w[order]
         nev = np.bincount(codes, minlength=E)
 
-        Aff = np.zeros((E * K, E * K))
-        afc = np.zeros(E * K)
-        bf = np.zeros(E * K)
-        cnt = np.zeros(E * L, dtype=np.int64)
+        Aff = np.zeros((q - 1, q - 1))
+        afc = np.zeros(q - 1)
+        bf = np.zeros(q - 1)
+        cnt = np.zeros(P, dtype=np.int64)
         n_ok = 0
         sy = 0.0
         yy = 0.0
@@ -457,13 +601,17 @@ def template_statistics(
             n_ok += int(okc.sum())
             sy += float(yc.sum())
             yy += float(yc @ yc)
-            i0, i1 = np.searchsorted(s, [c0 - offsets[-1], c1 - offsets[0]], side="left")
+            i0, i1 = np.searchsorted(s, [c0 - hi_off, c1 - lo_off], side="left")
             if i1 <= i0:
                 continue
             rows = (s[i0:i1, None] + offsets[None, :] - c0).ravel()
             cols = (codes[i0:i1, None] * L + col_base[None, :]).ravel()
             vals = np.repeat(w[i0:i1], L)
             inside = (rows >= 0) & (rows < m)
+            if colmap is not None:
+                # leave out the offsets outside each event's own window
+                cols = colmap[cols]
+                inside &= cols >= 0
             rows, cols, vals = rows[inside], cols[inside], vals[inside]
             inside_ok = okc[rows]
             in_win = np.zeros(m, dtype=bool)
@@ -471,11 +619,11 @@ def template_statistics(
             n_in += int(in_win.sum())
             yy_in += float(yc[in_win] @ yc[in_win])
             X = sparse.csr_matrix(
-                (vals[inside_ok], (rows[inside_ok], cols[inside_ok])), shape=(m, E * L)
+                (vals[inside_ok], (rows[inside_ok], cols[inside_ok])), shape=(m, P)
             )
             X.sum_duplicates()
             X.eliminate_zeros()
-            cnt += np.bincount(X.indices, minlength=E * L)
+            cnt += np.bincount(X.indices, minlength=P)
             if Tb is not None:
                 X = (X @ Tb).tocsr()
             Aff += (X.T @ X).toarray()
@@ -492,6 +640,11 @@ def template_statistics(
         yys.append(yy)
         yyis.append(yy_in)
         nis.append(n_in)
+        if colmap is not None:
+            # counts on the (type, offset) grid, 0 outside each type's window
+            full = np.zeros(E * L, dtype=np.int64)
+            full[flat] = cnt
+            cnt = full
         cnts.append(cnt.reshape(E, L))
         nevs.append(nev)
         nunk.append(n_unknown)
@@ -513,6 +666,7 @@ def template_statistics(
         n_events=np.array(nevs, dtype=np.int64).reshape(len(keys), E),
         n_unmatched=np.array(nun, dtype=np.int64),
         n_unknown_type=np.array(nunk, dtype=np.int64),
+        in_window=in_window,
     )
 
 
@@ -601,10 +755,15 @@ def solve_templates(
         TemplateSolution.
     """
     groups, by_names = _group_labels(stats, by)
-    E, K, L = stats.n_types, stats.n_coef, len(stats.offsets)
-    nf = E * K
+    E, L = stats.n_types, len(stats.offsets)
+    col_type = stats.col_type
+    nf = col_type.size
+    # the number of every column within its type, and the offset of every FIR column
+    within = np.arange(nf) - np.searchsorted(col_type, col_type, side="left")
+    fir_offset = stats.columns % L if L else np.zeros(0, dtype=int)
     off_s = stats.offsets / stats.fs
     B = stats.basis
+    bases = stats.type_bases()
     tpl_parts, coef = {}, {}
     rss, n_obs = {}, {}
     intercepts = np.full(len(stats.keys), np.nan)
@@ -630,12 +789,12 @@ def solve_templates(
                 bg += b[:-1]
                 yy += stats.yy_in_window[i]
                 nn += int(stats.n_in_window[i])
-        cnt = stats.counts[members].sum(axis=0)  # (E, L)
+        cnt = stats.counts[members].sum(axis=0)  # (E, L), 0 outside a type's window
         if B is None:
-            keep_col = (cnt > min_events).ravel()
+            keep_col = (cnt > min_events).ravel()[stats.columns]
         else:
             keep_type = (cnt > min_events).any(axis=1)
-            keep_col = np.repeat(keep_type, K)
+            keep_col = keep_type[col_type]
         idx = np.flatnonzero(keep_col)
         x = np.zeros(nf)
         x[idx] = _psd_solve(Ag[np.ix_(idx, idx)], bg[idx], rcond)
@@ -646,27 +805,28 @@ def solve_templates(
                 n = stats.A[i, -1, -1]
                 if n > 0:
                     intercepts[i] = (stats.b[i, -1] - stats.A[i, -1, :-1] @ x) / n
-        X = x.reshape(E, K)
         coef[gk] = pd.Series(
             x[idx],
             index=pd.MultiIndex.from_arrays(
-                [np.array(stats.event_types, dtype=object)[idx // K], idx % K], names=("event", "coef")
+                [np.array(stats.event_types, dtype=object)[col_type[idx]], within[idx]],
+                names=("event", "coef"),
             ),
             name="coef",
         )
         rows = []
         for e in range(E):
+            own = np.flatnonzero(col_type == e)
             if B is None:
-                cols = np.flatnonzero(keep_col[e * K:(e + 1) * K])
+                cols = own[keep_col[own]]
                 if cols.size == 0:
                     continue
-                vals = X[e, cols]
-                offs = off_s[cols]
+                vals = x[cols]
+                offs = off_s[fir_offset[cols]]
             else:
-                if not keep_col[e * K]:
+                if own.size == 0 or not keep_col[own[0]]:
                     continue
-                vals = B @ X[e]
-                offs = off_s
+                vals = bases[e] @ x[own]
+                offs = stats.type_offsets(e) / stats.fs
             rows.append(
                 pd.Series(
                     vals,

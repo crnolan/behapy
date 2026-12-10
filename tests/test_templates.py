@@ -1247,6 +1247,235 @@ class ShrinkTests(unittest.TestCase):
         self.assertIsNone(_group(self.data, self.events, ("subject",)).group_templates)
 
 
+# A window per event type: that of type a starts before the onset, that
+# of type b after it; both hold the whole response of their type.
+WINDOWS = {"a": (-0.5, 3.5), "b": (0.0, 3.0)}
+
+
+def _dense_templates(data, events, windows):
+    """Templates of all recordings pooled, by dense least squares.
+
+    The design has a column per event type and offset of the window of
+    that type, and a constant per recording.
+    """
+    recordings = list(dict.fromkeys(_recording(data.index)))
+    columns = [
+        (name, offset)
+        for name in sorted(windows)
+        for offset in range(*np.round(np.array(windows[name]) * FS).astype(int))
+    ]
+    blocks, ys = [], []
+    for r, recording in enumerate(recordings):
+        y = data.xs(recording, level=list(LEVELS)).iloc[:, 0].to_numpy()
+        ev = events.xs(recording, level=list(LEVELS))
+        samples = np.rint(ev.index.get_level_values("onset").total_seconds().to_numpy() * FS).astype(int)
+        ids = ev.index.get_level_values("event_id")
+        X = np.zeros((y.size, len(columns) + len(recordings)))
+        for j, (name, offset) in enumerate(columns):
+            at = samples[ids == name] + offset
+            at = at[(at >= 0) & (at < y.size)]
+            np.add.at(X[:, j], at, 1.0)
+        X[:, len(columns) + r] = 1.0
+        blocks.append(X)
+        ys.append(y)
+    beta = np.linalg.lstsq(np.vstack(blocks), np.concatenate(ys), rcond=None)[0]
+    index = pd.MultiIndex.from_tuples(
+        [(name, offset / FS) for name, offset in columns], names=("event_id", "offset")
+    )
+    return pd.Series(beta[: len(columns)], index=index, name="template").sort_index()
+
+
+class WindowPerTypeTests(unittest.TestCase):
+    """build_templates and two_level_fit with a window per event type."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data, cls.events, cls.amp = _synthetic(
+            gains={"s1": 1.0, "s2": 2.0}, baselines=[0.0, 1.0, -2.0, 5.0], amp_sd=0.4
+        )
+        cls.noisy = _noisy(cls.data)
+
+    def test_one_window_in_a_dict_is_that_window(self):
+        same = {"a": WINDOW, "b": WINDOW}
+        basis = templates.bspline_basis(OFFSETS, 8)
+        cases = [
+            ("all", {}),
+            ("recording", {}),
+            (Group(("subject",)), {"intercept": False}),
+            ("all", {"basis": basis}),
+            ("recording", {"basis": {"a": basis, "b": basis}}),
+            (Shrink(penalty=30.0), {}),
+            (Shrink(levels=(), penalty="cv", block_s=60.0, folds=3), {}),
+        ]
+        for pooling, kwargs in cases:
+            with self.subTest(pooling=pooling, kwargs=sorted(kwargs)):
+                one_basis = kwargs.get("basis")
+                if isinstance(one_basis, dict):
+                    one = dict(kwargs, basis=one_basis["a"])
+                else:
+                    one = kwargs
+                want = build_templates(self.noisy, self.events, WINDOW, fs=FS, pooling=pooling, **one)
+                got = build_templates(self.noisy, self.events, same, fs=FS, pooling=pooling, **kwargs)
+                pd.testing.assert_series_equal(got.templates, want.templates, check_exact=True)
+                pd.testing.assert_series_equal(got.intercepts, want.intercepts, check_exact=True)
+                self.assertEqual(got.window, {"a": WINDOW, "b": WINDOW})
+                self.assertEqual(got.windows, want.windows)
+                for g, w in zip(got.group_templates or (), want.group_templates or ()):
+                    pd.testing.assert_series_equal(g, w, check_exact=True)
+
+    def test_is_the_dense_least_squares(self):
+        fit = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling="all", min_events=0)
+        want = _dense_templates(self.noisy, self.events, WINDOWS)
+        self.assertTrue(fit.templates.index.equals(want.index))
+        np.testing.assert_allclose(fit.templates.to_numpy(), want.to_numpy(), rtol=1e-9, atol=1e-9)
+
+    def test_the_offsets_of_each_type(self):
+        fit = build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="recording", weights=self.amp)
+        self.assertEqual(fit.window, WINDOWS)
+        self.assertEqual(fit.windows, WINDOWS)
+        self.assertEqual(fit.event_types, ["a", "b"])
+        for name, (start, end) in WINDOWS.items():
+            of_type = fit.templates.xs(name, level="event_id")
+            for recording in RECORDINGS:
+                offsets = of_type.xs(recording, level=list(LEVELS)).index
+                np.testing.assert_array_equal(offsets, np.arange(round(start * FS), round(end * FS)) / FS)
+                # the data hold the kernel of the type times the gain of
+                # the subject, at the offsets OFFSETS
+                gain = 2.0 if recording[0] == "s2" else 1.0
+                samples = np.rint(offsets.to_numpy() * FS)
+                np.testing.assert_allclose(
+                    of_type.xs(recording, level=list(LEVELS)).to_numpy(),
+                    np.where(np.isin(samples, OFFSETS), _kernel(samples, name, gain), 0.0),
+                    atol=1e-8,
+                )
+        # one window: every type the same
+        fit = build_templates(self.data, self.events, WINDOW, fs=FS, pooling="all")
+        self.assertEqual(fit.window, WINDOW)
+        self.assertEqual(fit.windows, {"a": WINDOW, "b": WINDOW})
+
+    def test_the_statistics_hold_the_columns_of_each_window(self):
+        data, events = _solver_form(self.noisy, self.events)
+        stats = TS.template_statistics(data, events, WINDOWS)
+        np.testing.assert_array_equal(stats.offsets, np.arange(-5, 35))
+        self.assertEqual(stats.in_window.shape, (2, 40))
+        np.testing.assert_array_equal(stats.in_window.sum(axis=1), [40, 30])
+        np.testing.assert_array_equal(stats.col_type, np.repeat([0, 1], [40, 30]))
+        self.assertEqual(stats.A.shape[1:], (71, 71))
+        # nothing is counted outside the window of a type
+        self.assertTrue((stats.counts[:, 1, :5] == 0).all())
+        self.assertTrue((stats.counts[:, 1, 5:] > 0).any())
+        np.testing.assert_array_equal(stats.type_offsets(1), np.arange(0, 30))
+        self.assertEqual(stats.transform().shape, (71, 71))
+        with self.assertRaisesRegex(ValueError, "window per event type"):
+            stats.project(templates.bspline_basis(stats.offsets, 6))
+        # the statistics of one window, as before
+        one = TS.template_statistics(data, events, {"a": WINDOW, "b": WINDOW})
+        self.assertIsNone(one.in_window)
+        np.testing.assert_array_equal(one.A, TS.template_statistics(data, events, WINDOW).A)
+
+    def test_types_without_a_window(self):
+        with self.assertLogs("behapy.templates", "WARNING") as logs:
+            fit = build_templates(self.data, self.events, {"a": WINDOWS["a"]}, fs=FS, pooling="all")
+        self.assertIn("['b']", "".join(logs.output))
+        self.assertEqual(fit.event_types, ["a"])
+        self.assertEqual(fit.window, {"a": WINDOWS["a"]})
+        self.assertEqual(set(fit.templates.index.get_level_values("event_id")), {"a"})
+        # as event_types=["a"] with the window of a
+        want = build_templates(self.data, self.events, WINDOWS["a"], fs=FS, pooling="all", event_types=["a"])
+        pd.testing.assert_series_equal(fit.templates, want.templates, check_exact=True)
+        # a window for a type without events is not used
+        with_c = dict(WINDOWS, c=(0.0, 1.0))
+        fit = build_templates(self.data, self.events, with_c, fs=FS, pooling="all")
+        self.assertEqual(fit.event_types, ["a", "b"])
+        self.assertEqual(fit.window, WINDOWS)
+        # a type to fit needs a window
+        with self.assertRaisesRegex(ValueError, r"\['b'\].*no window"):
+            build_templates(self.data, self.events, {"a": WINDOWS["a"]}, fs=FS, pooling="all", event_types=["a", "b"])
+        # level 2 gives the events of a type without a template no scale
+        both = two_level_fit(self.data, self.events, {"a": WINDOWS["a"]}, fs=FS, pooling="all")
+        ids = both.scales.index.get_level_values("event_id")
+        self.assertTrue((both.scales.loc[ids == "b", "status"] == "no_template").all())
+        self.assertTrue((both.scales.loc[ids == "a", "status"] == "ok").all())
+
+    def test_windows_that_do_not_fit(self):
+        for window, message in (
+            ({"a": (1.0, 0.0), "b": WINDOW}, "start < end"),
+            ({"a": (0.0,), "b": WINDOW}, "start, end"),
+            ({"a": "x", "b": WINDOW}, "start, end"),
+            ({"a": (0.0, float("inf")), "b": WINDOW}, "start < end"),
+            # less than half a sample: no offset at 10 Hz
+            ({"a": (0.0, 0.04), "b": WINDOW}, "no sample offset"),
+        ):
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, message):
+                build_templates(self.data, self.events, window, fs=FS, pooling="all")
+
+    def test_a_basis_per_type(self):
+        offsets = {name: np.arange(*np.round(np.array(w) * FS).astype(int)) for name, w in WINDOWS.items()}
+        # the identity is the free fit
+        identity = {name: np.eye(o.size) for name, o in offsets.items()}
+        free = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling="recording", min_events=0)
+        fit = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling="recording", min_events=0, basis=identity)
+        self.assertTrue(fit.templates.index.equals(free.templates.index))
+        np.testing.assert_allclose(fit.templates.to_numpy(), free.templates.to_numpy(), rtol=1e-8, atol=1e-10)
+        # smooth bases: the noiseless kernels are near the span
+        smooth = {name: templates.bspline_basis(o, 12) for name, o in offsets.items()}
+        fit = build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis=smooth)
+        self.assertEqual(fit.templates.groupby("event_id").size().to_dict(), {"a": 40, "b": 30})
+        # one array for every type does not fit a window per type
+        with self.assertRaisesRegex(ValueError, "dict with one array per event type"):
+            build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis=smooth["a"])
+        # the bases may differ in their number of functions
+        fewer = dict(smooth, b=templates.bspline_basis(offsets["b"], 6))
+        fit = build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis=fewer)
+        self.assertEqual(fit.templates.groupby("event_id").size().to_dict(), {"a": 40, "b": 30})
+        np.testing.assert_allclose(
+            fit.templates.xs("b", level="event_id").to_numpy(),
+            fewer["b"] @ np.linalg.lstsq(fewer["b"], fit.templates.xs("b", level="event_id").to_numpy(), rcond=None)[0],
+            atol=1e-10,
+        )
+        with self.assertRaisesRegex(ValueError, "for 30 offsets"):
+            build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis={"a": smooth["a"], "b": smooth["a"]})
+        with self.assertRaisesRegex(ValueError, r"No basis for the event types \['b'\]"):
+            build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis={"a": smooth["a"]})
+
+    def test_shrink(self):
+        free = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling="recording", min_events=0)
+        pooled = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling="all", min_events=0)
+        loose = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling=Shrink(levels=(), penalty=0.0))
+        self.assertTrue(loose.templates.index.equals(free.templates.index))
+        np.testing.assert_allclose(loose.templates.to_numpy(), free.templates.to_numpy(), atol=1e-8)
+        tied = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling=Shrink(levels=(), penalty=np.inf))
+        root = tied.group_templates[-1]
+        self.assertTrue(root.index.equals(pooled.templates.index))
+        np.testing.assert_allclose(root.to_numpy(), pooled.templates.to_numpy(), atol=1e-6)
+        # the penalties chosen by cross-validation; every level has the
+        # offsets of each type's window
+        cv = build_templates(
+            self.noisy, self.events, WINDOWS, fs=FS, pooling=Shrink(penalty="cv", block_s=60.0, folds=3)
+        )
+        self.assertEqual(cv.window, WINDOWS)
+        self.assertEqual(len(cv.penalties), 2)
+        for series in (cv.templates, *cv.group_templates):
+            offsets = series.index.to_frame(index=False).groupby("event_id")["offset"]
+            self.assertEqual(offsets.nunique().to_dict(), {"a": 40, "b": 30})
+            self.assertEqual(offsets.min().to_dict(), {"a": -0.5, "b": 0.0})
+
+    def test_two_level_fit(self):
+        both = two_level_fit(self.data, self.events, WINDOWS, fs=FS, pooling=Group(("subject",)), weights=self.amp)
+        self.assertEqual(both.fit.window, WINDOWS)
+        # the data hold the kernels times the amplitudes, within the windows
+        np.testing.assert_allclose(both.scales["scale"].to_numpy(), self.amp.to_numpy(), rtol=1e-6, atol=1e-6)
+        scales = fit_event_scales(self.data, self.events, both.fit, fs=FS)
+        pd.testing.assert_frame_equal(both.scales, scales, check_exact=True)
+
+    def test_events_without_any(self):
+        no_events = self.events.iloc[:0]
+        fit = build_templates(self.data, no_events, WINDOWS, fs=FS, pooling="all")
+        self.assertEqual(len(fit.templates), 0)
+        self.assertEqual(fit.event_types, [])
+        self.assertEqual(fit.window, {})
+
+
 class TwoLevelFitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

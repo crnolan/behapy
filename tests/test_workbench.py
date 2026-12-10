@@ -632,6 +632,11 @@ RECIPES = {
     ),
     "erts_z": ErtRecipe("sig", (-1.0, 2.0), method="z", baseline_window=(-1.0, 0.0),
                         quantity="z", events=EVENTS),
+    # a window per type with one baseline for every type
+    "erts_per_type_one_baseline": ErtRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="z",
+        baseline_window=(-0.5, 0.0), events=EVENTS,
+    ),
     "group_bspline": TemplateRecipe(
         "sig", (-1.0, 2.0), pooling=Group(("subject",)), basis=("bspline", 8),
         min_events=1, non_negative=False, events=EVENTS,
@@ -647,6 +652,16 @@ RECIPES = {
     "shrink_cv": TemplateRecipe(
         "sig", (-1.0, 2.0), pooling=Shrink(levels=(), block_s=60.0, folds=3),
         quantity="z", events=EventsRecipe(STEPS[:2]),
+    ),
+    # a window per type, with a basis evaluated on each; the types
+    # without a window are left out
+    "templates_per_type": TemplateRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5), "NOREWmag": (0.0, 1.0)},
+        pooling="all", basis=("bspline", 5), min_events=1, events=EVENTS,
+    ),
+    "shrink_per_type": TemplateRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)},
+        pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0), events=EVENTS,
     ),
 }
 
@@ -764,6 +779,25 @@ class RecipeTests(unittest.TestCase):
         self.assertFalse(fit.non_negative)
         for name, table in recipe.tables(fit).items():
             pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+        # a window per type, with the basis of each
+        recipe = RECIPES["templates_per_type"]
+        windows = {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5), "NOREWmag": (0.0, 1.0)}
+        fit = recipe.run(self.pre)
+        expected = two_level_fit(
+            data, events, windows, fs=FS, pooling="all", min_events=1,
+            basis={
+                "REWmag": bspline_basis(np.arange(-10, 20), 5),
+                "pel": bspline_basis(np.arange(-5, 15), 5),
+                "NOREWmag": bspline_basis(np.arange(0, 10), 5),
+            },
+        )
+        self.assertEqual(fit.fit.window, windows)
+        self.assertEqual(fit.fit.event_types, ["NOREWmag", "REWmag", "pel"])
+        for name, table in recipe.tables(fit).items():
+            pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+        offsets = fit.fit.templates.index.to_frame(index=False).groupby("event_id")["offset"]
+        self.assertEqual(offsets.min().to_dict(), {"NOREWmag": 0.0, "REWmag": -1.0, "pel": -0.5})
+        self.assertEqual(offsets.nunique().to_dict(), {"NOREWmag": 10, "REWmag": 30, "pel": 20})
 
     def test_the_scripts_give_the_tables_to_the_last_bit(self):
         with tempfile.TemporaryDirectory() as folder:

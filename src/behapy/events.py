@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, Iterable, Literal, Tuple
+from typing import Dict, Iterable, Literal, Mapping, Tuple
 
 import numpy as np
 import pandas as pd
@@ -441,9 +441,9 @@ def fixed_window_erts(
 def per_event_erts(
     data: pd.DataFrame,
     events: pd.DataFrame,
-    window: Dict[str, Tuple[float, float]],
+    window: Dict[str, Tuple[float, float]] | Tuple[float, float],
     method: Literal["baseline", "z"] | None = None,
-    baseline_window: Dict[str, Tuple[float, float]] | None = None,
+    baseline_window: Dict[str, Tuple[float, float]] | Tuple[float, float] | None = None,
     *,
     fs: float,
 ) -> pd.DataFrame:
@@ -460,11 +460,12 @@ def per_event_erts(
             by ``onset`` as Timedelta and ``event_id`` (see
             ``check_events``).
         window: ``(start, end)`` of a trace for each event type, relative
-            to the matched sample, in seconds.
+            to the matched sample, in seconds; or one ``(start, end)``
+            for every type.
         method: As in ``fixed_window_erts``.
         baseline_window: ``(start, end)`` for each event type, relative
-            to the matched sample, in seconds. It is needed with
-            ``method``.
+            to the matched sample, in seconds; or one ``(start, end)``
+            for every type. It is needed with ``method``.
         fs: The sampling rate of ``data`` in Hz. It has no default, and
             ``data.attrs`` is not read.
 
@@ -477,8 +478,8 @@ def per_event_erts(
 
     Raises:
         ValueError: If ``events`` is not an events frame, or ``method``
-            and ``baseline_window`` are given and an event type with a
-            window has no baseline window.
+            and a dict ``baseline_window`` are given and an event type
+            with a window has no baseline window.
         TypeError: If ``fs`` is not given.
     """
     fs = _checked_fs(fs)
@@ -487,16 +488,21 @@ def per_event_erts(
     parts = []
     for event in event_ids.unique():
         ev = events.loc[event_ids == event]
-        if event not in window:
+        if isinstance(window, Mapping) and event not in window:
             logger.warning(f"Missing window for event {event}, skipping")
             continue
+        event_window = window[event] if isinstance(window, Mapping) else window
         options = {}
         if method is not None and baseline_window is not None:
-            if event not in baseline_window:
-                raise ValueError(
-                    f"Event {event} not found in baseline_window dictionary, must provide a baseline_window for each event"
-                )
-            options = {"method": method, "baseline_window": baseline_window[event]}
+            if isinstance(baseline_window, Mapping):
+                if event not in baseline_window:
+                    raise ValueError(
+                        f"Event {event} not found in baseline_window dictionary, must provide a baseline_window for each event"
+                    )
+                event_baseline = baseline_window[event]
+            else:
+                event_baseline = baseline_window
+            options = {"method": method, "baseline_window": event_baseline}
         if not (_matching_samples(data, ev, fs) >= 0).any():
             logger.warning(
                 f"None of the {len(ev)} events of type {event} has a data sample "
@@ -504,7 +510,7 @@ def per_event_erts(
                 "skipping the type"
             )
             continue
-        parts.append(fixed_window_erts(data, ev, window=window[event], fs=fs, **options))
+        parts.append(fixed_window_erts(data, ev, window=event_window, fs=fs, **options))
     if not parts:
         return _empty_erts(data, *_levels(events))
     return pd.concat(parts).sort_index()
@@ -544,12 +550,15 @@ def extract_erts(
             ``check_events``).
         window: ``(start, end)`` of a trace relative to the matched
             sample, in seconds; or one such pair per event type, in a
-            dict keyed by ``event_id``.
+            dict keyed by ``event_id``. With a dict, the events of a type
+            without a window get no trace, and a warning names the type.
         method: None, ``"baseline"`` or ``"z"``, as in
             ``fixed_window_erts``.
-        baseline_window: ``(start, end)`` in seconds, or one pair per
-            event type when ``window`` is a dict. It is needed with
-            ``method``.
+        baseline_window: ``(start, end)`` in seconds for every type, or
+            one pair per event type in a dict keyed by ``event_id``;
+            either goes with either form of ``window``. It is needed
+            with ``method``, and with a dict, for every type that has a
+            window.
         progress: None, or a function called as ``progress(done,
             total, recording)`` after each recording: ``done`` recordings
             of ``total``, and ``recording`` the tuple of the values of its
@@ -597,7 +606,7 @@ def extract_erts(
     event_names = [name for name in events.index.names if name not in id_names]
 
     def traces(d, ev):
-        if isinstance(window, dict):
+        if isinstance(window, Mapping) or isinstance(baseline_window, Mapping):
             return per_event_erts(
                 d, ev, window=window, method=method, baseline_window=baseline_window, fs=fs
             )

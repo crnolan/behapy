@@ -293,6 +293,7 @@ preprocess again under a new derivative name.
   `Shrink` without `levels` group by the recording site, subject and
   label. `event_scales` is `weights`, and `intercepts` and `data_fit`
   are gone.
+- `build_templates` and `two_level_fit` take a window per event type, as `extract_erts` does: `window` is one `(start, end)` for every type, or a dict `{event_id: (start, end)}`. The template of each type spans its own window, an event's regressors cover only the offsets of the window of its type, and level 2 places each template over its own window; the statistics hold only those offsets, so a short window costs no more than before. With `event_types` None, a type of the events without a window is left out with a warning; a type in `event_types` needs one. A dict whose windows are all the same gives the fit of that one window to the last bit. `TemplateFit.window` is then the dict, for the types fitted, and `TemplateFit.windows` gives the window of each fitted type whichever form was given. With a window per type, `basis` is a dict with one array per type, each with a row per offset of the window of its type. `extract_erts` and `per_event_erts` take one `baseline_window` with a window per type, and a `baseline_window` per type with one window. The workbench's `TemplateRecipe` takes a window per type and evaluates its basis on the window of each.
 - With `Shrink`, `TemplateFit.group_templates` holds the templates
   towards which those of the recordings are shrunk: those of the groups
   of each grouping level, from the recording upwards, and then the

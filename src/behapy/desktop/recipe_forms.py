@@ -663,7 +663,11 @@ class TemplateForm(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = _form_layout(self)
-        self.window = _line("The window of the templates in seconds from the event", "-1.0, 2.0")
+        self.window = _line(
+            "The window of the templates in seconds from the event, or one per event type: "
+            "'lever: -1, 2; pellet: 0, 5' (a type without a window is left out)",
+            "-1.0, 2.0",
+        )
         self.pooling = QtWidgets.QComboBox()
         for key, text in _POOLINGS.items():
             self.pooling.addItem(text, key)
@@ -756,8 +760,8 @@ class TemplateForm(QtWidgets.QWidget):
 
     def values(self) -> dict:
         window = parse_window(self.window.text())
-        if window is None or isinstance(window, dict):
-            raise ValueError("The templates need one window: '-1, 2'.")
+        if window is None:
+            raise ValueError("The templates need a window: '-1, 2', or 'lever: -1, 2; pellet: 0, 5'.")
         basis = self.basis.currentData()
         types = self.event_types.names()
         if types == ():
