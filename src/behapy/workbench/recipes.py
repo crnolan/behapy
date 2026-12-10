@@ -571,7 +571,9 @@ class ErtRecipe(_Script):
         window: ``(start, end)`` of a trace in seconds, or one such pair
             per event type in a dict.
         method: None, ``"baseline"`` or ``"z"``, as in ``extract_erts``.
-        baseline_window: As in ``extract_erts``; needed with ``method``.
+        baseline_window: As in ``extract_erts``: one pair, or one per
+            event type in a dict, with either form of ``window``; needed
+            with ``method``.
         quantity: ``"dff"`` or ``"z"``: ``Derivative.dff`` or
             ``Derivative.z``.
         mixed_methods: As in ``Derivative.dff``.
@@ -654,7 +656,10 @@ class TemplateRecipe(_Script):
 
     Attributes:
         signal: The signal.
-        window: ``(start, end)`` of the templates in seconds.
+        window: ``(start, end)`` of the templates in seconds, or one
+            such pair per event type in a dict, as in
+            ``build_templates``: a type without a window is left out
+            unless ``event_types`` names it, which is an error.
         pooling: ``"all"``, ``"recording"``, a ``Group`` or a ``Shrink``,
             as in ``build_templates``.
         intercept: As in ``build_templates``.
@@ -662,7 +667,9 @@ class TemplateRecipe(_Script):
             n_basis)``: the basis function of ``BASES`` (``"bspline"``
             or ``"raised_cosine"``) with ``n_basis`` functions, evaluated
             at the sample offsets of the window,
-            ``np.arange(*np.round(np.array(window) * fs).astype(int))``.
+            ``np.arange(*np.round(np.array(window) * fs).astype(int))``;
+            with a window per event type, at those of the window of each
+            type.
         min_events: As in ``build_templates``.
         event_types: As in ``build_templates``; None for all.
         per_event: As in ``two_level_fit``: whether the scale of every
@@ -676,7 +683,7 @@ class TemplateRecipe(_Script):
     """
 
     signal: str
-    window: tuple
+    window: object
     pooling: object = "recording"
     intercept: bool = True
     basis: tuple | None = None
@@ -702,7 +709,7 @@ class TemplateRecipe(_Script):
             basis = (name, int(n_basis))
         _set(
             self,
-            window=_pair(self.window, "window"),
+            window=_window(self.window, "window"),
             basis=basis,
             intercept=bool(self.intercept),
             per_event=bool(self.per_event),
@@ -716,11 +723,18 @@ class TemplateRecipe(_Script):
         return f"Templates and event scales of the {self.quantity} of {self.signal!r}"
 
     def basis_array(self, fs: float):
-        """The basis at the sample offsets of the window, or None."""
+        """The basis at the sample offsets of the window, or None; with a
+        window per event type, a dict of the basis of each type."""
         if self.basis is None:
             return None
         name, n_basis = self.basis
-        return BASES[name](np.arange(*np.round(np.array(self.window) * fs).astype(int)), n_basis)
+
+        def at(window):
+            return BASES[name](np.arange(*np.round(np.array(window) * fs).astype(int)), n_basis)
+
+        if isinstance(self.window, dict):
+            return {event: at(window) for event, window in self.window.items()}
+        return at(self.window)
 
     def run(self, derivative: Derivative, *, progress=None) -> TwoLevelFit:
         """The fit, as ``two_level_fit`` returns it.
@@ -783,7 +797,18 @@ class TemplateRecipe(_Script):
             "",
         ]
         basis = "None"
-        if self.basis is not None:
+        if self.basis is not None and isinstance(self.window, dict):
+            name, n_basis = self.basis
+            lines += [
+                "# the basis at the sample offsets of the window of each event type",
+                "basis = {",
+                f"    event: {BASES[name].__name__}("
+                f"np.arange(*np.round(np.array(window) * fs).astype(int)), {n_basis})",
+                f"    for event, window in {_literal(self.window)}.items()",
+                "}",
+            ]
+            basis = "basis"
+        elif self.basis is not None:
             name, n_basis = self.basis
             lines += [
                 "# the basis at the sample offsets of the window",

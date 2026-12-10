@@ -686,6 +686,44 @@ class TestExtractErts(unittest.TestCase):
         self.assertTrue(all("Missing window for event b" in m for m in logs.output))
         self.assertEqual(list(only_a.index.get_level_values("event_id").unique()), ["a"])
 
+    def test_one_baseline_window_with_a_window_per_type_and_the_other_way(self):
+        baseline = {"a": (-1.0, 0.0), "b": (-0.5, 0.0)}
+        for method in ("baseline", "z"):
+            with self.subTest(method=method):
+                # one baseline for every type, with a window per type
+                erts = E.extract_erts(
+                    self.data, self.events, self.PER_TYPE, method=method, baseline_window=(-0.5, 0.0), fs=FS
+                )
+                same = E.extract_erts(
+                    self.data, self.events, self.PER_TYPE, method=method,
+                    baseline_window={"a": (-0.5, 0.0), "b": (-0.5, 0.0)}, fs=FS,
+                )
+                pd.testing.assert_frame_equal(erts, same)
+                # a baseline per type, with one window
+                erts = E.extract_erts(
+                    self.data, self.events, self.ONE, method=method, baseline_window=baseline, fs=FS
+                )
+                same = E.extract_erts(
+                    self.data, self.events, {"a": self.ONE, "b": self.ONE}, method=method,
+                    baseline_window=baseline, fs=FS,
+                )
+                pd.testing.assert_frame_equal(erts, same)
+                # type by type, it is fixed_window_erts with the baseline of the type
+                for key, first, events in ((("s1", "1"), 0.0, self.events_1), (("s2", "1"), 1000.0, self.events_2)):
+                    for eid, window in baseline.items():
+                        want = E.fixed_window_erts(
+                            _ramp(first), events[_of_type(events, eid)], self.ONE, method=method,
+                            baseline_window=window, fs=FS,
+                        )
+                        got = erts.loc[key]
+                        got = got[got.index.get_level_values("event_id") == eid]
+                        pd.testing.assert_frame_equal(got, want.sort_index())
+        # a baseline per type needs one for every type with a window
+        with self.assertRaisesRegex(RuntimeError, "Event b not found in baseline_window"):
+            E.extract_erts(
+                self.data, self.events, self.ONE, method="baseline", baseline_window={"a": (-1.0, 0.0)}, fs=FS
+            )
+
     def test_the_data_are_not_changed(self):
         before = self.data.copy()
         E.extract_erts(self.data, self.events, self.PER_TYPE, fs=FS)

@@ -19,7 +19,10 @@ events frame (``behapy.events.check_events``): indexed by the same
 recording levels, then by ``onset`` as Timedelta and by ``event_id``,
 the type of the event. The sampling rate is the argument ``fs``, in Hz.
 A rejected sample is NaN in the data. Windows and template offsets are
-in seconds.
+in seconds. A window is one ``(start, end)`` for every event type, or a
+dict with one such pair per event type, as in
+``behapy.events.extract_erts``: the template of each type then spans its
+own window.
 
 The functions here are built on the solvers of
 ``behapy.templates.solvers`` (``template_statistics``,
@@ -36,7 +39,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -163,7 +166,10 @@ class TemplateFit:
             ``Shrink``.
         n_obs: Per group, with the keys of ``rss``, the number of
             samples the fit used. None with ``Shrink``.
-        window: ``(start, end)`` of the templates in seconds.
+        window: ``(start, end)`` of the templates in seconds; or, when
+            a window per event type was given, a dict with the
+            ``(start, end)`` of each type that was fitted (see also
+            ``windows``).
         fs: The sampling rate in Hz.
         pooling: The pooling as it was used: ``"all"``,
             ``"recording"``, a ``Group`` whose ``levels`` is the tuple
@@ -207,6 +213,15 @@ class TemplateFit:
     cv_error: Optional[float] = None
     group_templates: Optional[list] = None
 
+    @property
+    def windows(self) -> dict:
+        """The window of each fitted event type, ``{event_id: (start,
+        end)}`` in seconds, whether one window or one per type was
+        given."""
+        if isinstance(self.window, Mapping):
+            return {name: tuple(self.window[name]) for name in self.event_types}
+        return {name: tuple(self.window) for name in self.event_types}
+
 
 @dataclass
 class TwoLevelFit:
@@ -243,6 +258,67 @@ def _pooling_value(pooling):
         "pooling must be 'all', 'recording', a Group or a Shrink ('group' "
         f"and 'shrink' stand for Group() and Shrink()), not {pooling!r}"
     )
+
+
+def _pair_value(value, name: str) -> tuple:
+    """``(start, end)`` in seconds, as two floats."""
+    try:
+        start, end = value
+        start, end = float(start), float(end)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{name} must be (start, end) in seconds, got {value!r}"
+        ) from None
+    if not (np.isfinite(start) and np.isfinite(end) and start < end):
+        raise ValueError(
+            f"{name} must be (start, end) in seconds with start < end, got {value!r}"
+        )
+    return start, end
+
+
+def _window_value(window):
+    """``window`` as ``(start, end)``, or as a dict of them by event type."""
+    if isinstance(window, Mapping):
+        return {
+            name: _pair_value(pair, f"The window of {name!r}")
+            for name, pair in window.items()
+        }
+    return window
+
+
+def _window_types(window, events_s, event_types) -> Optional[list]:
+    """The event types to fit with a window per event type.
+
+    With one window, ``event_types`` as given. With a dict: the types
+    given, each of which needs a window; or, when none are given, the
+    types of the events that have a window, sorted, and a warning names
+    those without one, which are left out.
+    """
+    if not isinstance(window, Mapping):
+        return event_types
+    if event_types is not None:
+        event_types = list(event_types)
+        missing = [name for name in event_types if name not in window]
+        if missing:
+            raise ValueError(
+                f"The event types {missing} are to be fitted but have no window"
+            )
+        return event_types
+    present = sorted(pd.unique(events_s["event_id"].dropna()))
+    without = [name for name in present if name not in window]
+    if without:
+        logger.warning(
+            f"No window for the event types {without}; they are left out of "
+            "the templates"
+        )
+    return [name for name in present if name in window]
+
+
+def _fit_window(window, types) -> object:
+    """The ``window`` of a TemplateFit: the pair, or that of each type fitted."""
+    if isinstance(window, Mapping):
+        return {name: window[name] for name in types}
+    return (float(window[0]), float(window[1]))
 
 
 def _for_solvers(data, events, fs, weights=None):
@@ -434,7 +510,7 @@ def _shrunk_templates(
             n_unmatched=pd.Series(dtype=np.int64, name="n_unmatched"),
             rss=None,
             n_obs=None,
-            window=(float(window[0]), float(window[1])),
+            window=_fit_window(window, types),
             fs=float(fs),
             pooling=used,
             event_types=list(types),
@@ -490,19 +566,25 @@ def _shrunk_templates(
             _pl.BlockCV(blocks, int(folds), types=types), tree, progress=progress
         )
     Ap, bp, _, a, n, sy = _pl.profile_intercept(stats.A, stats.b, stats.yy)
-    col_type = np.repeat(np.arange(len(types)), stats.n_coef)
+    col_type = stats.col_type
     solution = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type)
     beta = solution.beta
-    offsets_s = stats.offsets / stats.fs
+    if stats.in_window is None:
+        offsets_s = stats.offsets / stats.fs
+        columns = {}
+    else:
+        # a window per event type: the offset and the type of every column
+        offsets_s = stats.offsets[stats.columns % len(stats.offsets)] / stats.fs
+        columns = {"col_type": col_type}
     if stats.id_names:
         templates = _pl.templates_series(
-            beta, stats.keys, stats.id_names, types, offsets_s
+            beta, stats.keys, stats.id_names, types, offsets_s, **columns
         )
     else:
         # one recording without recording levels: templates_series needs
         # a level to key the recording by
         templates = _pl.templates_series(
-            beta, [(0,)], ["recording"], types, offsets_s
+            beta, [(0,)], ["recording"], types, offsets_s, **columns
         ).droplevel("recording")
     # templates_series returns the recordings in the order of the data
     # and the event types in the order of ``types``; the result is
@@ -513,9 +595,13 @@ def _shrunk_templates(
     level_keys = _pl.level_keys(stats.keys, stats.id_names, tree_levels)
     for names, keys, nodes in zip(tree_levels, level_keys, solution.nodes):
         group_templates.append(
-            _own_names(_pl.templates_series(nodes, keys, names, types, offsets_s).sort_index())
+            _own_names(
+                _pl.templates_series(nodes, keys, names, types, offsets_s, **columns).sort_index()
+            )
         )
-    root = _pl.templates_series(solution.nodes[-1], [(0,)], ["all"], types, offsets_s)
+    root = _pl.templates_series(
+        solution.nodes[-1], [(0,)], ["all"], types, offsets_s, **columns
+    )
     group_templates.append(_own_names(root.droplevel("all").sort_index()))
     n_events, n_unmatched = _counts(stats)
     return TemplateFit(
@@ -529,7 +615,7 @@ def _shrunk_templates(
         n_unmatched=n_unmatched,
         rss=None,
         n_obs=None,
-        window=(float(window[0]), float(window[1])),
+        window=_fit_window(window, types),
         fs=float(fs),
         pooling=used,
         event_types=list(types),
@@ -542,12 +628,12 @@ def _shrunk_templates(
 def build_templates(
     data: pd.DataFrame | pd.Series,
     events: pd.DataFrame,
-    window: tuple[float, float],
+    window: tuple[float, float] | dict,
     *,
     fs: float,
     pooling,
     intercept: bool = True,
-    basis: Optional[np.ndarray] = None,
+    basis: Optional[np.ndarray | dict] = None,
     min_events: int = 10,
     weights: Optional[pd.Series] = None,
     event_types: Optional[Iterable] = None,
@@ -576,7 +662,14 @@ def build_templates(
         window: ``(start, end)`` of the template relative to the onset,
             in seconds. The template has one value per sample offset in
             ``arange(round(start * fs), round(end * fs))``, so the
-            offset at ``end`` is not part of it.
+            offset at ``end`` is not part of it. Or a dict with one such
+            pair per event type, keyed by ``event_id``, as in
+            ``extract_erts``: the template of each type spans its own
+            window, and an event's regressors cover only the offsets of
+            the window of its type. With ``event_types`` None, a type of
+            the events without a window is left out, and a warning names
+            it; a type in ``event_types`` needs a window. A dict whose
+            windows are all the same gives the fit of that one window.
         fs: The sampling rate of ``data`` in Hz. ``data.attrs`` is not
             read.
         pooling: Which recordings share a template. There is no default.
@@ -595,8 +688,10 @@ def build_templates(
         basis: Optional array of shape (number of offsets in the window,
             number of basis functions), used for every event type: the
             template is ``basis @ coefficients`` (see ``bspline_basis``
-            and ``raised_cosine_basis``). None fits one free value per
-            offset. Not available with ``Shrink``.
+            and ``raised_cosine_basis``). With a window per event type,
+            a dict with one such array per event type fitted, each with
+            a row per offset of the window of its type. None fits one
+            free value per offset. Not available with ``Shrink``.
         min_events: A template value is fitted only if more than this
             many valid samples of the pooled recordings have an event at
             its offset; other offsets are left out of the result. With a
@@ -640,13 +735,18 @@ def build_templates(
             ``penalty="cv"`` has fewer than two time blocks; the
             recording levels of ``data`` and ``events`` differ; ``data``
             has more than one column or times that do not increase on
-            the sampling grid; or ``weights`` or ``basis`` do not fit.
+            the sampling grid; a window of a dict is not ``(start,
+            end)`` with start before end or holds no sample offset, or a
+            type in ``event_types`` has no window in it; or ``weights``
+            or ``basis`` do not fit.
         NotImplementedError: With ``Shrink`` and ``intercept=False`` or
             a basis.
     """
     pooling = _pooling_value(pooling)
     progress = _checked_progress(progress)
     data_s, events_s, weights_s = _for_solvers(data, events, fs, weights)
+    window = _window_value(window)
+    event_types = _window_types(window, events_s, event_types)
     if isinstance(pooling, Shrink):
         if not intercept or basis is not None:
             raise NotImplementedError(
@@ -693,7 +793,7 @@ def build_templates(
         n_unmatched=n_unmatched,
         rss=dict(solution.rss),
         n_obs=dict(solution.n_obs),
-        window=(float(window[0]), float(window[1])),
+        window=_fit_window(window, stats.event_types),
         fs=float(fs),
         pooling=used,
         event_types=list(stats.event_types),
@@ -830,7 +930,7 @@ def fit_event_scales(
 def two_level_fit(
     data: pd.DataFrame | pd.Series,
     events: pd.DataFrame,
-    window: tuple[float, float],
+    window: tuple[float, float] | dict,
     *,
     fs: float,
     pooling,
@@ -848,7 +948,9 @@ def two_level_fit(
     Args:
         data: As in ``build_templates``.
         events: As in ``build_templates``.
-        window: As in ``build_templates``, in seconds.
+        window: As in ``build_templates``, in seconds: one ``(start,
+            end)``, or a dict with one per event type. Level 2 places
+            the template of each type over its own window.
         fs: The sampling rate of ``data`` in Hz.
         pooling: As in ``build_templates``. There is no default.
         per_event: If True, level 2 is fitted and the result has the

@@ -1041,6 +1041,46 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     )
 
 
+def test_templates_with_a_window_per_type(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    recipe = RECIPES["templates_per_type"]
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    form.set_recipe(recipe)
+    assert form.window.text() == "REWmag: -1.0, 2.0; pel: -0.5, 1.5; NOREWmag: 0.0, 1.0"
+    assert w.recipe("templates") == recipe
+    job = _run(w, "templates")
+    assert job.state is JobState.DONE
+    expected = recipe.tables(recipe.run(pre))
+    for name, frame in expected.items():
+        pd.testing.assert_frame_equal(w.shown["tables"][name], frame, check_exact=True)
+    view = w.template_view
+    assert [view.types.item(i).text() for i in range(view.types.count())] == ["NOREWmag", "REWmag", "pel"]
+    # each template on top spans the window of its type
+    top = summaries.template_top(expected)
+    for name, start in (("NOREWmag", 0.0), ("REWmag", -1.0), ("pel", -0.5)):
+        curve, _ = view.top_curves[name]
+        np.testing.assert_array_equal(curve.yData, top.loc[name, "mean"].to_numpy())
+        assert curve.xData[0] == start
+    assert analysis_module._fit_info(job.result.fit)["window (s)"] == {
+        "NOREWmag": [0.0, 1.0], "REWmag": [-1.0, 2.0], "pel": [-0.5, 1.5]
+    }
+
+
+def test_the_fit_information_of_a_window_per_type():
+    from types import SimpleNamespace
+
+    fit = SimpleNamespace(
+        pooling="all", event_types=["a", "b"], window={"a": (-1.0, 2.0), "b": (0.0, 1.0)},
+        fs=10.0, rss=None, n_obs=None, penalties=None, cv_error=None,
+    )
+    assert analysis_module._fit_info(fit)["window (s)"] == {"a": [-1.0, 2.0], "b": [0.0, 1.0]}
+    fit.window = (-1.0, 2.0)
+    assert analysis_module._fit_info(fit)["window (s)"] == [-1.0, 2.0]
+
+
 def _raster(view, events, types):
     """What the raster should hold: the onsets of each type, on its row."""
     names = events.index.get_level_values("event_id")

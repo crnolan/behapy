@@ -123,14 +123,14 @@ def _block_of_samples(data: pd.DataFrame | pd.Series, block_s: float) -> np.ndar
 def block_statistics(
     data: pd.DataFrame | pd.Series,
     events: pd.DataFrame,
-    window: tuple[float, float],
+    window,
     block_s: float = 300.0,
     event_scales: Optional[pd.Series] = None,
     valid: Optional[pd.Series] = None,
     event_types: Optional[Sequence] = None,
     chunk_size: Optional[int] = 1 << 16,
     n_folds: Optional[int] = None,
-    basis: Optional[np.ndarray] = None,
+    basis=None,
     progress=None,
 ) -> BlockStatistics:
     """``template_statistics`` per time block of every recording.
@@ -146,7 +146,8 @@ def block_statistics(
 
     Args:
         data, events, window, event_scales, valid, event_types, chunk_size, basis: as
-            ``template_statistics``.
+            ``template_statistics``; ``window`` is one ``(start, end)`` or a dict with one per
+            event type.
         block_s: block length in seconds. Block k of a recording holds its samples from
             ``k * block_s`` to ``(k + 1) * block_s`` after the recording's first sample.
         n_folds: if given, the number of folds to accumulate into.
@@ -193,11 +194,11 @@ def block_statistics(
 
 def type_columns(stats: TemplateStatistics, types: Sequence) -> np.ndarray:
     """Column indices (including the constant, last) of the given event types."""
-    K = stats.n_coef
+    col_type = stats.col_type
     cols = []
     for t in types:
         e = list(stats.event_types).index(t)
-        cols.append(np.arange(e * K, (e + 1) * K))
+        cols.append(np.flatnonzero(col_type == e))
     cols.append(np.array([stats.A.shape[-1] - 1]))
     return np.concatenate(cols)
 
@@ -454,7 +455,9 @@ class BlockCV:
         self._tot = (Af.sum(0), bf.sum(0), yyf.sum(0))
         self.K = st.n_coef
         self.n_folds = n_folds
-        self.col_type = np.repeat(np.arange(len(self.types)), self.K)
+        # the type of every column kept, numbered in the order of ``types``
+        n_cols = [int(np.sum(st.col_type == list(st.event_types).index(t))) for t in self.types]
+        self.col_type = np.repeat(np.arange(len(self.types)), n_cols)
         self.held = (Af, bf, yyf)
         self.n_held = Af[:, :, -1, -1].sum()
         self.keys, self.id_names = st.keys, st.id_names
@@ -597,7 +600,7 @@ def choose_lambdas(cv: BlockCV, groups, n_edges: Optional[int] = None, grid=DEFA
 # --------------------------------------------------------------------------------------------
 
 
-def templates_series(beta: np.ndarray, keys, id_names, types, offsets_s) -> pd.Series:
+def templates_series(beta: np.ndarray, keys, id_names, types, offsets_s, col_type=None) -> pd.Series:
     """Per-recording templates (R, n_types * K) as a Series indexed by (recording levels, event, offset).
 
     Args:
@@ -605,17 +608,27 @@ def templates_series(beta: np.ndarray, keys, id_names, types, offsets_s) -> pd.S
         keys, id_names: the recording keys and the names of their levels
             (``TemplateStatistics.keys``, ``.id_names``).
         types: the event types, in the order of the columns.
-        offsets_s: (K,) window offsets in seconds.
+        offsets_s: (K,) window offsets in seconds; with ``col_type``, the (p,) offset of every
+            column.
+        col_type: None when every type has the offsets ``offsets_s``; otherwise the (p,) index
+            into ``types`` of every column (``TemplateStatistics.col_type``), for windows per
+            event type.
 
     Returns:
         Series named ``beta``, in the order of ``keys``, then ``types``, then the offsets.
     """
-    K = len(offsets_s)
+    if col_type is None:
+        K = len(offsets_s)
+        labels = np.repeat(np.array(types, dtype=object), K)
+        offsets = np.tile(offsets_s, len(types))
+    else:
+        labels = np.array(types, dtype=object)[np.asarray(col_type, dtype=np.int64)]
+        offsets = np.asarray(offsets_s, dtype=float)
+    p = len(labels)
     parts = {}
     for r, k in enumerate(keys):
-        idx = pd.MultiIndex.from_arrays([np.repeat(np.array(types, dtype=object), K), np.tile(offsets_s, len(types))],
-                                        names=("event", "offset"))
-        parts[tuple(k)] = pd.Series(beta[r, : len(types) * K], index=idx)
+        idx = pd.MultiIndex.from_arrays([labels, offsets], names=("event", "offset"))
+        parts[tuple(k)] = pd.Series(beta[r, :p], index=idx)
     s = pd.concat(parts, names=list(id_names))
     s.name = "beta"
     return s

@@ -146,7 +146,11 @@ def _fit_info(fit) -> dict:
     info = {
         "pooling": repr(fit.pooling),
         "event types": list(fit.event_types),
-        "window (s)": list(fit.window),
+        # one window, or the window of each event type
+        "window (s)": (
+            {name: list(w) for name, w in fit.window.items()}
+            if isinstance(fit.window, dict) else list(fit.window)
+        ),
         "sampling rate (Hz)": fit.fs,
     }
     if fit.rss is not None:

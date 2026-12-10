@@ -338,13 +338,8 @@ gets, that of the project with its settings in it.
   `CONFIG_FIELDS`, a `ConfigField` for each key (its section, kind,
   default, label, help and, for a method, the names it takes), for
   forms that are generated from the config.
-- **`behapy.events`**: an events frame is indexed by the recording,
-  `onset` and `event_id`. `find_events` names events by what precedes or
-  follows them; `fixed_window_erts`, `per_event_erts` and `extract_erts`
-  cut event-related traces.
-- **`behapy.templates`**: `build_templates(data, events, window, fs=,
-  pooling=)` fits a response template per event type by regression and
-  returns a `TemplateFit`; `pooling` is `"recording"`, `"all"`,
+- **`behapy.events`**: an events frame is indexed by the recording, `onset` and `event_id`. `find_events` names events by what precedes or follows them; `fixed_window_erts`, `per_event_erts` and `extract_erts` cut event-related traces, with one window `(start, end)` for every event type or one per type in a dict keyed by `event_id`, such as `{"lever": (-2.0, 5.0), "pellet": (-1.0, 10.0)}`.
+- **`behapy.templates`**: `build_templates(data, events, window, fs=, pooling=)` fits a response template per event type by regression and returns a `TemplateFit`; `window` is one `(start, end)` or a dict with one per event type, as in `extract_erts`, and the template of each type spans its own window; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
   chosen by cross-validation, which also returns the templates of the
   groups it shrinks towards; the search for the penalties fits the model
