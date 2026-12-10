@@ -16,6 +16,10 @@ with the recipe's own message. The text forms:
 - the penalty of a ``Shrink``: ``"cv"``, or numbers in events, one per
   edge of the tree, each a number or a list per event type:
   ``"30, inf"``, ``"[30, 60], inf"``.
+
+The event types of the templates are a list to check (``EventTypeList``):
+the types after the steps of the events recipe. The forms of the runs
+signal ``changed`` when any of their fields changes.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import ast
 import math
 import re
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from behapy.dataset import RecordingId
 from behapy.templates import Group, Shrink
@@ -35,6 +39,7 @@ from .theme import error_style
 
 __all__ = [
     "ErtForm",
+    "EventTypeList",
     "FindEventsForm",
     "RelabelForm",
     "STEP_FORMS",
@@ -262,6 +267,161 @@ def _line(tooltip: str, text: str = "") -> QtWidgets.QLineEdit:
     return field
 
 
+def _watch(form: QtWidgets.QWidget) -> None:
+    """Emit ``form.changed`` when any field of the form changes."""
+
+    def changed(*_):
+        form.changed.emit()
+
+    for field in form.findChildren(QtWidgets.QLineEdit):
+        field.textChanged.connect(changed)
+    for field in form.findChildren(QtWidgets.QComboBox):
+        field.currentIndexChanged.connect(changed)
+    for field in form.findChildren(QtWidgets.QAbstractButton):
+        if field.isCheckable():
+            field.toggled.connect(changed)
+    for field in form.findChildren(QtWidgets.QAbstractSpinBox):
+        field.valueChanged.connect(changed)
+    for field in form.findChildren(EventTypeList):
+        field.changed.connect(changed)
+
+
+_NAME = QtCore.Qt.ItemDataRole.UserRole
+
+
+class EventTypeList(QtWidgets.QWidget):
+    """The event types of a fit, each checked or not.
+
+    The list holds the event types after the steps of the events recipe
+    (``set_types``), each one checked unless it was unchecked, so that a
+    type that a step adds comes checked. ``names()`` gives the checked
+    types in the order of the list, as ``event_types`` takes them: None
+    when they are all the types in the order of their names, which is
+    what None fits. The list is in the order of the names, but after
+    ``set_names`` of names in another order: that order matters to the
+    penalties per event type of a ``Shrink``. A name given to
+    ``set_names`` that the events do not have stays in the list while it
+    is checked, marked "no events".
+
+    Signals:
+        changed: A type was checked or unchecked, or the types changed.
+    """
+
+    changed = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # the names in the order of the list, those unchecked, the types
+        # after the steps, and the names of set_names
+        self._order: list = []
+        self._unchecked: set = set()
+        self._types: list = []
+        self._named: set = set()
+        self.list = QtWidgets.QListWidget()
+        self.list.setToolTip(
+            "The event types after the steps of the Events pane: those checked are fitted. "
+            "A type that a step adds comes checked."
+        )
+        self.list.setMinimumHeight(70)
+        self.list.setMaximumHeight(170)
+        self.list.itemChanged.connect(self._item_changed)
+        self.all_button = QtWidgets.QPushButton("All")
+        self.all_button.setToolTip("Check every event type")
+        self.all_button.clicked.connect(lambda: self._check_all(True))
+        self.none_button = QtWidgets.QPushButton("None")
+        self.none_button.setToolTip("Uncheck every event type")
+        self.none_button.clicked.connect(lambda: self._check_all(False))
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(self.all_button)
+        buttons.addWidget(self.none_button)
+        buttons.addStretch(1)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.list)
+        layout.addLayout(buttons)
+
+    def _shown(self) -> list:
+        """The names of the list: the types, and the names of set_names
+        that are checked."""
+        types = set(self._types)
+        return [
+            n for n in self._order
+            if n in types or (n in self._named and n not in self._unchecked)
+        ]
+
+    def _fill(self) -> None:
+        self._order = self._shown()
+        types = set(self._types)
+        self.list.blockSignals(True)
+        self.list.clear()
+        for name in self._order:
+            item = QtWidgets.QListWidgetItem(name if name in types else f"{name} (no events)")
+            item.setData(_NAME, name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.CheckState.Unchecked if name in self._unchecked
+                else QtCore.Qt.CheckState.Checked
+            )
+            if name not in types:
+                item.setToolTip("No events of this type after the steps")
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        self.changed.emit()
+
+    def set_types(self, types) -> None:
+        """The event types after the steps. A type not in the list comes
+        checked, unless it was unchecked before; one that is gone leaves
+        the list."""
+        types = list(types)
+        if types == self._types:
+            return
+        self._types = types
+        in_order = self._order == sorted(self._order)
+        self._order += [n for n in types if n not in self._order]
+        if in_order:
+            self._order.sort()
+        self._fill()
+
+    def set_names(self, names) -> None:
+        """Check these types, in this order, and uncheck the others; None
+        checks every type."""
+        if names is None:
+            self._order = sorted(self._types)
+            self._unchecked = set()
+            self._named = set()
+        else:
+            names = list(dict.fromkeys(names))
+            rest = sorted(set(self._types) - set(names))
+            self._order = sorted(names + rest) if names == sorted(names) else names + rest
+            self._unchecked = set(rest)
+            self._named = set(names)
+        self._fill()
+
+    def names(self) -> tuple | None:
+        """The checked types in the order of the list; None when they are
+        all the types in the order of their names."""
+        checked = [n for n in self._shown() if n not in self._unchecked]
+        if checked == sorted(self._types):
+            return None
+        return tuple(checked)
+
+    def _item_changed(self, item: QtWidgets.QListWidgetItem) -> None:
+        name = item.data(_NAME)
+        if item.checkState() == QtCore.Qt.CheckState.Checked:
+            self._unchecked.discard(name)
+        else:
+            self._unchecked.add(name)
+        self.changed.emit()
+
+    def _check_all(self, checked: bool) -> None:
+        shown = set(self._shown())
+        if checked:
+            self._unchecked -= shown
+        else:
+            self._unchecked |= shown
+        self._fill()
+
+
 class RelabelForm(QtWidgets.QWidget):
     """A ``Relabel`` step: rename event types by the value of a level."""
 
@@ -441,7 +601,13 @@ class StepDialog(QtWidgets.QDialog):
 
 class ErtForm(QtWidgets.QWidget):
     """The arguments of ``extract_erts`` but the data and the events:
-    ``values()`` gives them as ``ErtRecipe`` takes them."""
+    ``values()`` gives them as ``ErtRecipe`` takes them.
+
+    Signals:
+        changed: A field changed.
+    """
+
+    changed = QtCore.Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -463,6 +629,7 @@ class ErtForm(QtWidgets.QWidget):
         layout.addRow("Window (s)", self.window)
         layout.addRow("Relative to", self.method)
         layout.addRow("Baseline window (s)", self.baseline_window)
+        _watch(self)
 
     def values(self) -> dict:
         window = parse_window(self.window.text())
@@ -484,7 +651,14 @@ class ErtForm(QtWidgets.QWidget):
 
 class TemplateForm(QtWidgets.QWidget):
     """The arguments of ``two_level_fit`` but the data and the events:
-    ``values()`` gives them as ``TemplateRecipe`` takes them."""
+    ``values()`` gives them as ``TemplateRecipe`` takes them. The event
+    types are those after the steps, which ``set_types`` gives.
+
+    Signals:
+        changed: A field changed, or the event types.
+    """
+
+    changed = QtCore.Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -524,7 +698,7 @@ class TemplateForm(QtWidgets.QWidget):
         self.min_events.setRange(0, 1_000_000)
         self.min_events.setValue(10)
         self.min_events.setToolTip("The fewest events of a type that a template is fitted from")
-        self.event_types = _line("The event types to fit; empty for all")
+        self.event_types = EventTypeList()
         self.per_event = QtWidgets.QCheckBox("Fit the scale of every event")
         self.per_event.setChecked(True)
         self.non_negative = QtWidgets.QCheckBox("Hold the scales at zero or above")
@@ -553,6 +727,11 @@ class TemplateForm(QtWidgets.QWidget):
         self.per_event.toggled.connect(self._enable)
         self.basis.currentIndexChanged.connect(self._enable)
         self._enable()
+        _watch(self)
+
+    def set_types(self, types) -> None:
+        """The event types after the steps of the events recipe."""
+        self.event_types.set_types(types)
 
     def _enable(self, *_) -> None:
         pooling = self.pooling.currentData()
@@ -580,14 +759,16 @@ class TemplateForm(QtWidgets.QWidget):
         if window is None or isinstance(window, dict):
             raise ValueError("The templates need one window: '-1, 2'.")
         basis = self.basis.currentData()
-        types = parse_names(self.event_types.text())
+        types = self.event_types.names()
+        if types == ():
+            raise ValueError("Check at least one event type to fit.")
         return {
             "window": window,
             "pooling": self.pooling_value(),
             "intercept": self.intercept.isChecked(),
             "basis": None if basis is None else (basis, self.n_basis.value()),
             "min_events": self.min_events.value(),
-            "event_types": types or None,
+            "event_types": types,
             "per_event": self.per_event.isChecked(),
             "non_negative": self.non_negative.isChecked(),
         }
@@ -614,7 +795,7 @@ class TemplateForm(QtWidgets.QWidget):
             self.basis.setCurrentIndex(self.basis.findData(recipe.basis[0]))
             self.n_basis.setValue(recipe.basis[1])
         self.min_events.setValue(recipe.min_events)
-        self.event_types.setText(names_text(recipe.event_types))
+        self.event_types.set_names(recipe.event_types)
         self.per_event.setChecked(recipe.per_event)
         self.non_negative.setChecked(recipe.non_negative)
         self._enable()
