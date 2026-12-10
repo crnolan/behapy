@@ -493,9 +493,11 @@ preprocess again under a new derivative name.
   far, and cancel. The data, the
   events and the saved analyses are panes one above the other on the
   left; each tab of results on the right has the form of its run beside
-  the view. The event types of the templates are a list to check, of
+  the view. The event types of the templates are a table to check, of
   the types after the steps, with All and None; a type that a step adds
-  comes checked. The traces or templates shown are greyed out, with a
+  comes checked. With "A window per event type", the table has the start
+  and the end of the window of each type, which is the window typed
+  above until it is changed. The traces or templates shown are greyed out, with a
   note of what changed (the data, the events or the run form), once
   they are not what a run with the choices of now would give.
 - Under the views, the trace of one recording (chosen in a list, or by a

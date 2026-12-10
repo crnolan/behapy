@@ -7,7 +7,7 @@ with the recipe's own message. The text forms:
 
 - names: ``"mag, pel"``;
 - a window: ``"-1, 2"``, or one per event type,
-  ``"REWmag: -1, 2; pel: -0.5, 1.5"``;
+  ``"REWmag: -1, 2; pel: -0.5, 1.5"`` (the traces);
 - the names of a relabel step: one line per value of the level,
   ``"RDMS: rlp=ipsilp, llp=contralp"``;
 - the levels of a ``Group`` or ``Shrink``: empty for the default (the
@@ -17,9 +17,11 @@ with the recipe's own message. The text forms:
   edge of the tree, each a number or a list per event type:
   ``"30, inf"``, ``"[30, 60], inf"``.
 
-The event types of the templates are a list to check (``EventTypeList``):
-the types after the steps of the events recipe. The forms of the runs
-signal ``changed`` when any of their fields changes.
+The event types of the templates are a table to check
+(``EventTypeList``): the types after the steps of the events recipe,
+with the start and end of the window of each when the templates have
+a window per event type. The forms of the runs signal ``changed`` when
+any of their fields changes.
 """
 
 from __future__ import annotations
@@ -291,44 +293,85 @@ def _watch(form: QtWidgets.QWidget) -> None:
 
 
 _NAME = QtCore.Qt.ItemDataRole.UserRole
+# the columns of the start and the end of the window of a type
+_START, _END = 1, 2
+
+
+class _SecondsBox(QtWidgets.QDoubleSpinBox):
+    """A time in seconds; the wheel turns it only once it has the focus,
+    so that the wheel scrolls the form past it."""
+
+    def __init__(self, value: float):
+        super().__init__()
+        self.setRange(-1e5, 1e5)
+        self.setDecimals(3)
+        self.setSingleStep(0.1)
+        self.setValue(value)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 class EventTypeList(QtWidgets.QWidget):
-    """The event types of a fit, each checked or not.
+    """The event types of a fit, each checked or not, and the window of
+    each.
 
-    The list holds the event types after the steps of the events recipe
+    The table holds the event types after the steps of the events recipe
     (``set_types``), each one checked unless it was unchecked, so that a
     type that a step adds comes checked. ``names()`` gives the checked
-    types in the order of the list, as ``event_types`` takes them: None
+    types in the order of the table, as ``event_types`` takes them: None
     when they are all the types in the order of their names, which is
-    what None fits. The list is in the order of the names, but after
+    what None fits. The table is in the order of the names, but after
     ``set_names`` of names in another order: that order matters to the
     penalties per event type of a ``Shrink``. A name given to
-    ``set_names`` that the events do not have stays in the list while it
+    ``set_names`` that the events do not have stays in the table while it
     is checked, marked "no events".
 
+    With ``set_per_type(True)`` the table shows the start and the end of
+    the window of each type. A type has the window of ``set_window``
+    until its own is changed in the table or given by ``set_windows``;
+    ``windows()`` gives those of the checked types.
+
     Signals:
-        changed: A type was checked or unchecked, or the types changed.
+        changed: A type was checked or unchecked, the types changed, or
+            a window.
+        checks_changed: Types were checked or unchecked, in the table or
+            by ``set_names``.
     """
 
     changed = QtCore.Signal()
+    checks_changed = QtCore.Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        # the names in the order of the list, those unchecked, the types
+        # the names in the order of the table, those unchecked, the types
         # after the steps, and the names of set_names
         self._order: list = []
         self._unchecked: set = set()
         self._types: list = []
         self._named: set = set()
-        self.list = QtWidgets.QListWidget()
-        self.list.setToolTip(
+        # the window of every type, and those of the types given their own
+        self._window: tuple = (-1.0, 2.0)
+        self._windows: dict = {}
+        self._per_type = False
+        self.table = QtWidgets.QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Event type", "Start (s)", "End (s)"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for column in (_START, _END):
+            header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setToolTip(
             "The event types after the steps of the Events pane: those checked are fitted. "
             "A type that a step adds comes checked."
         )
-        self.list.setMinimumHeight(70)
-        self.list.setMaximumHeight(170)
-        self.list.itemChanged.connect(self._item_changed)
+        self.table.itemChanged.connect(self._item_changed)
         self.all_button = QtWidgets.QPushButton("All")
         self.all_button.setToolTip("Check every event type")
         self.all_button.clicked.connect(lambda: self._check_all(True))
@@ -341,11 +384,12 @@ class EventTypeList(QtWidgets.QWidget):
         buttons.addStretch(1)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.list)
+        layout.addWidget(self.table)
         layout.addLayout(buttons)
+        self._show_windows()
 
     def _shown(self) -> list:
-        """The names of the list: the types, and the names of set_names
+        """The names of the table: the types, and the names of set_names
         that are checked."""
         types = set(self._types)
         return [
@@ -353,29 +397,62 @@ class EventTypeList(QtWidgets.QWidget):
             if n in types or (n in self._named and n not in self._unchecked)
         ]
 
+    def _show_windows(self) -> None:
+        for column in (_START, _END):
+            self.table.setColumnHidden(column, not self._per_type)
+        self.table.horizontalHeader().setVisible(self._per_type)
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        """As tall as the rows, from two to eight, and the header."""
+        rows = min(max(self.table.rowCount(), 2), 8)
+        header = self.table.horizontalHeader().sizeHint().height() if self._per_type else 0
+        row = self.table.verticalHeader().defaultSectionSize()
+        self.table.setFixedHeight(header + rows * row + 2 * self.table.frameWidth())
+
     def _fill(self) -> None:
         self._order = self._shown()
         types = set(self._types)
-        self.list.blockSignals(True)
-        self.list.clear()
-        for name in self._order:
-            item = QtWidgets.QListWidgetItem(name if name in types else f"{name} (no events)")
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(self._order))
+        for row, name in enumerate(self._order):
+            item = QtWidgets.QTableWidgetItem(name if name in types else f"{name} (no events)")
             item.setData(_NAME, name)
-            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(
                 QtCore.Qt.CheckState.Unchecked if name in self._unchecked
                 else QtCore.Qt.CheckState.Checked
             )
             if name not in types:
                 item.setToolTip("No events of this type after the steps")
-            self.list.addItem(item)
-        self.list.blockSignals(False)
+            self.table.setItem(row, 0, item)
+            for column, value in zip((_START, _END), self.window_of(name)):
+                box = _SecondsBox(value)
+                box.setToolTip(
+                    f"The {'start' if column == _START else 'end'} of the window of {name!r} "
+                    "in seconds from the event"
+                )
+                box.setEnabled(name not in self._unchecked)
+                box.valueChanged.connect(lambda _, name=name: self._box_changed(name))
+                self.table.setCellWidget(row, column, box)
+        self.table.blockSignals(False)
+        self._fit_height()
+        self.changed.emit()
+
+    def _boxes(self, name: str) -> tuple:
+        row = self._order.index(name)
+        return self.table.cellWidget(row, _START), self.table.cellWidget(row, _END)
+
+    def _box_changed(self, name: str) -> None:
+        start, end = self._boxes(name)
+        self._windows[name] = (start.value(), end.value())
         self.changed.emit()
 
     def set_types(self, types) -> None:
-        """The event types after the steps. A type not in the list comes
+        """The event types after the steps. A type not in the table comes
         checked, unless it was unchecked before; one that is gone leaves
-        the list."""
+        the table."""
         types = list(types)
         if types == self._types:
             return
@@ -400,21 +477,62 @@ class EventTypeList(QtWidgets.QWidget):
             self._unchecked = set(rest)
             self._named = set(names)
         self._fill()
+        self.checks_changed.emit()
+
+    def checked(self) -> list:
+        """The checked types, in the order of the table."""
+        return [n for n in self._shown() if n not in self._unchecked]
 
     def names(self) -> tuple | None:
-        """The checked types in the order of the list; None when they are
-        all the types in the order of their names."""
-        checked = [n for n in self._shown() if n not in self._unchecked]
+        """The checked types in the order of the table; None when they
+        are all the types in the order of their names."""
+        checked = self.checked()
         if checked == sorted(self._types):
             return None
         return tuple(checked)
 
-    def _item_changed(self, item: QtWidgets.QListWidgetItem) -> None:
+    def set_per_type(self, per_type: bool) -> None:
+        """Show the window of each type, or not."""
+        self._per_type = bool(per_type)
+        self._show_windows()
+        self.changed.emit()
+
+    def window_of(self, name: str) -> tuple:
+        """The window of a type: its own, or that of every type."""
+        return self._windows.get(name, self._window)
+
+    def set_window(self, window: tuple) -> None:
+        """The window of every type that has not been given its own."""
+        self._window = (float(window[0]), float(window[1]))
+        for name in self._order:
+            if name in self._windows:
+                continue
+            for box, value in zip(self._boxes(name), self._window):
+                box.blockSignals(True)
+                box.setValue(value)
+                box.blockSignals(False)
+        self.changed.emit()
+
+    def set_windows(self, windows: dict) -> None:
+        """The windows of the types given their own; the others have that
+        of every type."""
+        self._windows = {name: (float(w[0]), float(w[1])) for name, w in windows.items()}
+        self._fill()
+
+    def windows(self) -> dict:
+        """The window of each checked type, in the order of the table."""
+        return {name: self.window_of(name) for name in self.checked()}
+
+    def _item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
         name = item.data(_NAME)
-        if item.checkState() == QtCore.Qt.CheckState.Checked:
+        checked = item.checkState() == QtCore.Qt.CheckState.Checked
+        if checked:
             self._unchecked.discard(name)
         else:
             self._unchecked.add(name)
+        for box in self._boxes(name):
+            box.setEnabled(checked)
+        self.checks_changed.emit()
         self.changed.emit()
 
     def _check_all(self, checked: bool) -> None:
@@ -424,6 +542,7 @@ class EventTypeList(QtWidgets.QWidget):
         else:
             self._unchecked |= shown
         self._fill()
+        self.checks_changed.emit()
 
 
 class RelabelForm(QtWidgets.QWidget):
@@ -691,6 +810,16 @@ class TemplateForm(QtWidgets.QWidget):
     ``values()`` gives them as ``TemplateRecipe`` takes them. The event
     types are those after the steps, which ``set_types`` gives.
 
+    The window is one for every type, or, with "A window per event type"
+    checked, that of each type in the table of the types (a dict of the
+    checked types). A type has the window typed above until its own is
+    changed in the table. With a window per type, ``event_types`` is None
+    when every type is checked, in the order of the names; otherwise it
+    names the checked types, so that the fit has no warning of the types
+    without a window. A recipe with a window per type and
+    ``event_types`` None, whose windows say which types are fitted, is
+    given back as it is until a type is checked or unchecked.
+
     Signals:
         changed: A field changed, or the event types.
     """
@@ -701,9 +830,13 @@ class TemplateForm(QtWidgets.QWidget):
         super().__init__(parent)
         layout = _form_layout(self)
         self.window = _line(
-            "The window of the templates in seconds from the event, or one per event type: "
-            "'lever: -1, 2; pellet: 0, 5' (a type without a window is left out)",
+            "The window of the templates in seconds from the event, '-1, 2'; with a "
+            "window per event type, that of each type until it is changed in the table",
             "-1.0, 2.0",
+        )
+        self.per_type = QtWidgets.QCheckBox("A window per event type")
+        self.per_type.setToolTip(
+            "Give each event type its own window, in the table of the event types"
         )
         self.pooling = QtWidgets.QComboBox()
         for key, text in _POOLINGS.items():
@@ -752,7 +885,11 @@ class TemplateForm(QtWidgets.QWidget):
         basis.addWidget(self.basis, 1)
         basis.addWidget(QtWidgets.QLabel("functions"))
         basis.addWidget(self.n_basis)
-        layout.addRow("Window (s)", self.window)
+        window = QtWidgets.QHBoxLayout()
+        window.addWidget(self.window, 1)
+        window.addWidget(self.per_type)
+        layout.addRow("Window (s)", window)
+        layout.addRow("Event types", self.event_types)
         layout.addRow("Pooling", self.pooling)
         layout.addRow("Group levels", self.levels)
         layout.addRow("Penalty", self.penalty)
@@ -761,14 +898,32 @@ class TemplateForm(QtWidgets.QWidget):
         layout.addRow("", self.intercept)
         layout.addRow("Basis", basis)
         layout.addRow("Fewest events", self.min_events)
-        layout.addRow("Event types", self.event_types)
         layout.addRow("", self.per_event)
         layout.addRow("", self.non_negative)
         self.pooling.currentIndexChanged.connect(self._enable)
         self.per_event.toggled.connect(self._enable)
         self.basis.currentIndexChanged.connect(self._enable)
+        self.window.textChanged.connect(self._window_typed)
+        self.per_type.toggled.connect(self.event_types.set_per_type)
+        # whether the types fitted are those of the windows of the recipe
+        # given (a window per type, event_types None), until a type is
+        # checked or unchecked
+        self._types_of_windows = False
+        self.event_types.checks_changed.connect(self._checks_changed)
         self._enable()
         _watch(self)
+
+    def _checks_changed(self) -> None:
+        self._types_of_windows = False
+
+    def _window_typed(self, text: str) -> None:
+        """The window of every type that has not been given its own."""
+        try:
+            window = parse_window(text)
+        except ValueError:
+            return
+        if isinstance(window, tuple):
+            self.event_types.set_window(window)
 
     def set_types(self, types) -> None:
         """The event types after the steps of the events recipe."""
@@ -798,11 +953,27 @@ class TemplateForm(QtWidgets.QWidget):
     def values(self) -> dict:
         window = parse_window(self.window.text())
         if window is None:
-            raise ValueError("The templates need a window: '-1, 2', or 'lever: -1, 2; pellet: 0, 5'.")
+            raise ValueError("The templates need a window: '-1, 2'.")
+        if isinstance(window, dict):
+            raise ValueError(
+                "Type one window here, '-1, 2', and check 'A window per event type' to "
+                "give each type its own in the table."
+            )
         basis = self.basis.currentData()
-        types = self.event_types.names()
-        if types == ():
+        if self.per_type.isChecked():
+            window = self.event_types.windows()
+            checked = list(window)
+            every = self._types_of_windows or self.event_types.names() is None
+            types = None if every and checked == sorted(checked) else tuple(checked)
+        else:
+            checked = self.event_types.checked()
+            types = self.event_types.names()
+        if not checked:
             raise ValueError("Check at least one event type to fit.")
+        for name, (start, end) in (window.items() if isinstance(window, dict) else [(None, window)]):
+            if end <= start:
+                what = "The window" if name is None else f"The window of {name!r}"
+                raise ValueError(f"{what} must end after it starts.")
         return {
             "window": window,
             "pooling": self.pooling_value(),
@@ -815,7 +986,18 @@ class TemplateForm(QtWidgets.QWidget):
         }
 
     def set_recipe(self, recipe) -> None:
-        self.window.setText(window_text(recipe.window))
+        per_type = isinstance(recipe.window, dict)
+        if per_type:
+            # the window above is that of the first type
+            first = next(iter(recipe.window.values()), None)
+            self.window.setText(window_text(first))
+            self.event_types.set_windows(recipe.window)
+            names = sorted(recipe.window) if recipe.event_types is None else recipe.event_types
+        else:
+            self.window.setText(window_text(recipe.window))
+            self.event_types.set_windows({})
+            names = recipe.event_types
+        self.per_type.setChecked(per_type)
         pooling = recipe.pooling
         if isinstance(pooling, Group):
             key = "group"
@@ -836,7 +1018,8 @@ class TemplateForm(QtWidgets.QWidget):
             self.basis.setCurrentIndex(self.basis.findData(recipe.basis[0]))
             self.n_basis.setValue(recipe.basis[1])
         self.min_events.setValue(recipe.min_events)
-        self.event_types.set_names(recipe.event_types)
+        self.event_types.set_names(names)
+        self._types_of_windows = per_type and recipe.event_types is None
         self.per_event.setChecked(recipe.per_event)
         self.non_negative.setChecked(recipe.non_negative)
         self._enable()

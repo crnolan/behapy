@@ -148,7 +148,8 @@ extraction.
   each group of a recording level, such as each session (`mean_erts`);
   as a heat map of the traces of one type; or as the mean per
   recording; and the templates with the scales of the events
-  (`two_level_fit`): on top, the templates of the checked types (the
+  (`two_level_fit`), with one window for every event type or a window
+  per type set in the table of the types to fit: on top, the templates of the checked types (the
   template of all recordings, or the mean and standard error of those of
   the recordings or groups), and beside it a panel per level of the fit
   for the selected type, down to the recordings, where a click on a
