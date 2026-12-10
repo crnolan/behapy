@@ -32,12 +32,13 @@ from PySide6 import QtCore, QtWidgets
 
 from behapy.dataset import RecordingId
 from behapy.templates import Group, Shrink
-from behapy.workbench import FindEvents, Relabel, SelectTypes
+from behapy.workbench import CombineTypes, FindEvents, Relabel, SelectTypes
 from behapy.workbench.recipes import BASES
 
 from .theme import error_style
 
 __all__ = [
+    "CombineTypesForm",
     "ErtForm",
     "EventTypeList",
     "FindEventsForm",
@@ -250,6 +251,9 @@ def describe_step(step) -> str:
         if step.bins is not None:
             text += f"; latency in bins {names_text(step.labels)}"
         return text
+    if isinstance(step, CombineTypes):
+        text = f"Combine {names_text(step.types)} → {step.name}"
+        return text if step.keep else text + " (replacing them)"
     if isinstance(step, SelectTypes):
         return "Keep " + names_text(step.types)
     raise TypeError(f"Not a step: {step!r}.")
@@ -531,6 +535,36 @@ class FindEventsForm(QtWidgets.QWidget):
         )
 
 
+class CombineTypesForm(QtWidgets.QWidget):
+    """A ``CombineTypes`` step: a new event type made of the events of
+    several."""
+
+    kind = "CombineTypes"
+    title = "Combine event types into a new one"
+
+    def __init__(self, step: CombineTypes | None = None, types=(), parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.types = _line("The event types whose events make the new type: 'pel, suc'")
+        self.name = _line("The name of the new event type: 'rew'")
+        self.keep = QtWidgets.QCheckBox("Keep the events of these types too")
+        self.keep.setChecked(True)
+        self.keep.setToolTip(
+            "Off: the events of these types become events of the new type, as a rename"
+        )
+        layout.addRow("Types", self.types)
+        layout.addRow("New type", self.name)
+        layout.addRow("", self.keep)
+        layout.addRow(QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}"))
+        if step is not None:
+            self.types.setText(names_text(step.types))
+            self.name.setText(step.name)
+            self.keep.setChecked(step.keep)
+
+    def value(self) -> CombineTypes:
+        return CombineTypes(parse_names(self.types.text()), self.name.text().strip(), self.keep.isChecked())
+
+
 class SelectTypesForm(QtWidgets.QWidget):
     """A ``SelectTypes`` step: keep the events of some types only."""
 
@@ -552,7 +586,9 @@ class SelectTypesForm(QtWidgets.QWidget):
         return SelectTypes(parse_names(self.types.text()))
 
 
-STEP_FORMS = {form.kind: form for form in (RelabelForm, FindEventsForm, SelectTypesForm)}
+STEP_FORMS = {
+    form.kind: form for form in (RelabelForm, FindEventsForm, CombineTypesForm, SelectTypesForm)
+}
 
 
 class StepDialog(QtWidgets.QDialog):
@@ -561,7 +597,8 @@ class StepDialog(QtWidgets.QDialog):
     and the dialog shows why.
 
     Args:
-        kind: ``"Relabel"``, ``"FindEvents"`` or ``"SelectTypes"``.
+        kind: ``"Relabel"``, ``"FindEvents"``, ``"CombineTypes"`` or
+            ``"SelectTypes"``.
         step: The step to edit, or None for a new one.
         types: The event types that the step is given, to name them.
     """

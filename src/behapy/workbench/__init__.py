@@ -23,6 +23,7 @@ tested without a display.
 
 from .jobs import PROGRESS, Job, JobPool, JobState, LogEntry
 from .recipes import (
+    CombineTypes,
     ErtRecipe,
     EventsRecipe,
     FindEvents,
@@ -44,6 +45,7 @@ from .session import (
 __all__ = [
     "PROGRESS",
     "BatchResult",
+    "CombineTypes",
     "ErtRecipe",
     "EventsRecipe",
     "FindEvents",

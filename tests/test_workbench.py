@@ -31,11 +31,12 @@ from intervaltree import Interval, IntervalTree
 import behapy
 from behapy import fp
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId
-from behapy.events import find_events
+from behapy.events import combine_events, find_events, mean_erts
 from behapy.templates import Group, Shrink
 from behapy import workbench
 from behapy.workbench import (
     PROGRESS,
+    CombineTypes,
     ErtRecipe,
     EventsRecipe,
     FindEvents,
@@ -625,6 +626,12 @@ RECIPES = {
         FindEvents("mag", "pel", direction="backward", bins=(0, 1, 10), labels=("near", "far")),
         FindEvents("mag", "pel", direction="backward", bins=2, labels=("early", "late")),
     ]),
+    # types combined into a new one, kept or replaced
+    "events_combined": EventsRecipe([
+        *STEPS[:2],
+        CombineTypes(["REWmag", "NOREWmag"], "anymag"),
+        CombineTypes("pel", "reward", keep=False),
+    ]),
     "erts": ErtRecipe("sig", (-1, 2), events=EVENTS),
     "erts_per_type": ErtRecipe(
         "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="baseline",
@@ -965,6 +972,21 @@ class RecipeTests(unittest.TestCase):
                         )
                         pd.testing.assert_frame_equal(got, frame, check_exact=True)
 
+    def test_types_combined(self):
+        recipe = RECIPES["events_combined"]
+        events = recipe.run(self.pre)
+        before = EventsRecipe(STEPS[:2]).run(self.pre)
+        expected = combine_events(before, ["REWmag", "NOREWmag"], "anymag")
+        expected = combine_events(expected, ["pel"], "reward", keep=False)
+        pd.testing.assert_frame_equal(events, expected, check_exact=True)
+        ids = events.index.get_level_values("event_id")
+        self.assertNotIn("pel", set(ids))
+        self.assertEqual((ids == "anymag").sum(), ((ids == "REWmag") | (ids == "NOREWmag")).sum())
+        self.assertEqual(CombineTypes("pel", "rew"), CombineTypes(["pel"], "rew", keep=1))
+        script = recipe.to_script(self.pre)
+        self.assertIn("from behapy.events import combine_events, find_events", script)
+        self.assertIn("combine_events(", script)
+
     def test_the_values_are_checked_and_kept_as_given(self):
         self.assertEqual(
             FindEvents(["mag"], "pel", reject=["x"], tolerance=np.float64(2), concatenate_as="m"),
@@ -982,6 +1004,9 @@ class RecipeTests(unittest.TestCase):
             lambda: FindEvents("mag", "pel", bins=[0.0, 1.0, 2.0]),
             lambda: FindEvents("mag", "pel", concatenate_as="m", direction="up"),
             lambda: Relabel("site", {}),
+            lambda: CombineTypes([], "rew"),
+            lambda: CombineTypes(["pel"], ""),
+            lambda: CombineTypes(["pel", "suc"], "pel"),
             lambda: ErtRecipe("sig", (-1, 2), quantity="raw"),
             lambda: ErtRecipe("sig", (-1, 2), method="mean"),
             lambda: ErtRecipe("sig", (-1, 2), mixed_methods="sometimes"),
@@ -1034,6 +1059,23 @@ class SummariesTests(unittest.TestCase):
         self.assertEqual(counts.loc[rec, "pel"], n)
         empty = summaries.event_counts(self.events.iloc[:0])
         self.assertEqual((len(empty), len(empty.columns)), (0, 0))
+
+    def test_the_summary_over_units_in_groups(self):
+        values = self.erts["dff"]
+        summary = summaries.ert_summary(self.erts, FS, unit="subject", by="label")
+        self.assertEqual(summary.index.names, ["label", "event_id", "offset_s"])
+        self.assertEqual(list(summary.columns), ["mean", "sd", "sem", "n"])
+        expected = mean_erts(values, unit="subject", by="label")
+        np.testing.assert_array_equal(summary.to_numpy(), expected.to_numpy())
+        np.testing.assert_array_equal(
+            summary.index.get_level_values("offset_s"),
+            expected.index.get_level_values("offset").to_numpy() / FS,
+        )
+        # each event a unit, by default
+        np.testing.assert_array_equal(
+            summaries.ert_summary(self.erts, FS)[["mean", "sem", "n"]].to_numpy(),
+            mean_erts(values, unit=None)[["mean", "sem", "n"]].to_numpy(),
+        )
 
     def test_the_summary_of_the_traces(self):
         summary = summaries.ert_summary(self.erts, FS)
@@ -1564,7 +1606,7 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(
             sorted(workbench.__all__),
             sorted([
-                "PROGRESS", "BatchResult", "ErtRecipe", "EventsRecipe", "FindEvents", "Job",
+                "PROGRESS", "BatchResult", "CombineTypes", "ErtRecipe", "EventsRecipe", "FindEvents", "Job",
                 "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
                 "RecordingEditor", "Relabel", "SelectTypes", "TemplateRecipe",
                 "preprocess_recordings", "recipe_from_dict", "recipe_to_dict",

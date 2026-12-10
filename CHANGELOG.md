@@ -270,6 +270,14 @@ preprocess again under a new derivative name.
   `fixed_window_erts` skips events without a data sample. `extract_erts`
   takes a Series, such as `Derivative.dff(signal)`, as a frame of one
   column, as `build_templates` does.
+- `combine_events(events, types, name, keep=True)` makes a new event
+  type of the events of several: each event of any of `types` again as
+  an event of type `name` (with `keep=False`, in place of them).
+- `mean_erts(erts, unit="subject", by=())` averages the traces of each
+  unit (each subject, or each value of other recording levels; `None`
+  for each event) and then the means of the units, in each group of the
+  levels of `by`, with the standard deviation and standard error across
+  the units and their number at each offset.
 - `extract_erts`, `build_templates`, `fit_event_scales` and
   `two_level_fit` take `progress=`, a function called as
   `progress(done, total, recording)` after each recording, for a window
@@ -378,7 +386,7 @@ preprocess again under a new derivative name.
 - `JobPool` keeps worker processes (`spawn`) that run calls with
   progress (`PROGRESS` stands for the callback), keeps their log records
   and warnings per job, and cancels a job by ending its worker.
-- `EventsRecipe` (steps `Relabel`, `FindEvents`, `SelectTypes`, after
+- `EventsRecipe` (steps `Relabel`, `FindEvents`, `CombineTypes`, `SelectTypes`, after
   leaving out the recordings of the values in `exclude_levels`, with
   their events and data, and the events of the types in
   `exclude_types`),
@@ -463,10 +471,15 @@ preprocess again under a new derivative name.
   tree, each checked to keep it or unchecked to leave it out before the
   steps: a type with its events, a value with its recordings, their
   events and their data; the
-  events recipe, its steps made in forms and the events per recording
+  events recipe, its steps made in forms (rename by a recording level,
+  find events, combine types into a new one, keep some types) and the events per recording
   and type after them (a step that fails says why); the event-related
-  traces, shown as the mean and standard error per type, as a heat map
-  of the traces of one type, or as the mean per recording; and the
+  traces, shown as the mean per type with the standard error or the
+  standard deviation, over the events or over the means of units (the
+  recordings, or the values of a recording level such as the subjects,
+  each counted once), or the same for one type in each group of a
+  recording level (each session, say); as a heat map of the traces of
+  one type; or as the mean per recording; and the
   templates with the scales of the events (held at zero or above, or
   not): on top, the templates of the checked types in their colours (the template of all recordings, or
   the mean and standard error of those of the recordings or groups),
