@@ -1558,7 +1558,8 @@ class LayerTests(unittest.TestCase):
         }
         self.assertEqual(
             set(found),
-            {"__init__.py", "jobs.py", "panels.py", "recipes.py", "session.py", "summaries.py"},
+            {"__init__.py", "imports.py", "jobs.py", "panels.py", "recipes.py", "session.py",
+             "summaries.py"},
         )
         self.assertEqual({k: v for k, v in found.items() if v}, {})
 
@@ -1667,8 +1668,8 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(
             sorted(workbench.__all__),
             sorted([
-                "PROGRESS", "BatchResult", "CombineTypes", "ErtRecipe", "EventsRecipe", "FindEvents", "Job",
-                "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
+                "PROGRESS", "BatchResult", "CombineTypes", "ErtRecipe", "EventsRecipe", "FindEvents",
+                "ImportSession", "Job", "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
                 "RecordingEditor", "Relabel", "SelectTypes", "TemplateRecipe",
                 "preprocess_recordings", "recipe_from_dict", "recipe_to_dict",
             ]),

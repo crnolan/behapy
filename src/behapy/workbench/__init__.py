@@ -19,8 +19,12 @@ tested without a display.
   ``recipe_from_dict`` give a recipe as JSON holds it, and back.
 - ``behapy.workbench.panels``: what a preview of preprocessing draws,
   panel by panel, for the dashboard and the app.
+- ``ImportSession`` (``behapy.workbench.imports``): an import profile
+  edited with undo, the scan of its sources, and the plan of the import
+  with the status of each row, for the Import tab.
 """
 
+from .imports import ImportSession
 from .jobs import PROGRESS, Job, JobPool, JobState, LogEntry
 from .recipes import (
     CombineTypes,
@@ -49,6 +53,7 @@ __all__ = [
     "ErtRecipe",
     "EventsRecipe",
     "FindEvents",
+    "ImportSession",
     "Job",
     "JobPool",
     "JobState",
