@@ -96,8 +96,9 @@ def get_events(
             ["event_id", "event_num"]
         )["offset"]
         merge_df = onsets.join(offsets, on=["event_id", "event_num"], how="left")
+        # (in seconds: a Timedelta is not made a float by astype)
         onsets["duration"] = (
-            (merge_df["offset"] - merge_df["timestamp"]).fillna(0).astype(float)
+            (merge_df["offset"] - merge_df["timestamp"]).dt.total_seconds().fillna(0.0)
         )
         df = (
             onsets[["timestamp", "duration", "event_id"]]

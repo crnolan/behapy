@@ -24,8 +24,8 @@ SRC = Path(behapy.__file__).parent
 REPO = Path(__file__).resolve().parents[1]
 FS = 10.0
 REC = RecordingId("s1", "a", "t", "1", "L")
-SUBCOMMANDS = ("desktop", "dashboard", "view", "preprocess", "tdt2bids", "medpc2csv",
-               "convert")
+SUBCOMMANDS = ("desktop", "dashboard", "view", "preprocess", "import", "tdt2bids",
+               "medpc2csv", "convert")
 
 
 def _project(root, recordings=(REC,), config=None):
@@ -244,21 +244,28 @@ class CommandTests(unittest.TestCase):
         ) as called:
             status, out, _ = _main("tdt2bids", "s.csv", "e.json", "root")
             self.assertEqual(status, 0)
-            self.assertEqual(out, "1 written, 1 skipped, 0 failed.\n")
             self.assertEqual(
-                _main("tdt2bids", "s.csv", "e.json", "root", "--sourcedata-root", "src")[0], 0
+                out,
+                "1 written, 1 skipped, 0 failed. (The skipped ones exist; --overwrite "
+                "replaces them.)\n",
+            )
+            self.assertEqual(
+                _main("tdt2bids", "s.csv", "e.json", "root", "--sourcedata-root", "src",
+                      "--overwrite")[0], 0
             )
         self.assertEqual(
             called.call_args_list,
-            [mock.call("s.csv", "e.json", "root", None),
-             mock.call("s.csv", "e.json", "root", "src")],
+            [mock.call("s.csv", "e.json", "root", None, False),
+             mock.call("s.csv", "e.json", "root", "src", True)],
         )
-        # a row that failed gives status 1
+        # a row that failed gives status 1, and is named by its line in the map
         with mock.patch.object(
             console, "tdt2bids", return_value=pd.Series(["written", "failed: no block"])
         ):
             status, out, _ = _main("tdt2bids", "s.csv", "e.json", "root")
-        self.assertEqual((status, out), (1, "1 written, 0 skipped, 1 failed.\n"))
+        self.assertEqual(
+            (status, out), (1, "Row 3 of the map: failed: no block\n1 written, 0 skipped, 1 failed.\n")
+        )
 
     def test_convert_is_the_converter(self):
         with tempfile.TemporaryDirectory() as root:

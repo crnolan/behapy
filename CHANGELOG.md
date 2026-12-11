@@ -594,6 +594,33 @@ preprocess again under a new derivative name.
   (`Dataset.raw_fingerprint`), and `preprocessed_is_stale` returns
   `"raw"` when they were written again with other data. The desktop app
   greys out such a stored result, as it does when the settings changed.
+- `behapy import <root> [--profile NAME]` and the package
+  `behapy.importers` import instrument data with an import profile,
+  `etc/import/<name>.json` (`Dataset.import_profiles`,
+  `load_import_profile`, `save_import_profile`): the format, the folder
+  of the sources, what each store becomes, and rules for the names, per
+  box of a rig, with edits by hand kept by the path of the source. The
+  sources are scanned (headers only), the plan is checked before
+  anything is written, and each row has a status: new, imported, source
+  changed, exists, skipped or problem. Only new rows are written unless
+  `--reimport-changed` or `--overwrite` is given; `--dry-run` and
+  `--plan FILE` report the plan. The rows of each import are saved as
+  `etc/import/<name>-<time>.csv`, in the form of a session map. The
+  formats are TDT blocks and the events of MedPC files.
+- `behapy tdt2bids` reads its session map as such a plan: it is checked
+  against the headers of the blocks first, files that exist are skipped
+  unless `--overwrite` is given (they were written again), each failed
+  row is named by its line in the map, and each file records its block
+  and store. A store of several channels failed (a 2-D array was
+  written as one channel); the map can choose one in a column
+  `tdt_channel`.
+- MedPC events can be moved onto the clock of the recording: `align`
+  pairs sync events seen by both devices, fits an offset and a drift,
+  and fails a run whose counts differ or whose fit misses a pair by more
+  than 0.05 s (`behapy.importers.align`).
+- `medpc.get_events` with an `offset_map` failed: the durations, as
+  Timedeltas, could not be made floats. They are seconds now.
+- `Dataset.create(root)` makes the folders of a new project.
 
 ### Known defects that stay
 

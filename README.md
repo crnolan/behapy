@@ -50,21 +50,24 @@ pip install -e . --no-deps
 ## The pipeline
 
 ```
-behapy tdt2bids <session_fn> <experiment_fn> <root> [--sourcedata-root DIR]
+behapy import <root> [--profile NAME]
 behapy dashboard <root>
 behapy preprocess <root> [<derivative>] [--overwrite]
 behapy view <root> [<derivative>]
 ```
 
-or, after `tdt2bids`, all of it in one window:
+or all of it, the import too, in one window:
 
 ```
 behapy desktop <root>
 ```
 
-1. **`behapy tdt2bids`** converts the TDT tanks that a sessions file
-   lists into raw recordings, one file per channel, and the events of
-   each run, under `<root>/rawdata`. `behapy medpc2csv <source_pattern>
+1. **`behapy import <root>`** imports the instrument data (TDT blocks,
+   MedPC files) that an import profile of the project describes into raw
+   recordings, one file per channel, and the events of each run, under
+   `<root>/rawdata`; see *Importing* below.
+   `behapy tdt2bids <session_fn> <experiment_fn> <root> [--overwrite]`
+   does it from a session map, as before. `behapy medpc2csv <source_pattern>
    <output_path> <config_fn>` converts MedPC files into two CSV files,
    the information of each file and the events of all of them.
 2. **`behapy dashboard <root>`** opens the preprocessing dashboard in a
@@ -113,6 +116,87 @@ behapy desktop <root>
 
 Each subcommand has `--help`. An error is printed as `ERROR: <message>`
 and gives exit status 1.
+
+## Importing
+
+An import profile, `etc/import/<name>.json`, says where the instrument
+data of a project are and what they become. The Import tab of the
+desktop app makes and edits it; `behapy import <root> [--profile NAME]`
+runs it. An example (the names are made up):
+
+```
+{
+  "format": "tdt",
+  "source_root": "//instrument-share/synapse",
+  "include": ["Rig1-*/*"],
+  "streams": [
+    {"store": "A405", "box": "A", "type": "isosbestic", "channel": "iso",
+     "label": "DLS"},
+    {"store": "A465", "box": "A", "type": "signal", "channel": "GCaMP",
+     "reference": "iso", "label": "DLS"}
+  ],
+  "events": [
+    {"store": "PrtA", "box": "A", "events": "events", "decode": "bits",
+     "names": {"0": "lp", "1": "mag"}},
+    {"store": "Cam1", "events": "sync", "decode": "bounded",
+     "names": {"1": "frame"}}
+  ],
+  "names": {
+    "subject": {"from": "notes", "field": "Subject", "split": "_",
+                "boxes": ["A", "B"], "short_ids": true},
+    "session": {"from": "path", "pattern": "([^/]+)$"},
+    "task": {"from": "session", "pattern": "^(?P<task>.+?)\\.\\d+$"},
+    "run": {"value": "01"}
+  },
+  "dots": true,
+  "edits": [{"source": "Rig1-0624/Mag-02", "box": "B", "subject": "S07"}]
+}
+```
+
+- **Sources** are found under `source_root` (a path relative to the
+  project, or `sourcedata/` when it is empty) and selected by the
+  `include` patterns: for `"tdt"` every block (a folder with a `.tsq`
+  file), for `"medpc"` every file whose name holds `Subject`.
+- **Stores** become raw channels (`streams`: type, channel, reference,
+  label; `store_channel` picks a channel of a store of several) and
+  events files (`events`: the name of the file, `"events"` or another
+  such as `"sync"`, and how its values are decoded: `"bits"` of a port
+  word, with `invert`; `"bounded"` values with offsets; `"medpc"`
+  arrays). A store has the **box** of the subject it belongs to; a store
+  without one belongs to every box of its block.
+- **Names**: each of subject, session, task and run is a `value`, a
+  regular expression on the `path` of the source, a field of the
+  `notes` of the source (the Synapse `Subject`, split into one subject
+  per box; `short_ids` completes `046139_40` to `046139` and `046140`),
+  the `start` of the recording, or made from another name. `dots` turns
+  `_` and `-` into `.`, since a name cannot hold `_`.
+- **Edits** change the names of a source (or of one box of it), the
+  label, channel, type or reference of one of its stores, or skip it;
+  they are kept by the path of the source, so a new scan keeps them.
+
+The import scans the headers of the sources, makes the **plan** (one
+row per channel of a recording and per events file of a run), checks
+it (names, types, a signal in every recording, references, two rows
+writing one file, sampling rates, a channel chosen for a store of
+several), and gives each row a status: *new*, *imported* (its file
+records this source, unchanged), *source changed*, *exists* (a file
+without a record, or from another source), *skipped* or *problem*. It
+writes the new rows; `--reimport-changed` adds those whose source
+changed, `--overwrite` every one. `--dry-run` writes nothing and
+`--plan FILE` writes the plan as a CSV file. Each channel and events
+file records its source (`Dataset.raw_sources`, `events_source`), and
+the rows of each import are saved beside the profile as
+`etc/import/<name>-<time>.csv`, in the form of a session map. A stored
+result of `preprocess` made from raw data imported again is reported
+stale (`"raw"`).
+
+MedPC events are on the clock of their box. `"align": {"to": "events",
+"by": {"ledon": "led"}}` on their store pairs the `ledon` events of the
+file with the `led` events of the run's events file (imported first),
+fits a line through the pairs (an offset and a drift), and fails the
+run when the counts differ or the line misses a pair by more than 0.05
+s; `{"offset": 1.5}` moves every event by a fixed time. The fit is
+recorded with the events file.
 
 ## The desktop app
 
@@ -207,6 +291,8 @@ still runs after the project is moved.
 ```
 <root>/
   etc/preprocess.json                  the preprocess config
+  etc/import/<name>.json               an import profile, and the plans
+  etc/import/<name>-<time>.csv         of its imports
   rawdata/sub-<s>/ses-<s>/
     fp/<stem>_channel-<c>.npy          a raw channel, with its .json
     <run>_events.csv                   the events of a run

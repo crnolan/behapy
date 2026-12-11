@@ -8,6 +8,8 @@ read and written through it, and every path is built here, from
 
     <root>/
       etc/preprocess.json                      the preprocess config
+      etc/import/<profile>.json                an import profile
+      etc/import/<profile>-<time>.csv          the plan of an import
       rawdata/sub-<subject>/ses-<session>/
         <run stem>_events.csv                  the events of a run
         fp/<stem>_channel-<channel>.npy|.json  a raw recording, per channel
@@ -41,6 +43,7 @@ the old format, is not read and is never written into.
 """
 from __future__ import annotations
 
+import datetime
 import enum
 import glob
 import hashlib
@@ -2167,3 +2170,97 @@ class Dataset:
             rec for rec in now & set(saved) if self._fingerprint(rec, source) != saved[rec]
         }
         return sorted(changed)
+
+    # ------------------------------------------------------------------
+    # Import profiles and records (behapy.importers)
+
+    @classmethod
+    def create(cls, root) -> "Dataset":
+        """Make the folders of a new project, ``rawdata/`` and ``etc/``,
+        and its ``dataset_description.json``; a folder that is a project
+        already is kept as it is.
+
+        Raises:
+            FileExistsError: ``root`` is a file.
+        """
+        root = Path(root)
+        if root.exists() and not root.is_dir():
+            raise FileExistsError(f"{root} is a file, not a folder.")
+        for folder in ("rawdata", "etc"):
+            (root / folder).mkdir(parents=True, exist_ok=True)
+        description = root / _DESCRIPTION_FILE
+        if not description.exists():
+            data = {"Name": root.resolve().name, "BIDSVersion": _BIDS_VERSION,
+                    "DatasetType": "raw"}
+            _write_atomic(description, lambda file: file.write(_json_bytes(data)))
+        return cls(root)
+
+    def import_profile_path(self, name: str) -> Path:
+        """Path of an import profile, ``etc/import/<name>.json``.
+
+        Raises:
+            ValueError: The name is not letters, digits and ``-``,
+                starting with a letter or a digit.
+        """
+        if not isinstance(name, str) or not PROFILE_RE.fullmatch(name):
+            raise ValueError(
+                f"The name of an import profile is letters, digits and '-', starting "
+                f"with a letter or a digit, not {name!r}."
+            )
+        return self.root / "etc" / "import" / f"{name}.json"
+
+    def import_profiles(self) -> list[str]:
+        """The names of the import profiles of the project, sorted."""
+        folder = self.root / "etc" / "import"
+        if not folder.is_dir():
+            return []
+        return sorted(fn.stem for fn in folder.glob("*.json") if PROFILE_RE.fullmatch(fn.stem))
+
+    def load_import_profile(self, name: str) -> dict:
+        """The JSON data of an import profile
+        (``behapy.importers.Profile.from_dict`` reads it).
+
+        Raises:
+            FileNotFoundError: The project has no such profile.
+            ValueError: A bad name, or a file that is not a JSON object.
+        """
+        fn = self.import_profile_path(name)
+        if not fn.exists():
+            known = ", ".join(self.import_profiles()) or "none"
+            raise FileNotFoundError(
+                f"The project has no import profile {name!r} ({fn}); its profiles: {known}."
+            )
+        with open(fn, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        if not isinstance(data, dict):
+            raise ValueError(f"{fn} does not hold a JSON object.")
+        return data
+
+    def save_import_profile(self, name: str, data: dict) -> Path:
+        """Write an import profile from its JSON data
+        (``Profile.to_dict``)."""
+        fn = self.import_profile_path(name)
+        if not isinstance(data, dict):
+            raise TypeError(f"An import profile is a dict, not {type(data).__name__}.")
+        encoded = _json_bytes(data)
+        return _write_atomic(fn, lambda file: file.write(encoded))
+
+    def save_import_record(self, name: str, table: pd.DataFrame, when=None) -> Path:
+        """Write the plan of an import beside its profile, as
+        ``etc/import/<name>-<YYYYMMDD-HHMMSS>.csv`` (``-2``, ``-3``, ...
+        added when that file exists).
+
+        Args:
+            name: The name of the profile.
+            table: The rows, in the form of a session map.
+            when: The time of the import; now when None.
+        """
+        folder = self.import_profile_path(name).parent
+        stamp = (when or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+        fn = folder / f"{name}-{stamp}.csv"
+        count = 1
+        while fn.exists():
+            count += 1
+            fn = folder / f"{name}-{stamp}-{count}.csv"
+        data = table.to_csv(index=False, lineterminator="\n").encode("utf-8")
+        return _write_atomic(fn, lambda file: file.write(data))
