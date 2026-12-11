@@ -5,8 +5,10 @@ make the same summaries of the tables of a recipe or of a saved
 analysis.
 
 - ``event_counts``: the events per recording and event type.
-- ``ert_summary``: the mean, standard error and number of the
-  event-related traces per event type and offset.
+- ``ert_summary``: the mean of the event-related traces per event type
+  and offset, with their spread across events or across the means of
+  units (subjects, say), in each group of a recording level
+  (``behapy.events.mean_erts``).
 - ``ert_matrix``: the traces of one event type, one row per event.
 - ``ert_recording_means``: the mean trace of one event type per
   recording.
@@ -34,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 from behapy.dataset import RecordingId
+from behapy.events import mean_erts
 
 __all__ = [
     "ert_matrix",
@@ -84,27 +87,30 @@ def _seconds(index: pd.Index, fs: float) -> pd.Index:
     return pd.Index(np.asarray(index, dtype=float) / fs, name="offset_s")
 
 
-def ert_summary(erts: pd.DataFrame, fs: float) -> pd.DataFrame:
-    """The mean trace of each event type, with its spread.
+def ert_summary(erts: pd.DataFrame, fs: float, unit=None, by=()) -> pd.DataFrame:
+    """The mean trace of each event type, with its spread, in each group.
 
     Args:
         erts: The traces, as ``extract_erts`` returns them.
         fs: The sampling rate of the traces in Hz.
+        unit: As in ``behapy.events.mean_erts``: the recording levels
+            whose values make a unit, whose traces are averaged before
+            the units are; None (the default) makes each event a unit.
+        by: As in ``mean_erts``: the recording levels whose values make
+            the groups; none for one group.
 
     Returns:
-        Indexed by ``event_id`` and ``offset_s`` (the offset in seconds),
-        sorted; the columns ``mean``, ``sem`` (the standard error of the
-        mean over the events, NaN for one event) and ``n`` (the number
-        of events with a value there).
+        Indexed by the levels of ``by``, ``event_id`` and ``offset_s``
+        (the offset in seconds), sorted; the columns ``mean``, ``sd``
+        and ``sem`` (the standard deviation and the standard error of
+        the means of the units, or of the events, NaN for one) and
+        ``n`` (the number of units, or of events, with a value there).
     """
-    values = _traces(erts)
-    grouped = values.groupby(level=["event_id", "offset"])
-    summary = pd.DataFrame(
-        {"mean": grouped.mean(), "sem": grouped.sem(), "n": grouped.count()}
-    ).sort_index()
-    offsets = summary.index.get_level_values("offset")
+    summary = mean_erts(_traces(erts), unit=unit, by=by)
+    names = summary.index.names
+    arrays = [summary.index.get_level_values(n) for n in names[:-1]]
     summary.index = pd.MultiIndex.from_arrays(
-        [summary.index.get_level_values("event_id"), _seconds(offsets, fs)]
+        [*arrays, _seconds(summary.index.get_level_values("offset"), fs)]
     )
     return summary
 

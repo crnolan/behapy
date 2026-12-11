@@ -213,6 +213,59 @@ def find_events(
     return found.set_index("event_id", append=True).sort_index()
 
 
+def combine_events(
+    events: pd.DataFrame,
+    types: str | Iterable[str],
+    name: str,
+    *,
+    keep: bool = True,
+) -> pd.DataFrame:
+    """A new event type made of the events of several: each event of any
+    of ``types`` again as an event of type ``name``.
+
+    For example ``combine_events(events, ["pel", "suc"], "rew")`` adds a
+    ``rew`` event at each pellet and each sucrose delivery. Each event
+    gives one new event with its columns, so two events of the types at
+    one onset give two.
+
+    Args:
+        events: An events frame (see ``check_events``).
+        types: The event types whose events are combined: one name or
+            several.
+        name: The type of the new events. It may be a type that the
+            events hold already, which then has the new events too.
+        keep: Whether the events of ``types`` stay as they are. With
+            False they are replaced by the new events, as a rename of
+            the types to ``name``.
+
+    Returns:
+        The events with the new ones, as an events frame sorted by its
+        index (the recording levels, ``onset``, ``event_id``), as
+        ``find_events`` returns them with ``concatenate_as``. A type of
+        ``types`` without events adds none.
+
+    Raises:
+        ValueError: If ``events`` is not an events frame, ``types`` is
+            empty, or ``keep`` is True and ``name`` is one of ``types``,
+            which would repeat its events.
+    """
+    check_events(events)
+    types = [types] if isinstance(types, str) else list(types)
+    if not types:
+        raise ValueError("types must name at least one event type")
+    if keep and name in types:
+        raise ValueError(
+            f"name {name!r} is one of types, so its events would be repeated; "
+            "give another name, or keep=False to rename the types to it"
+        )
+    of_types = events.index.get_level_values("event_id").isin(types)
+    new = events.loc[of_types].reset_index("event_id")
+    new["event_id"] = name
+    new = new.set_index("event_id", append=True).reorder_levels(events.index.names)
+    rest = events if keep else events.loc[~of_types]
+    return pd.concat([rest, new]).sort_index()
+
+
 def _find_events_columns(
     events: pd.DataFrame,
     reference,
@@ -655,3 +708,85 @@ def extract_erts(
         if progress is not None:
             progress(done, total, key)
     return pd.concat(ert_dfs, axis=0, names=id_names).sort_index()
+
+
+def mean_erts(
+    erts: pd.DataFrame | pd.Series,
+    unit: str | Iterable[str] | None = "subject",
+    by: str | Iterable[str] = (),
+) -> pd.DataFrame:
+    """The mean event-related trace of each event type, with its spread
+    across units, in each group.
+
+    The traces of each unit (each subject, say) are averaged first, over
+    all of its events of a type in a group; then the means of the units
+    are averaged, so that each unit counts once whatever its number of
+    events. For example ``mean_erts(erts, unit="subject",
+    by="session")`` gives, for each session and event type, the mean of
+    the subject means and their spread across the subjects.
+
+    Args:
+        erts: The traces, as ``extract_erts`` returns them, of one
+            column (a Series is taken as one column).
+        unit: The recording levels whose values make a unit: one name,
+            such as ``"subject"``, or several (all the recording levels
+            make each recording a unit). None makes each event a unit:
+            the mean over the events, and their spread.
+        by: The recording levels whose values make the groups, such as
+            ``"session"`` or ``["task", "session"]``; none for one group.
+            They are not levels of ``unit``.
+
+    Returns:
+        Indexed by the levels of ``by``, ``event_id`` and ``offset`` (the
+        number of samples from the event, as in ``extract_erts``),
+        sorted; the columns ``mean`` (the mean of the unit means),
+        ``sd`` (their standard deviation, NaN for one unit), ``sem``
+        (their standard error, ``sd`` over the square root of ``n``) and
+        ``n`` (the number of units with a value at that offset). A unit
+        whose traces have no value at an offset is not counted there.
+
+    Raises:
+        ValueError: If ``erts`` has more than one column, a level of
+            ``unit`` or ``by`` is not one of its recording levels, or one
+            level is in both.
+    """
+    if isinstance(erts, pd.DataFrame):
+        if erts.shape[1] != 1:
+            raise ValueError(
+                f"erts must have one column, not {list(erts.columns)}: "
+                "select one, as erts[[column]]"
+            )
+        values = erts.iloc[:, 0]
+    else:
+        values = erts
+    for level in ("event_id", "offset"):
+        if level not in values.index.names:
+            raise ValueError(
+                f"erts must be indexed as extract_erts returns them, with {level!r}"
+            )
+    recording = [
+        n for n in values.index.names if n not in ("onset", "event_id", "time", "offset")
+    ]
+
+    def names(value, what) -> list:
+        value = [] if value is None else [value] if isinstance(value, str) else list(value)
+        wrong = [n for n in value if n not in recording]
+        if wrong:
+            raise ValueError(
+                f"{what} must name recording levels of erts ({recording}), not {wrong}"
+            )
+        return value
+
+    by = names(by, "by")
+    unit = None if unit is None else names(unit, "unit")
+    if unit is not None and set(unit) & set(by):
+        raise ValueError(f"{sorted(set(unit) & set(by))} cannot be in both unit and by")
+    keys = [*by, "event_id", "offset"]
+    if unit is not None:
+        values = values.groupby(level=[*by, *unit, "event_id", "offset"], dropna=False).mean()
+    grouped = values.groupby(level=keys, dropna=False)
+    summary = pd.DataFrame(
+        {"mean": grouped.mean(), "sd": grouped.std(), "n": grouped.count()}
+    )
+    summary["sem"] = summary["sd"] / np.sqrt(summary["n"])
+    return summary[["mean", "sd", "sem", "n"]].sort_index()

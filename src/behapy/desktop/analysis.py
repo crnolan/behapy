@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
 _STEP_NAMES = {
     "Relabel": "Rename by a recording level…",
     "FindEvents": "Find events…",
+    "CombineTypes": "Combine types into a new one…",
     "SelectTypes": "Keep some types…",
 }
 _KINDS = {"erts": ErtRecipe, "templates": TemplateRecipe}
