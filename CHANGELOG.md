@@ -470,7 +470,7 @@ preprocess again under a new derivative name.
 
 ### The desktop app (preprocessing)
 
-- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`) opens the desktop app, a Qt (PySide6) window on the workbench that needs PySide6 and pyqtgraph, with a tab for preprocessing and one for event extraction on the same project. Its plots follow the light or dark mode of the system, and change when it does. The preprocessing tab does what the dashboard does, on the same files: the table of the recordings with what each has for preprocessing (rejections file and intervals, settings, a problem with its config, and the method of each signal stored in the chosen derivative); the raw trace of the open recording, one plot per channel, downsampled as the dashboard draws it or at the full rate; two modes on the trace (Shift and a drag rejects, or sets the reference window; a double click removes an interval), a click that selects a rejected interval and keys on it (I and K mark its step instrument or keep, D takes the mark off, Delete removes it), saved at once, with undo and redo; the config of the project in a form made from `CONFIG_FIELDS`, saved as it changes, with a value the config refuses shown and not saved; the seconds rejected at the start of the recording (`reject_start_s`, drawn on the trace), and its reference window, typed or drawn, with what its settings file holds and the config it gets; a preview, made in a worker process, of what `preprocess` would store, in the panels of the dashboard linked to the trace's time axis, with the marks of a joint fit and its whole fit record in a tree (a recording that the chosen derivative stores opens with the stored result there, and the preview, stored or made, is greyed out with a note of what changed once it is no longer what `preprocess` would store); and preprocessing of the selected recordings, or of all, into a derivative in a worker, with progress, cancel and the counts at the end. The log of the window holds the warnings of its jobs.
+- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`) opens the desktop app, a Qt (PySide6) window on the workbench that needs PySide6 and pyqtgraph, with a tab for preprocessing and one for event extraction on the same project (and, first, one for the import; see Importing). Its plots follow the light or dark mode of the system, and change when it does. The preprocessing tab does what the dashboard does, on the same files: the table of the recordings with what each has for preprocessing (rejections file and intervals, settings, a problem with its config, and the method of each signal stored in the chosen derivative); the raw trace of the open recording, one plot per channel, downsampled as the dashboard draws it or at the full rate; two modes on the trace (Shift and a drag rejects, or sets the reference window; a double click removes an interval), a click that selects a rejected interval and keys on it (I and K mark its step instrument or keep, D takes the mark off, Delete removes it), saved at once, with undo and redo; the config of the project in a form made from `CONFIG_FIELDS`, saved as it changes, with a value the config refuses shown and not saved; the seconds rejected at the start of the recording (`reject_start_s`, drawn on the trace), and its reference window, typed or drawn, with what its settings file holds and the config it gets; a preview, made in a worker process, of what `preprocess` would store, in the panels of the dashboard linked to the trace's time axis, with the marks of a joint fit and its whole fit record in a tree (a recording that the chosen derivative stores opens with the stored result there, and the preview, stored or made, is greyed out with a note of what changed once it is no longer what `preprocess` would store); and preprocessing of the selected recordings, or of all, into a derivative in a worker, with progress, cancel and the counts at the end. The log of the window holds the warnings of its jobs.
 - The desktop app has the behapy logo, in a soft green app-icon version, as its window and taskbar icon. The logo files (SVG, PNG, ICO and ICNS) are in `docs/logo` of the repository.
 - The trace is drawn from a min/max pyramid of each channel, one (max,
   min) pair per bin of half a pixel to a pixel, aligned to the data, so
@@ -621,6 +621,32 @@ preprocess again under a new derivative name.
 - `medpc.get_events` with an `offset_map` failed: the durations, as
   Timedeltas, could not be made floats. They are seconds now.
 - `Dataset.create(root)` makes the folders of a new project.
+- `profile_from_map(..., keep_names=True)` keeps the names of each block
+  of a session map as edits, so that the plan of the profile gives the
+  rows of the map and the rules name the blocks that the map does not
+  have.
+- `behapy.workbench.ImportSession` is the import of a project without a
+  window: the profile edited with undo and redo (the roles of the
+  stores, the rules of the names, edits of rows, rows and sources left
+  out, a profile made from a session map), the scan, the plan with its
+  status, the names a source gets, what an import would replace (with
+  the rejected intervals and the stored results that depend on it), a
+  preview of the channels of a recording, and the import, as calls for
+  the worker processes of a window.
+- The desktop app has an Import tab, the first of three: the source and
+  its scan, the stores with a form for the role of each, the rules of
+  the names with what they give the selected source, and the plan with
+  the status of each row, its problems, edits by hand (a double click on
+  a name, label, channel, type, reference or events file; a right click
+  to leave rows or sources out), and the channels of the selected
+  recording as recorded. The profile is written at every change, with
+  undo and redo; a profile can be made from a session map. The import
+  runs in a worker with progress and cancel; with *Overwrite*, the files
+  it replaces are listed first. *New project…* makes a project, and
+  *Open in Preprocessing* goes on to the recordings imported. The app
+  opens on the Import tab without a project, and on the preprocessing
+  tab with one; the preprocessing tab reads the recordings again when it
+  is shown.
 
 ### Known defects that stay
 

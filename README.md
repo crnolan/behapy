@@ -204,12 +204,29 @@ recorded with the events file.
 behapy desktop <root>
 ```
 
-`behapy desktop` opens the desktop app, a window with two tabs on one
-project (the root can be left out and the project opened from the
-window). It needs the extra `desktop`. The dashboard and the viewer stay
-as they are; the app does what they do on the same files, and adds event
-extraction.
+`behapy desktop` opens the desktop app, a window with three tabs on one
+project (the root can be left out and the project opened, or made, from
+the window). It needs the extra `desktop`. The dashboard and the viewer
+stay as they are; the app does what they do on the same files, and adds
+the import and event extraction.
 
+- **Import** makes and runs an import profile (see Importing): the
+  format and the folder of the sources, a scan of their headers, the
+  stores it found with a form that gives each a role (a channel of a
+  recording or an events file, per box), the rules of the names with
+  what they give for the selected source, and the plan with the status
+  of each row, its problems, and the channels of the selected recording
+  as they were recorded. A double click changes a name, label, channel,
+  type, reference or events file of the selected rows (an edit, marked
+  `*`), and a right click leaves rows or sources out. The profile is
+  written at every change, with undo and redo. *From session map…*
+  makes it from the session map and `experiment.json` of `tdt2bids`,
+  with the names of the blocks of the map kept as edits. *Import*
+  writes the new rows, or with its options the changed ones or every
+  one (the files it replaces are listed first, with their rejected
+  intervals and the derivatives that store them), and *Open in
+  Preprocessing* goes on to the recordings. *New project…* makes the
+  folders of a new project.
 - **Preprocessing** is the dashboard in a window: the table of the
   recordings with what each has for preprocessing, the raw trace of the
   open recording, two modes (Shift and a drag rejects, or sets the
@@ -486,6 +503,16 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
   `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes
   what the app draws of the traces and templates, as frames, and
   `template_fit` the fit of the templates on the trace of a recording.
+  `ImportSession(root)` is the Import tab without a window: an import
+  profile edited with undo, the scan, the plan with its status, and the
+  import, as calls for a `JobPool`.
+- **`behapy.importers`**: the import of instrument data (see
+  Importing). `Profile` is an import profile, `scan_sources` reads the
+  headers of the sources, `plan_project` makes and checks the plan with
+  the status of each row, `run_import` writes it and `record_import`
+  saves its record; `import_project(dataset, profile)` does all of it.
+  An importer of another format subclasses `Importer` (`find`, `scan`,
+  `read`) and is registered with `register`.
 - **`behapy.simulate`**: simulated recordings with a known truth, for
   testing a pipeline or an analysis. `simulate_events` draws the events
   of a schedule (`RandomRatio`, `RandomInterval`) with a variable

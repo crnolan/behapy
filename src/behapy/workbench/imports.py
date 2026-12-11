@@ -33,11 +33,16 @@ from behapy.importers import (
     StreamStore,
     importer,
     plan_project,
+    profile_from_map,
+    read_experiment,
+    read_session_map,
     record_import,
+    relative_root,
     row_recording,
     run_import,
     scan_sources,
     select,
+    source_names,
     source_root,
 )
 
@@ -196,7 +201,7 @@ class ImportSession:
         if "format" in fields:
             importer(fields["format"])
         if "include" in fields:
-            fields["include"] = [str(p) for p in fields["include"] if str(p).strip()]
+            fields["include"] = [str(p).strip() for p in fields["include"] if str(p).strip()]
         return self.change(replace(self.profile, **fields))
 
     def set_streams(self, roles) -> bool:
@@ -216,13 +221,17 @@ class ImportSession:
         rule = NameRule.from_dict(rule) if isinstance(rule, dict) else rule
         return self.change(replace(self.profile, names={**self.profile.names, name: rule}))
 
-    def assign_store(self, store: str, role: str, **values) -> bool:
+    def assign_store(self, store: str, role: str, previous_box: str | None = None,
+                     **values) -> bool:
         """Give a store of the scan a role: ``"stream"``, ``"events"`` or
         ``""`` (none); the values are those of a ``StreamStore`` or an
-        ``EventStore``. A store keeps one role per box."""
+        ``EventStore``. A store keeps one role per box: the role of the
+        store in ``previous_box`` (by default the box of the values) is
+        replaced."""
         box = values.get("box", "")
-        streams = [r for r in self.profile.streams if not (r.store == store and r.box == box)]
-        events = [r for r in self.profile.events if not (r.store == store and r.box == box)]
+        old = box if previous_box is None else previous_box
+        streams = [r for r in self.profile.streams if not (r.store == store and r.box in (box, old))]
+        events = [r for r in self.profile.events if not (r.store == store and r.box in (box, old))]
         if role == "stream":
             streams.append(StreamStore(store, **values))
         elif role == "events":
@@ -272,6 +281,35 @@ class ImportSession:
         for source in sources:
             profile = profile.with_edit(source, skip=skip)
         return self.change(profile)
+
+    def from_session_map(self, map_fn, experiment_fn=None, source_folder=None) -> bool:
+        """Make the profile from a session map of ``behapy tdt2bids`` (and
+        its ``experiment.json``): the roles of its stores, and the names
+        of its blocks kept as edits (``profile_from_map``). The format
+        becomes ``tdt``.
+
+        Args:
+            map_fn: The session map.
+            experiment_fn: The ``experiment.json``, or None.
+            source_folder: The folder that the blocks of the map are in;
+                None keeps the source root of the profile.
+        """
+        table = read_session_map(map_fn)
+        experiment = read_experiment(experiment_fn) if experiment_fn else None
+        root = (self.profile.source_root if source_folder is None
+                else relative_root(self.dataset, source_folder))
+        made = profile_from_map(table, experiment, source_root=root, keep_names=True)
+        return self.change(replace(made, include=list(self.profile.include),
+                                   copy_sources=self.profile.copy_sources))
+
+    def names_of(self, source: str) -> tuple:
+        """``(names, problems)`` of one scanned source: each of
+        ``NAME_FIELDS`` to its names by box, as the rules give them
+        (``behapy.importers.source_names``)."""
+        for info in self.sources:
+            if info.path == source:
+                return source_names(info, self.profile)
+        raise KeyError(f"No source {source!r} was scanned.")
 
     def can_undo(self) -> bool:
         return bool(self._undo)

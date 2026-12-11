@@ -15,7 +15,7 @@ import pandas as pd
 
 from ..dataset import Dataset, RecordingId, name_problem
 from .base import EVENTS, STREAM, SourceInfo
-from .profile import NAME_FIELDS, ROW_FIELDS, STREAM_TYPES, EventStore, Profile, StreamStore
+from .profile import NAME_FIELDS, ROW_FIELDS, STREAM_TYPES, Edit, EventStore, Profile, StreamStore
 
 __all__ = [
     "PLAN_COLUMNS",
@@ -523,14 +523,20 @@ def _names_of(event_names, label: str) -> dict:
 
 
 def profile_from_map(table: pd.DataFrame, experiment: dict | None = None,
-                     source_root: str = "", fmt: str = "tdt") -> Profile:
+                     source_root: str = "", fmt: str = "tdt", keep_names: bool = False) -> Profile:
     """A profile from a session map and an ``experiment.json``.
 
     Each store gets the role that most of its rows give it (type,
     channel, reference and label of a stream; events file and decoding
     of an epoc), and each event store its names and ``invert_events``
-    from the experiment. The name rules are the defaults: the map gave
-    the names row by row.
+    from the experiment. The name rules are the defaults.
+
+    Args:
+        keep_names: Whether the names of each block, and the fields of a
+            row that differ from the role of its store, are kept as
+            edits, so that the plan of the profile gives the rows of the
+            map; the rules then name the blocks that the map does not
+            have.
     """
     plan = plan_from_map(table)
     experiment = experiment or {}
@@ -549,5 +555,28 @@ def profile_from_map(table: pd.DataFrame, experiment: dict | None = None,
             names=_names_of(experiment.get("event_names"), name),
             invert=bool(experiment.get("invert_events", False)) and decode == "bits",
         ))
-    return Profile(format=fmt, source_root=source_root, streams=streams, events=events)
+    edits = _map_edits(plan, streams, events) if keep_names else []
+    return Profile(format=fmt, source_root=source_root, streams=streams, events=events,
+                   edits=edits)
+
+
+def _map_edits(plan: pd.DataFrame, streams, events) -> list:
+    roles = {(r.store, None): r for r in streams}
+    roles.update({(r.store, r.events): r for r in events})
+    edits = []
+    for source, rows in plan.groupby("source", sort=True):
+        names = rows[list(NAME_FIELDS)].drop_duplicates()
+        shared = len(names) == 1
+        if shared:
+            edits.append(Edit(source, values=names.iloc[0].to_dict()))
+        for _, row in rows.iterrows():
+            values = {} if shared else {n: row[n] for n in NAME_FIELDS}
+            if row["kind"] == STREAM:
+                role = roles[(row["store"], None)]
+                for key in ("label", "channel", "type", "reference"):
+                    if row[key] != getattr(role, key):
+                        values[key] = row[key]
+            if values:
+                edits.append(Edit(source, store=row["store"], values=values))
+    return edits
 

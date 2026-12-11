@@ -523,6 +523,32 @@ class SessionMapTests(_Project):
         pd.testing.assert_frame_equal(plan_to_map(plan_from_map(table)).fillna(""),
                                       table.fillna(""))
 
+    def test_a_profile_that_keeps_the_names_of_the_map(self):
+        table = pd.read_csv(io.StringIO(self.MAP), dtype=str)
+        profile = profile_from_map(table, source_root="src", keep_names=True)
+        self.assertEqual(profile.edits[0].values,
+                         {"subject": "S1", "session": "Mag.01", "task": "Mag", "run": "01"})
+        plan, status = self.plan(profile)
+        self.assertEqual(set(status), {"new"})
+        # the plan of a block of the map gives its rows
+        ours = plan_to_map(plan[plan["source"] == "Rig1/Mag-01"])
+        theirs = table[table["block"] == "Rig1/Mag-01"]
+        pd.testing.assert_frame_equal(
+            ours.sort_values("tdt_id").reset_index(drop=True).fillna(""),
+            theirs.sort_values("tdt_id").reset_index(drop=True).fillna(""),
+        )
+        # a block that the map does not have is named by the rules
+        other = plan[plan["source"] == "Rig1/Mag-02"]
+        self.assertEqual(set(other["session"]), {"Mag.02"})
+        self.assertEqual(set(other["edited"]), {""})
+        # names that differ between the stores of a block are kept by store
+        two = table.copy()
+        two.loc[1, "subject"] = "S2"
+        profile = profile_from_map(two, source_root="src", keep_names=True)
+        plan, _ = self.plan(profile)
+        ours = plan[plan["source"] == "Rig1/Mag-01"].set_index("store")
+        self.assertEqual((ours.loc["A465", "subject"], ours.loc["A405", "subject"]), ("S1", "S2"))
+
     def test_tdt2bids_through_the_import(self):
         session_fn, experiment_fn = self.write()
         out, err = io.StringIO(), io.StringIO()

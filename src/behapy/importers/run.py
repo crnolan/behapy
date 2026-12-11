@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,7 +33,10 @@ __all__ = [
     "scan_sources",
     "plan_project",
     "plan_session_map",
+    "read_experiment",
+    "read_session_map",
     "record_import",
+    "relative_root",
     "run_import",
     "source_record",
 ]
@@ -99,6 +103,30 @@ def plan_project(dataset: Dataset, profile: Profile, sources) -> tuple:
     plan = make_plan(sources, profile)
     plan = check_plan(plan, {s.path: s for s in sources}, imp.decodes)
     return plan, plan_status(plan, dataset, profile.format)
+
+
+def read_session_map(fn) -> pd.DataFrame:
+    """A session map of ``behapy tdt2bids``, every column as text."""
+    return pd.read_csv(fn, dtype=str)
+
+
+def read_experiment(fn) -> dict:
+    """An ``experiment.json``: ``event_names`` and ``invert_events``."""
+    with open(fn, "r", encoding="utf-8") as file:
+        data = json.load(file)
+    if not isinstance(data, dict):
+        raise ValueError(f"{fn} does not hold a JSON object.")
+    return data
+
+
+def relative_root(dataset: Dataset, folder) -> str:
+    """The ``source_root`` of a profile for a folder: relative to the
+    project (with ``/``) when it is in it, else the absolute path."""
+    folder = Path(folder).resolve()
+    try:
+        return folder.relative_to(dataset.root.resolve()).as_posix()
+    except ValueError:
+        return str(folder)
 
 
 def plan_session_map(dataset: Dataset, table: pd.DataFrame, experiment: dict | None,

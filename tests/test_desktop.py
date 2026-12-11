@@ -1734,8 +1734,8 @@ def test_only_public_names_of_the_core_and_the_workbench():
     }
     assert set(found) == {
         "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
-        "icon.py", "recipe_forms.py", "theme.py", "trace.py", "views.py", "widgets.py",
-        "window.py",
+        "icon.py", "importing.py", "recipe_forms.py", "theme.py", "trace.py", "views.py",
+        "widgets.py", "window.py",
     }
     assert {k: v for k, v in found.items() if v} == {}
 
