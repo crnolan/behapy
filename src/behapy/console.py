@@ -73,7 +73,7 @@ def tdt2bids(
     experiment_fn: str,
     bids_root: str,
     sourcedata_root: str | None = None,
-) -> None:
+):
     """Convert TDT tanks into BIDS format.
 
     Args:
@@ -85,12 +85,15 @@ def tdt2bids(
         sourcedata_root: Path to which the entries in the sessions file are
                          relative; if None, the location of the sessions file
                          is used.
+
+    Returns:
+        The result of each row of the session map (``tdt.convert_block``).
     """
     from .tdt import convert_block, load_experiment_params, load_session_tank_map
 
     session_df = load_session_tank_map(session_fn, sourcedata_root)
     ep = load_experiment_params(experiment_fn)
-    convert_block(session_df, Path(bids_root), ep["event_names"], ep["invert_events"])
+    return convert_block(session_df, Path(bids_root), ep["event_names"], ep["invert_events"])
 
 
 def medpc2csv(source_pattern: str, output_path: str, config_fn: str) -> None:
@@ -270,8 +273,14 @@ def _run_desktop(args) -> int:
 
 
 def _run_tdt2bids(args) -> int:
-    tdt2bids(args.session_fn, args.experiment_fn, args.root, args.sourcedata_root)
-    return 0
+    results = tdt2bids(args.session_fn, args.experiment_fn, args.root, args.sourcedata_root)
+    failed = int(results.str.startswith("failed").sum())
+    written = int((results == "written").sum())
+    print(
+        f"{written} written, {int((results == 'skipped').sum())} skipped, "
+        f"{failed} failed."
+    )
+    return 1 if failed else 0
 
 
 def _run_medpc2csv(args) -> int:

@@ -237,8 +237,14 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(opened.call_args_list, [mock.call([root]), mock.call([])])
 
     def test_tdt2bids_passes_its_arguments(self):
-        with mock.patch.object(console, "tdt2bids") as called:
-            self.assertEqual(_main("tdt2bids", "s.csv", "e.json", "root")[0], 0)
+        import pandas as pd
+
+        with mock.patch.object(
+            console, "tdt2bids", return_value=pd.Series(["written", "skipped"])
+        ) as called:
+            status, out, _ = _main("tdt2bids", "s.csv", "e.json", "root")
+            self.assertEqual(status, 0)
+            self.assertEqual(out, "1 written, 1 skipped, 0 failed.\n")
             self.assertEqual(
                 _main("tdt2bids", "s.csv", "e.json", "root", "--sourcedata-root", "src")[0], 0
             )
@@ -247,6 +253,12 @@ class CommandTests(unittest.TestCase):
             [mock.call("s.csv", "e.json", "root", None),
              mock.call("s.csv", "e.json", "root", "src")],
         )
+        # a row that failed gives status 1
+        with mock.patch.object(
+            console, "tdt2bids", return_value=pd.Series(["written", "failed: no block"])
+        ):
+            status, out, _ = _main("tdt2bids", "s.csv", "e.json", "root")
+        self.assertEqual((status, out), (1, "1 written, 0 skipped, 1 failed.\n"))
 
     def test_convert_is_the_converter(self):
         with tempfile.TemporaryDirectory() as root:

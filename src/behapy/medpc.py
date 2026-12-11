@@ -267,7 +267,7 @@ def events_to_bids(
     variables = parse_file(sourcefile)
     events = get_events(variables[timestamp_var], variables[event_var], event_map)
     events_fn = (
-        bidsroot
+        Path(bidsroot)
         / f"rawdata/sub-{subject}/ses-{session}/"
         / f"sub-{subject}_ses-{session}_task-{task}_run-{run}_{postfix}.csv"
     )
@@ -275,4 +275,8 @@ def events_to_bids(
         logger.info(f"Events file already exists for {sourcefile}")
         return
     events_fn.parent.mkdir(parents=True, exist_ok=True)
+    # the onsets in seconds, as the first column, which Dataset.load_events
+    # reads as the index
+    events = events.reset_index()
+    events["onset"] = pd.to_timedelta(events["onset"]).dt.total_seconds()
     events.to_csv(events_fn, index=False, lineterminator="\n")

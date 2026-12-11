@@ -557,6 +557,26 @@ preprocess again under a new derivative name.
   `Dataset` reads (raw channels, events, rejected intervals) and its
   truth into `derivatives/simulation-truth/`, read back with `load_truth`.
 
+### Importing
+
+- `behapy tdt2bids` ends with one line that counts the rows of the
+  session map written, skipped and failed, and exits with status 1 when
+  one failed. A row that fails no longer stops the other rows of its
+  block, and a block that cannot be read fails its rows with an error
+  that names the path it tried.
+- Port events with `invert_events` true were all read as 0, so no events
+  were written; they are read inverted now.
+- `tdt.generate_mapping`: a `label` group of `filename_re` gives the
+  label of the streams only. It renamed the events file of the epocs
+  too, which `Dataset.load_events` then did not read.
+- The values of an epoc store with offsets (`bounded_epoc`) are named by
+  a dict (`{"1": "frame"}`), and a value without a name is a whole
+  number (`1`, where it was `1.0`). A list of names, which names the
+  bits of a port, is ignored with a warning: it was passed to a pandas
+  call that changed nothing and is deprecated.
+- `medpc.events_to_bids` writes the onsets, in seconds, which it left
+  out, and takes the root as a string too.
+
 ### Known defects that stay
 
 `find_events`: it returns a new event twice when two source
