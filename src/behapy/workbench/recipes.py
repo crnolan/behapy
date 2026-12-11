@@ -12,7 +12,9 @@ last bit.
   leave out of their data too) and the event types it leaves out
   (``exclude_types``), changed by its steps in order: ``Relabel`` (rename event types by the value of a recording
   level, as ``examples/analyse.py`` does by recording site),
-  ``FindEvents`` (``behapy.events.find_events``) and ``SelectTypes``.
+  ``FindEvents`` (``behapy.events.find_events``), ``CombineTypes`` (a
+  new type made of the events of several, ``behapy.events.combine_events``)
+  and ``SelectTypes``.
 - ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
   one signal, with the events of its events recipe.
 - ``TemplateRecipe``: ``behapy.templates.two_level_fit`` (the templates
@@ -41,7 +43,7 @@ import pandas as pd
 from behapy import __version__
 from behapy.containers import Derivative
 from behapy.dataset import RecordingId
-from behapy.events import extract_erts, find_events
+from behapy.events import combine_events, extract_erts, find_events
 from behapy.templates import (
     Group,
     Shrink,
@@ -305,6 +307,49 @@ class FindEvents:
 
 
 @dataclass(frozen=True)
+class CombineTypes:
+    """``behapy.events.combine_events``: a new event type made of the
+    events of several, such as ``CombineTypes(["pel", "suc"], "rew")``.
+
+    Attributes:
+        types: The event types whose events are combined.
+        name: The type of the new events.
+        keep: Whether the events of ``types`` stay; False replaces them
+            by the new events.
+    """
+
+    types: tuple
+    name: str
+    keep: bool = True
+
+    def __post_init__(self):
+        types = _names(self.types, "types")
+        if not types:
+            raise ValueError("types must name at least one event type.")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"name must be the name of an event type, not {self.name!r}.")
+        if self.keep and self.name in types:
+            raise ValueError(
+                f"{self.name!r} is one of the types combined, so its events would be "
+                "repeated: give another name, or do not keep the types."
+            )
+        _set(self, types=types, keep=bool(self.keep))
+
+    def _keywords(self) -> dict:
+        keywords = {"types": list(self.types), "name": self.name}
+        if not self.keep:
+            keywords["keep"] = False
+        return keywords
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        return combine_events(events, **self._keywords())
+
+    def code(self, n: int) -> list:
+        keywords = {k: _literal(v) for k, v in self._keywords().items()}
+        return _call("events", "combine_events", ["events"], keywords)
+
+
+@dataclass(frozen=True)
 class SelectTypes:
     """Keep the events of some types only.
 
@@ -328,7 +373,7 @@ class SelectTypes:
         ]
 
 
-STEPS = (Relabel, FindEvents, SelectTypes)
+STEPS = (Relabel, FindEvents, CombineTypes, SelectTypes)
 
 
 def _check_whole(derivative: Derivative) -> None:
@@ -518,9 +563,11 @@ class EventsRecipe(_Script):
         return {"events": events}
 
     def _imports(self) -> dict:
-        if any(isinstance(step, FindEvents) for step in self.steps):
-            return {"behapy.events": {"find_events"}}
-        return {}
+        names = {
+            name for cls, name in ((FindEvents, "find_events"), (CombineTypes, "combine_events"))
+            if any(isinstance(step, cls) for step in self.steps)
+        }
+        return {"behapy.events": names} if names else {}
 
     def _lines(self) -> list:
         lines = []

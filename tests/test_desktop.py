@@ -49,6 +49,7 @@ from behapy.desktop.recipe_forms import (  # noqa: E402
 from behapy.desktop.trace import PyramidCurve, TraceView  # noqa: E402
 from behapy.desktop.window import PreprocessWindow  # noqa: E402
 from behapy.workbench import (  # noqa: E402
+    CombineTypes,
     FindEvents,
     JobPool,
     JobState,
@@ -670,7 +671,7 @@ def _run(w: AnalysisWindow, kind: str):
 def test_the_forms_give_the_recipes_back(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
-    steps = [*STEPS, *RECIPES["events_in_bins"].steps]
+    steps = [*STEPS, *RECIPES["events_in_bins"].steps, *RECIPES["events_combined"].steps[2:]]
     for step in steps:
         form = STEP_FORMS[type(step).__name__](step)
         assert form.value() == step
@@ -881,6 +882,80 @@ def test_recordings_of_different_methods(analysis, tmp_path):
     assert w.recipe("erts").mixed_methods == "allow"
 
 
+def test_a_step_that_combines_types(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    dialog = StepDialog("CombineTypes", None, ["mag", "pel"])
+    assert "Types here: mag, pel" in [label.text() for label in dialog.findChildren(QtWidgets.QLabel)]
+    dialog.form.types.setText("mag, pel")
+    dialog.form.name.setText("pel")
+    dialog.accept()
+    assert dialog.step is None and "repeated" in dialog.error.text()
+    dialog.form.name.setText("either")
+    dialog.accept()
+    step = dialog.step
+    assert step == CombineTypes(["mag", "pel"], "either")
+    assert describe_step(step) == "Combine mag, pel → either"
+    assert describe_step(CombineTypes("pel", "rew", keep=False)) == "Combine pel → rew (replacing them)"
+    w.add_step(step)
+    assert w.step_list.item(0).text() == "Combine mag, pel → either"
+    counts = w.counts_model.frame()
+    assert "either" in counts.columns
+    assert (counts["either"] == counts["mag"] + counts["pel"]).all()
+    # the new type is one to fit
+    assert "either" in [text for text, _ in _types_listed(w.template_form)]
+    events = type(EVENTS)([step]).run(pre)
+    assert (events.index.get_level_values("event_id") == "either").sum() == counts["either"].sum()
+
+
+def test_the_means_over_units_and_by_groups(analysis, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    assert _run(w, "erts").state is JobState.DONE
+    view = w.ert_view
+    erts = w.shown["tables"]["erts"]
+    # the levels with more than one value: the subject and the label
+    units = [view.unit.itemText(i) for i in range(view.unit.count())]
+    assert units == ["events", "recordings", "subjects", "labels"]
+    assert view.unit.currentText() == "events"
+    curve, _ = view.mean_curves["pel"]
+    assert curve.name().endswith("events)")
+    # the mean of the subject means, with their standard deviation
+    view.unit.setCurrentText("subjects")
+    view.spread.setCurrentText("SD")
+    summary = summaries.ert_summary(erts, 10.0, unit=["subject"])
+    curve, fill = view.mean_curves["pel"]
+    assert curve.name() == "pel (n=2 subjects)"
+    of_pel = summary.xs("pel", level="event_id")
+    np.testing.assert_array_equal(curve.yData, of_pel["mean"].to_numpy())
+    np.testing.assert_array_equal(
+        fill.curves[0].yData, (of_pel["mean"] + np.nan_to_num(of_pel["sd"])).to_numpy()
+    )
+    # the groups: the unit is not one of them
+    assert [view.group_by.itemText(i) for i in range(view.group_by.count())] == ["label"]
+    view.show.setCurrentIndex(3)
+    assert view.group_by.isEnabled() and view.unit.isEnabled() and not view.types.isVisible()
+    view.event_type.setCurrentText("pel")
+    assert sorted(view.group_curves) == ["LDMS", "RDMS"]
+    by_label = summaries.ert_summary(erts, 10.0, unit=["subject"], by=["label"])
+    curve, _ = view.group_curves["RDMS"]
+    assert curve.name() == "label RDMS (n=1 subject)"
+    np.testing.assert_array_equal(
+        curve.yData, by_label.xs(("RDMS", "pel"), level=["label", "event_id"])["mean"].to_numpy()
+    )
+    # the recordings as units: all the levels of a recording but the groups
+    view.unit.setCurrentText("recordings")
+    assert view.unit_levels(("label",)) == ["subject", "session", "task", "run"]
+    assert sorted(view.group_curves) == ["LDMS", "RDMS"]
+    view.unit.setCurrentText("labels")
+    assert [view.group_by.itemText(i) for i in range(view.group_by.count())] == ["subject"]
+    assert sorted(view.group_curves) == ["s1", "s2"]
+    view.show.setCurrentIndex(1)
+    assert not view.group_by.isEnabled() and not view.unit.isEnabled()
+
+
 def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     dataset = pre.dataset
@@ -1077,7 +1152,19 @@ def test_templates_with_a_window_per_type(analysis, tmp_path):
         w.add_step(step)
     form = w.template_form
     form.set_recipe(recipe)
-    assert form.window.text() == "REWmag: -1.0, 2.0; pel: -0.5, 1.5; NOREWmag: 0.0, 1.0"
+    assert form.per_type.isChecked()
+    assert not form.event_types.table.isColumnHidden(1)
+    # the types without a window of the recipe are not fitted; they have
+    # the window above, that of the first type
+    assert _types_listed(form) == [
+        (name, name in recipe.window) for name in
+        ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
+    ]
+    assert form.window.text() == "-1.0, 2.0"
+    assert _windows_shown(form) == {
+        "NOREWmag": (0.0, 1.0), "REWmag": (-1.0, 2.0), "chain_ipsilp": (-1.0, 2.0),
+        "first_ipsilp": (-1.0, 2.0), "pel": (-0.5, 1.5),
+    }
     assert w.recipe("templates") == recipe
     job = _run(w, "templates")
     assert job.state is JobState.DONE
@@ -1095,6 +1182,105 @@ def test_templates_with_a_window_per_type(analysis, tmp_path):
     assert analysis_module._fit_info(job.result.fit)["window (s)"] == {
         "NOREWmag": [0.0, 1.0], "REWmag": [-1.0, 2.0], "pel": [-0.5, 1.5]
     }
+
+
+def test_the_window_of_each_type_in_the_table(analysis, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    table = form.event_types.table
+    types = ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
+    # one window for every type: the table has no windows
+    assert not form.per_type.isChecked()
+    assert table.isColumnHidden(1) and table.isColumnHidden(2)
+    form.per_type.setChecked(True)
+    assert not table.isColumnHidden(1) and not table.isColumnHidden(2)
+    assert _windows_shown(form) == {name: (-1.0, 2.0) for name in types}
+    # a type follows the window above until it is given its own
+    form.window.setText("-0.5, 1.5")
+    assert _windows_shown(form) == {name: (-0.5, 1.5) for name in types}
+    row = types.index("pel")
+    table.cellWidget(row, 1).setValue(0.0)
+    table.cellWidget(row, 2).setValue(3.0)
+    form.window.setText("-1, 2")
+    assert _windows_shown(form) == {
+        name: (0.0, 3.0) if name == "pel" else (-1.0, 2.0) for name in types
+    }
+    # the unchecked types are not fitted, and their windows are greyed
+    for name in ("chain_ipsilp", "first_ipsilp"):
+        table.item(types.index(name), 0).setCheckState(QtCore.Qt.CheckState.Unchecked)
+        assert not table.cellWidget(types.index(name), 1).isEnabled()
+    # the types fitted are named, so that the fit does not warn of the
+    # types without a window
+    values = form.values()
+    assert values["window"] == {"NOREWmag": (-1.0, 2.0), "REWmag": (-1.0, 2.0), "pel": (0.0, 3.0)}
+    assert values["event_types"] == ("NOREWmag", "REWmag", "pel")
+    recipe = w.recipe("templates")
+    assert recipe.window == values["window"]
+    # the order of the types counts: one not in the order of the names
+    form.event_types.set_names(["pel", "REWmag"])
+    values = form.values()
+    assert list(values["window"]) == ["pel", "REWmag"] and values["event_types"] == ("pel", "REWmag")
+    assert values["window"]["pel"] == (0.0, 3.0)
+    # the recipe in the form again, in a form of another window
+    other = analysis(tmp_path)
+    for step in STEPS:
+        other.add_step(step)
+    other.template_form.set_recipe(recipe)
+    assert other.recipe("templates") == recipe
+    assert other.template_form.event_types.window_of("pel") == (0.0, 3.0)
+    # a recipe whose windows say which types are fitted is given back as
+    # it is, until a type is checked or unchecked
+    by_windows = dataclasses.replace(recipe, event_types=None)
+    other.template_form.set_recipe(by_windows)
+    assert other.recipe("templates") == by_windows
+    pel = other.template_form.event_types.table.item(types.index("pel"), 0)
+    pel.setCheckState(QtCore.Qt.CheckState.Unchecked)
+    pel.setCheckState(QtCore.Qt.CheckState.Checked)
+    assert other.recipe("templates") == recipe
+    # every type checked: None
+    other.template_form.event_types.all_button.click()
+    assert other.template_form.values()["event_types"] is None
+    # a window that ends before it starts
+    form.event_types.set_names(None)
+    table.cellWidget(types.index("REWmag"), 2).setValue(-2.0)
+    with pytest.raises(ValueError, match="The window of 'REWmag' must end after it starts"):
+        form.values()
+    table.cellWidget(types.index("REWmag"), 2).setValue(2.0)
+    # one window for every type again: the windows of the types are kept
+    form.per_type.setChecked(False)
+    assert form.values()["window"] == (-1.0, 2.0)
+    form.window.setText("2, 1")
+    with pytest.raises(ValueError, match="The window must end after it starts"):
+        form.values()
+    form.window.setText("pel: 0, 3")
+    with pytest.raises(ValueError, match="A window per event type"):
+        form.values()
+    form.window.setText("-1, 2")
+    form.per_type.setChecked(True)
+    assert form.event_types.window_of("pel") == (0.0, 3.0)
+
+
+def test_a_window_of_a_type_changed_greys_the_templates_out(analysis, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    form.min_events.setValue(1)
+    form.per_type.setChecked(True)
+    form.event_types.set_names(["REWmag", "pel"])
+    assert _run(w, "templates").state is JobState.DONE
+    assert w.stale_changes("templates") == []
+    row = [text for text, _ in _types_listed(form)].index("pel")
+    form.event_types.table.cellWidget(row, 1).setValue(0.0)
+    assert w.stale_changes("templates") == ["form"]
+    form.event_types.table.cellWidget(row, 1).setValue(-1.0)
+    assert w.stale_changes("templates") == []
+    form.per_type.setChecked(False)
+    assert w.stale_changes("templates") == ["form"]
 
 
 def test_the_fit_information_of_a_window_per_type():
@@ -1127,11 +1313,22 @@ def _raster(view, events, types):
 def _types_listed(form) -> list:
     """The event types of the template form, each with whether it is
     checked."""
-    items = form.event_types.list
+    table = form.event_types.table
     return [
-        (items.item(i).text(), items.item(i).checkState() == QtCore.Qt.CheckState.Checked)
-        for i in range(items.count())
+        (table.item(i, 0).text(), table.item(i, 0).checkState() == QtCore.Qt.CheckState.Checked)
+        for i in range(table.rowCount())
     ]
+
+
+def _windows_shown(form) -> dict:
+    """The window of each event type in the table of the template form."""
+    table = form.event_types.table
+    return {
+        table.item(i, 0).data(QtCore.Qt.ItemDataRole.UserRole): (
+            table.cellWidget(i, 1).value(), table.cellWidget(i, 2).value()
+        )
+        for i in range(table.rowCount())
+    }
 
 
 def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
@@ -1150,7 +1347,7 @@ def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
     relabelled = after(STEPS[:1])
     assert _types_listed(form) == [(name, True) for name in relabelled]
     # one unchecked: the others are fitted, in the order of their names
-    form.event_types.list.item(relabelled.index("pel")).setCheckState(QtCore.Qt.CheckState.Unchecked)
+    form.event_types.table.item(relabelled.index("pel"), 0).setCheckState(QtCore.Qt.CheckState.Unchecked)
     rest = tuple(name for name in relabelled if name != "pel")
     assert form.values()["event_types"] == rest
     assert w.recipe("templates").event_types == rest
@@ -1179,7 +1376,7 @@ def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
     assert listed[:3] == [("pel", True), ("mag", True), ("gone (no events)", True)]
     assert all(not checked for _, checked in listed[3:])
     assert form.values()["event_types"] == ("pel", "mag", "gone")
-    form.event_types.list.item(2).setCheckState(QtCore.Qt.CheckState.Unchecked)
+    form.event_types.table.item(2, 0).setCheckState(QtCore.Qt.CheckState.Unchecked)
     assert form.values()["event_types"] == ("pel", "mag")
     w.add_step(STEPS[1])
     assert "gone (no events)" not in [text for text, _ in _types_listed(form)]

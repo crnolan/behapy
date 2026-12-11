@@ -15,6 +15,7 @@ import pandas as pd
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from behapy.dataset import RecordingId
 from behapy.fp import index_seconds
 from behapy.workbench.summaries import (
     ert_matrix,
@@ -35,7 +36,24 @@ __all__ = ["ErtView", "RecordingView", "TemplateView", "type_color"]
 # (Okabe and Ito), in the order the types are listed
 _PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00", "#000000")
 _GREY = (150, 150, 150, 110)
-_SHOWS = ("Mean ± SEM per event type", "Traces of one type (heat map)", "Mean per recording")
+_SHOWS = (
+    "Mean ± spread per event type",
+    "Traces of one type (heat map)",
+    "Mean per recording",
+    "Mean ± spread per group, of one type",
+)
+_LEVELS = RecordingId.LEVELS
+# the unit of the means whose levels are all those of a recording but
+# the groups
+_RECORDING = "recording"
+_SPREADS = {"SEM": "sem", "SD": "sd"}
+
+
+def _unit_word(unit, n: int = 2) -> str:
+    """What the units of a mean are called: events, recordings, subjects;
+    one of them for ``n`` 1."""
+    word = "event" if unit is None else unit
+    return word if n == 1 else f"{word}s"
 
 
 def type_color(n: int) -> str:
@@ -89,9 +107,15 @@ def _row_name(key) -> str:
 
 
 class ErtView(QtWidgets.QWidget):
-    """The event-related traces: the mean and its standard error per
-    event type, the traces of one type as a heat map (one row per event),
-    or the mean of one type per recording.
+    """The event-related traces: the mean and its spread per event type,
+    the traces of one type as a heat map (one row per event), the mean
+    of one type per recording, or the mean and its spread of one type in
+    each group of a recording level (each session, say).
+
+    A mean is over the events, or over the means of units (recordings,
+    or the values of a recording level such as subjects), each unit
+    counted once (``ert_summary``, ``behapy.events.mean_erts``); its
+    spread is the standard error or the standard deviation across them.
 
     ``set_erts(erts, fs)`` shows the traces of ``extract_erts``, and
     ``set_stale(text)`` greys them out with the reason when they are out
@@ -105,12 +129,38 @@ class ErtView(QtWidgets.QWidget):
         self.summary = None
         self.mean_curves: dict = {}
         self.recording_curves: dict = {}
+        self.group_curves: dict = {}
+        # the summaries made, by (unit, by), and the recording levels
+        # with more than one value
+        self._summaries: dict = {}
+        self._varied: list = []
         self.show = QtWidgets.QComboBox()
         self.show.addItems(_SHOWS)
         self.show.currentIndexChanged.connect(self._shown)
         self.event_type = QtWidgets.QComboBox()
-        self.event_type.setToolTip("The event type of the heat map and of the means per recording")
+        self.event_type.setToolTip(
+            "The event type of the heat map, of the means per recording and of the means per group"
+        )
         self.event_type.currentIndexChanged.connect(lambda _: self._draw_type())
+        self.event_type.currentIndexChanged.connect(lambda _: self._draw_groups())
+        self.unit = QtWidgets.QComboBox()
+        self.unit.setToolTip(
+            "What a mean is taken over: the events, or the means of each recording or of each "
+            "subject (or another recording level), each counted once"
+        )
+        self.unit.currentIndexChanged.connect(lambda _: self._unit_changed())
+        self.group_by = QtWidgets.QComboBox()
+        self.group_by.setToolTip("The recording level whose values make the groups")
+        self.group_by.currentIndexChanged.connect(lambda _: self._draw_groups())
+        self.spread = QtWidgets.QComboBox()
+        for text, column in _SPREADS.items():
+            self.spread.addItem(text, column)
+        self.spread.setToolTip(
+            "The band around a mean: the standard error, or the standard deviation, across "
+            "what the mean is taken over"
+        )
+        self.spread.currentIndexChanged.connect(lambda _: self._draw_means())
+        self.spread.currentIndexChanged.connect(lambda _: self._draw_groups())
         self.types = QtWidgets.QListWidget()
         self.types.setToolTip("The event types whose mean is drawn")
         self.types.setMaximumWidth(220)
@@ -135,8 +185,10 @@ class ErtView(QtWidgets.QWidget):
         restyle(self.heatmap)
         self.recording_plot = _plot_widget("Mean")
         self.recording_plot.getPlotItem().addLegend(brush=colors().legend)
+        self.group_plot = _plot_widget("Mean")
+        self.group_plot.getPlotItem().addLegend(brush=colors().legend)
         self.stack = QtWidgets.QStackedWidget()
-        for widget in (self.mean_plot, self.heatmap, self.recording_plot):
+        for widget in (self.mean_plot, self.heatmap, self.recording_plot, self.group_plot):
             self.stack.addWidget(widget)
 
         row = QtWidgets.QHBoxLayout()
@@ -144,22 +196,34 @@ class ErtView(QtWidgets.QWidget):
         row.addWidget(self.show, 1)
         row.addWidget(QtWidgets.QLabel("Type"))
         row.addWidget(self.event_type, 1)
+        means = QtWidgets.QHBoxLayout()
+        means.addWidget(QtWidgets.QLabel("Mean over"))
+        means.addWidget(self.unit, 1)
+        means.addWidget(QtWidgets.QLabel("Groups by"))
+        means.addWidget(self.group_by, 1)
+        means.addWidget(QtWidgets.QLabel("Band"))
+        means.addWidget(self.spread)
         body = QtWidgets.QHBoxLayout()
         body.addWidget(self.types)
         body.addWidget(self.stack, 1)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(row)
+        layout.addLayout(means)
         layout.addWidget(self.stale)
         layout.addWidget(self.info)
         layout.addLayout(body, 1)
+        self._fill_levels([])
         self._shown()
 
     def set_stale(self, text: str | None) -> None:
         """Grey out the traces and say why, when ``text``; or show them as
         they are."""
         self.stale_text = text or None
-        plots = (self.mean_plot.getPlotItem(), self.heatmap_plot, self.recording_plot.getPlotItem())
+        plots = (
+            self.mean_plot.getPlotItem(), self.heatmap_plot, self.recording_plot.getPlotItem(),
+            self.group_plot.getPlotItem(),
+        )
         _show_stale(self.stale, plots, self.stale_text)
 
     def _shown(self, *_) -> None:
@@ -167,20 +231,91 @@ class ErtView(QtWidgets.QWidget):
         self.stack.setCurrentIndex(index)
         self.types.setVisible(index == 0)
         self.event_type.setEnabled(index != 0)
+        self.unit.setEnabled(index in (0, 3))
+        self.spread.setEnabled(index in (0, 3))
+        self.group_by.setEnabled(index == 3)
 
     def clear(self) -> None:
         self.erts = self.summary = self.fs = None
+        self._summaries = {}
         self.types.clear()
         self.event_type.clear()
+        self._fill_levels([])
         self._draw_means()
         self._draw_type()
+        self._draw_groups()
         self.info.setText("No traces yet: run the event-related traces.")
+
+    def _fill_levels(self, varied: list) -> None:
+        """The choices of the units and of the groups: the recording
+        levels with more than one value; the choices made stay when they
+        can."""
+        unit = self.unit.currentData()
+        self.unit.blockSignals(True)
+        self.unit.clear()
+        self.unit.addItem("events", None)
+        if varied:
+            self.unit.addItem("recordings", _RECORDING)
+        for level in varied:
+            self.unit.addItem(_unit_word(level), level)
+        index = self.unit.findData(unit)
+        self.unit.setCurrentIndex(max(index, 0))
+        self.unit.blockSignals(False)
+        self._varied = list(varied)
+        self._fill_groups()
+
+    def _fill_groups(self) -> None:
+        group = self.group_by.currentData()
+        unit = self.unit.currentData()
+        self.group_by.blockSignals(True)
+        self.group_by.clear()
+        for level in self._varied:
+            if level != unit:
+                self.group_by.addItem(level, level)
+        index = self.group_by.findData(group)
+        if index < 0:
+            index = self.group_by.findData("session")
+        self.group_by.setCurrentIndex(max(index, 0))
+        self.group_by.blockSignals(False)
+
+    def _unit_changed(self) -> None:
+        self._fill_groups()
+        self._draw_means()
+        self._draw_groups()
+
+    def unit_levels(self, by=()) -> list | None:
+        """The recording levels of the unit chosen, with the groups of
+        ``by``; None for the events."""
+        unit = self.unit.currentData()
+        if unit is None:
+            return None
+        if unit == _RECORDING:
+            return [name for name in _LEVELS if name not in by]
+        return [unit]
+
+    def summary_by(self, by=()) -> pd.DataFrame:
+        """``ert_summary`` of the traces, over the unit chosen, in the
+        groups of ``by``."""
+        by = tuple(by)
+        unit = self.unit_levels(by)
+        key = (None if unit is None else tuple(unit), by)
+        if key not in self._summaries:
+            self._summaries[key] = ert_summary(self.erts, self.fs, unit=unit, by=by)
+        return self._summaries[key]
 
     def set_erts(self, erts: pd.DataFrame, fs: float) -> None:
         """Show the traces of ``extract_erts``, taken at ``fs`` Hz."""
         self.erts = erts
         self.fs = fs
-        self.summary = ert_summary(erts, fs)
+        self._summaries = {}
+        recordings = erts.index.droplevel(
+            [name for name in erts.index.names if name not in _LEVELS]
+        ).unique() if len(erts) else pd.MultiIndex.from_tuples([], names=list(_LEVELS))
+        self._fill_levels([
+            name for name in _LEVELS
+            if name in recordings.names and recordings.get_level_values(name).nunique() > 1
+        ])
+        self.summary = self.summary_by()
         types = sorted(set(self.summary.index.get_level_values("event_id")))
         self.types.blockSignals(True)
         self.types.clear()
@@ -202,11 +337,13 @@ class ErtView(QtWidgets.QWidget):
         )
         self._draw_means()
         self._draw_type()
+        self._draw_groups()
 
     def refresh_colors(self) -> None:
         """Draw the curves again in the colours of the mode of the app."""
         self._draw_means()
         self._draw_type()
+        self._draw_groups()
 
     def checked_types(self) -> list:
         return [
@@ -220,26 +357,57 @@ class ErtView(QtWidgets.QWidget):
             plot.removeItem(curve)
             plot.removeItem(fill)
         self.mean_curves = {}
-        if self.summary is None:
+        if self.erts is None:
             return
+        self.summary = self.summary_by()
         types = [self.types.item(i).text() for i in range(self.types.count())]
+        checked = self.checked_types()
         for n, name in enumerate(types):
-            if name not in self.checked_types():
+            if name not in checked:
                 continue
             of_type = self.summary.xs(name, level="event_id")
-            t = of_type.index.to_numpy()
-            mean = of_type["mean"].to_numpy()
-            sem = np.nan_to_num(of_type["sem"].to_numpy())
-            color = type_color(n)
-            curve = plot.plot(t, mean, pen=pg.mkPen(color, width=2), name=f"{name} (n={of_type['n'].max()})")
-            # curves that are not drawn: the edges of the band
-            upper = pg.PlotCurveItem(t, mean + sem)
-            lower = pg.PlotCurveItem(t, mean - sem)
-            brush = pg.mkColor(color)
-            brush.setAlpha(60)
-            fill = pg.FillBetweenItem(upper, lower, brush=brush)
-            plot.addItem(fill)
-            self.mean_curves[name] = (curve, fill)
+            self.mean_curves[name] = self._mean_curve(plot, of_type, type_color(n), name)
+
+    def _mean_curve(self, plot, rows: pd.DataFrame, color: str, name: str) -> tuple:
+        """Draw a mean with its band, named with the number of what it
+        is over; gives (curve, band)."""
+        t = rows.index.to_numpy()
+        mean = rows["mean"].to_numpy()
+        spread = np.nan_to_num(rows[self.spread.currentData() or "sem"].to_numpy())
+        n = int(rows["n"].max()) if len(rows) else 0
+        word = _unit_word(self.unit.currentData(), n)
+        curve = plot.plot(t, mean, pen=pg.mkPen(color, width=2), name=f"{name} (n={n} {word})")
+        # curves that are not drawn: the edges of the band
+        upper = pg.PlotCurveItem(t, mean + spread)
+        lower = pg.PlotCurveItem(t, mean - spread)
+        brush = pg.mkColor(color)
+        brush.setAlpha(60)
+        fill = pg.FillBetweenItem(upper, lower, brush=brush)
+        plot.addItem(fill)
+        return curve, fill
+
+    def _draw_groups(self) -> None:
+        """The mean of the type chosen in each group of the level chosen."""
+        plot = self.group_plot.getPlotItem()
+        for curve, fill in self.group_curves.values():
+            plot.removeItem(curve)
+            plot.removeItem(fill)
+        self.group_curves = {}
+        plot.setTitle(None)
+        name = self.event_type.currentText()
+        level = self.group_by.currentData()
+        if self.erts is None or not name:
+            return
+        if level is None:
+            plot.setTitle("No recording level has more than one value to group by", size="9pt")
+            return
+        summary = self.summary_by((level,))
+        of_type = summary[summary.index.get_level_values("event_id") == name].droplevel("event_id")
+        groups = list(dict.fromkeys(of_type.index.get_level_values(level)))
+        for n, group in enumerate(groups):
+            rows = of_type.xs(group, level=level)
+            self.group_curves[group] = self._mean_curve(plot, rows, type_color(n), f"{level} {group}")
+        plot.setTitle(f"{name} by {level}", size="9pt")
 
     def _draw_type(self) -> None:
         plot = self.recording_plot.getPlotItem()

@@ -897,3 +897,169 @@ class TestExtractErts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCombineEvents(unittest.TestCase):
+    """combine_events: a new event type made of the events of several."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.events_1 = _events([10.0, 30.0, 40.0, 45.0], ["pel", "suc", "mag", "pel"])
+        cls.events_2 = _events([5.0, 20.0, 20.0], ["suc", "mag", "pel"])
+        cls.events = _two_recordings(cls.events_1, cls.events_2)[1]
+
+    def test_the_new_type_is_any_of_the_types(self):
+        combined = E.combine_events(self.events, ["pel", "suc"], "rew")
+        self.assertEqual(combined.index.names, self.events.index.names)
+        self.assertTrue(combined.index.is_monotonic_increasing)
+        self.assertEqual(list(combined.columns), list(self.events.columns))
+        # the events as they were, and a rew at each pel and suc
+        rew = combined[_of_type(combined, "rew")]
+        pd.testing.assert_frame_equal(combined[~_of_type(combined, "rew")], self.events.sort_index())
+        of_types = self.events[_of_type(self.events, "pel", "suc")]
+        self.assertEqual(
+            sorted(rew.index.droplevel("event_id")), sorted(of_types.index.droplevel("event_id"))
+        )
+        np.testing.assert_array_equal(rew["duration"].to_numpy(), 0.1)
+        # one type, by its name; a type without events adds none
+        one = E.combine_events(self.events, "suc", "reward")
+        self.assertEqual(int(_of_type(one, "reward").sum()), 2)
+        none = E.combine_events(self.events, ["pel", "nothing"], "rew")
+        self.assertEqual(int(_of_type(none, "rew").sum()), 3)
+        # into a type that the events hold
+        more = E.combine_events(self.events, ["suc"], "mag")
+        self.assertEqual(int(_of_type(more, "mag").sum()), 4)
+
+    def test_without_keeping_the_types_it_renames_them(self):
+        combined = E.combine_events(self.events, ["pel", "suc"], "rew", keep=False)
+        ids = set(combined.index.get_level_values("event_id"))
+        self.assertEqual(ids, {"mag", "rew"})
+        self.assertEqual(len(combined), len(self.events))
+        # one of the types may be the name then
+        renamed = E.combine_events(self.events, ["pel", "suc"], "pel", keep=False)
+        self.assertEqual(int(_of_type(renamed, "pel").sum()), 5)
+
+    def test_one_recording(self):
+        combined = E.combine_events(self.events_1, ["pel", "suc"], "rew")
+        self.assertEqual(combined.index.names, ["onset", "event_id"])
+        self.assertEqual(int(_of_type(combined, "rew").sum()), 3)
+
+    def test_what_it_refuses(self):
+        with self.assertRaisesRegex(ValueError, "would be repeated"):
+            E.combine_events(self.events, ["pel", "suc"], "pel")
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            E.combine_events(self.events, [], "rew")
+        with self.assertRaisesRegex(ValueError, "event_id"):
+            E.combine_events(self.events.reset_index("event_id"), ["pel"], "rew")
+
+
+class TestMeanErts(unittest.TestCase):
+    """mean_erts: the traces averaged within units, then across them, in
+    each group."""
+
+    @classmethod
+    def setUpClass(cls):
+        names = ["subject", "session"]
+        # four recordings with different values and numbers of events
+        recordings = {
+            ("s1", "1"): (0.0, [10.0, 20.0, 30.0], ["a", "a", "b"]),
+            ("s2", "1"): (1000.0, [15.0], ["a"]),
+            ("s1", "2"): (2000.0, [5.0, 25.0], ["a", "b"]),
+            ("s2", "2"): (3500.0, [12.0, 22.0, 32.0, 42.0], ["a", "a", "a", "b"]),
+        }
+        data = pd.concat({key: _ramp(first=first) for key, (first, _, _) in recordings.items()}, names=names)
+        events = pd.concat(
+            {key: _events(onsets, ids) for key, (_, onsets, ids) in recordings.items()}, names=names
+        )
+        cls.erts = E.extract_erts(data, events, (-0.5, 0.5), fs=FS)
+
+    def _by_hand(self, erts, unit, by):
+        """The summary from the rows, with loops."""
+        values = erts["y"]
+        index = values.index
+        cells = {}
+        for row, value in zip(index, values.to_numpy()):
+            levels = dict(zip(index.names, row))
+            key = (*(levels[n] for n in by), levels["event_id"], levels["offset"])
+            who = tuple(levels[n] for n in unit) if unit is not None else len(cells.get(key, {}))
+            cells.setdefault(key, {}).setdefault(who, []).append(value)
+        rows = {}
+        for key, units in sorted(cells.items()):
+            means = np.array([np.nanmean(v) if np.isfinite(v).any() else np.nan for v in units.values()])
+            means = means[np.isfinite(means)]
+            sd = means.std(ddof=1) if len(means) > 1 else np.nan
+            rows[key] = (means.mean() if len(means) else np.nan, sd, sd / np.sqrt(len(means)), len(means))
+        return rows
+
+    def _check(self, summary, rows, by):
+        self.assertEqual(list(summary.index.names), [*by, "event_id", "offset"])
+        self.assertEqual(list(summary.columns), ["mean", "sd", "sem", "n"])
+        self.assertEqual(sorted(summary.index), sorted(rows))
+        for key, (mean, sd, sem, n) in rows.items():
+            got = summary.loc[key]
+            self.assertEqual(got["n"], n, key)
+            for name, value in (("mean", mean), ("sd", sd), ("sem", sem)):
+                if np.isnan(value):
+                    self.assertTrue(np.isnan(got[name]), (key, name))
+                else:
+                    self.assertAlmostEqual(got[name], value, delta=1e-9 * max(1.0, abs(value)), msg=(key, name))
+
+    def test_subject_means_by_session(self):
+        summary = E.mean_erts(self.erts, unit="subject", by="session")
+        self._check(summary, self._by_hand(self.erts, ["subject"], ["session"]), ["session"])
+        # session 1, type a, offset 0: the mean of s1's two events and
+        # s2's one, each subject counted once
+        s1 = np.mean([100.0, 200.0])
+        s2 = 1000.0 + 150.0
+        row = summary.loc[("1", "a", 0)]
+        self.assertEqual(row["n"], 2)
+        self.assertAlmostEqual(row["mean"], (s1 + s2) / 2)
+        self.assertAlmostEqual(row["sd"], np.std([s1, s2], ddof=1))
+
+    def test_other_units_and_groups(self):
+        for unit, by in (
+            (None, []),
+            (None, ["session"]),
+            (["subject"], []),
+            (["subject", "session"], []),
+            (["session"], ["subject"]),
+        ):
+            with self.subTest(unit=unit, by=by):
+                summary = E.mean_erts(self.erts, unit=unit, by=by)
+                self._check(summary, self._by_hand(self.erts, unit, by), by)
+        # each event a unit: the mean over the events and its error
+        values = self.erts["y"]
+        grouped = values.groupby(level=["event_id", "offset"])
+        summary = E.mean_erts(values, unit=None)
+        np.testing.assert_allclose(summary["mean"], grouped.mean(), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(summary["sem"], grouped.sem(), rtol=0, atol=1e-12)
+        np.testing.assert_array_equal(summary["n"], grouped.count())
+
+    def test_a_unit_without_a_value_is_not_counted(self):
+        erts = self.erts.copy()
+        levels = erts.index
+        gone = (
+            (levels.get_level_values("subject") == "s2")
+            & (levels.get_level_values("session") == "1")
+            & (levels.get_level_values("offset") == 0)
+        )
+        erts.loc[gone, "y"] = np.nan
+        summary = E.mean_erts(erts, unit="subject", by="session")
+        self._check(summary, self._by_hand(erts, ["subject"], ["session"]), ["session"])
+        row = summary.loc[("1", "a", 0)]
+        self.assertEqual(row["n"], 1)
+        self.assertAlmostEqual(row["mean"], 150.0)
+        self.assertTrue(np.isnan(row["sd"]) and np.isnan(row["sem"]))
+
+    def test_what_it_refuses(self):
+        two = self.erts.assign(z=1.0)
+        with self.assertRaisesRegex(ValueError, "one column"):
+            E.mean_erts(two)
+        with self.assertRaisesRegex(ValueError, "recording levels"):
+            E.mean_erts(self.erts, unit="animal")
+        with self.assertRaisesRegex(ValueError, "recording levels"):
+            E.mean_erts(self.erts, by="event_id")
+        with self.assertRaisesRegex(ValueError, "both"):
+            E.mean_erts(self.erts, unit="subject", by=["subject"])
+        with self.assertRaisesRegex(ValueError, "offset"):
+            E.mean_erts(self.erts.droplevel("offset"))

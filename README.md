@@ -139,12 +139,17 @@ extraction.
   or unchecked to leave it out (a value goes with its recordings, their
   events and their data); the
   events recipe, steps that rename event types by a recording
-  level, find events by the events around them (`find_events`) or keep
-  some types, with the events per recording and type after them; the
-  event-related traces (`extract_erts`), shown as the mean and standard
-  error per type, as a heat map of the traces of one type, or as the
-  mean per recording; and the templates with the scales of the events
-  (`two_level_fit`): on top, the templates of the checked types (the
+  level, find events by the events around them (`find_events`), combine
+  types into a new one (`combine_events`) or keep some types, with the
+  events per recording and type after them; the event-related traces
+  (`extract_erts`), shown as the mean per type with the standard error
+  or deviation, over the events or over the means of recordings or of
+  subjects (or another recording level), or the same for one type in
+  each group of a recording level, such as each session (`mean_erts`);
+  as a heat map of the traces of one type; or as the mean per
+  recording; and the templates with the scales of the events
+  (`two_level_fit`), with one window for every event type or a window
+  per type set in the table of the types to fit: on top, the templates of the checked types (the
   template of all recordings, or the mean and standard error of those of
   the recordings or groups), and beside it a panel per level of the fit
   for the selected type, down to the recordings, where a click on a
@@ -320,7 +325,7 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
   `CONFIG_FIELDS`, a `ConfigField` for each key (its section, kind,
   default, label, help and, for a method, the names it takes), for
   forms that are generated from the config.
-- **`behapy.events`**: an events frame is indexed by the recording, `onset` and `event_id`. `find_events` names events by what precedes or follows them; `fixed_window_erts`, `per_event_erts` and `extract_erts` cut event-related traces, with one window `(start, end)` for every event type or one per type in a dict keyed by `event_id`, such as `{"lever": (-2.0, 5.0), "pellet": (-1.0, 10.0)}`.
+- **`behapy.events`**: an events frame is indexed by the recording, `onset` and `event_id`. `find_events` names events by what precedes or follows them, and `combine_events` makes a new event type of the events of several (a `rew` at each `pel` and `suc`); `fixed_window_erts`, `per_event_erts` and `extract_erts` cut event-related traces, with one window `(start, end)` for every event type or one per type in a dict keyed by `event_id`, such as `{"lever": (-2.0, 5.0), "pellet": (-1.0, 10.0)}`; and `mean_erts` averages them within units (subjects, say) and then across the units, in groups of a recording level (each session, say), with their standard deviation and standard error.
 - **`behapy.templates`**: `build_templates(data, events, window, fs=, pooling=)` fits a response template per event type by regression and returns a `TemplateFit`; `window` is one `(start, end)` or a dict with one per event type, as in `extract_erts`, and the template of each type spans its own window; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
   chosen by cross-validation, which also returns the templates of the
