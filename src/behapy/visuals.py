@@ -6,7 +6,9 @@ extra "dashboard": ``pip install "behapy[dashboard]"``.
 
 The dashboard sets what preprocessing takes from a person:
 
-- the rejected intervals of each recording, which it saves with
+- the rejected intervals of each recording, each with the kind of its
+  step when it is marked (``instrument`` or ``keep``, see
+  ``behapy.fp.steps``), which it saves with
   ``Dataset.save_rejections`` as they change. A recording without a
   rejections file gets one with what ``fp.find_disconnects`` finds when
   it is first opened; when that raises, the recording gets no file until
@@ -15,16 +17,15 @@ The dashboard sets what preprocessing takes from a person:
   every key of ``behapy.config.PreprocessConfig`` but
   ``default_derivative``.
 - the settings of a recording (``Dataset.update_overrides``): the
-  seconds rejected at its start, its reference window and its fixed
-  steps.
+  seconds rejected at its start and its reference window.
 
 What it normalises for a recording is what ``Dataset.preprocess`` would
 store: the raw recording downsampled, rejected (its rejected intervals
 and the first ``reject_start_s`` seconds) and normalised with the
 config of the project with the settings of the recording in it. For a
 signal fitted with ``joint`` it also draws, from the fit record, the
-reference segment of the fit, the detected transitions and the gap and
-instrument steps.
+reference segment of the fit, the detected transitions, the steps at
+the rejected intervals, and those that take a large step out of dF/F.
 """
 
 from __future__ import annotations
@@ -46,6 +47,7 @@ from . import fp
 from .config import PreprocessConfig
 from .containers import Preprocessed, Raw
 from .dataset import Dataset, RecordingId
+from .fp.rejection import add_rejection, mark_rejection, merge_kinds
 from .workbench import panels as _panels
 from .workbench.panels import (
     FIT_MARKS,
@@ -201,6 +203,8 @@ def _marks_elements(marks: dict) -> list:
         elements.append(_mark("Gap_steps", marks["gap_steps"]))
     if marks["instrument_steps"]:
         elements.append(_mark("Instrument_steps", marks["instrument_steps"]))
+    if marks["large_steps"]:
+        elements.append(_mark("Large_steps", marks["large_steps"]))
     return elements
 
 
@@ -288,7 +292,7 @@ _FIELDS = {_widget_name(f): f for f in _config.CONFIG_FIELDS}
 
 # The kinds whose value is a list in the config and in the widget; an
 # empty widget is null in the config for a window.
-_LIST_KINDS = ("numbers or null", "window", "times")
+_LIST_KINDS = ("numbers or null", "window")
 
 
 def _to_widget(kind: str, value):
@@ -307,7 +311,7 @@ def _to_config(kind: str, value):
 
 def _setting_parameter(f: _config.ConfigField):
     kind, default, label, doc = f.kind, f.default, f.label, f.help
-    if kind == "method":
+    if kind in ("method", "choice"):
         return param.Selector(default=default, objects=list(f.choices), label=label, doc=doc)
     if kind == "bool":
         return param.Boolean(default=default, label=label, doc=doc)
@@ -326,6 +330,7 @@ def _setting_parameter(f: _config.ConfigField):
 
 _WIDGETS = {
     "method": pn.widgets.Select,
+    "choice": pn.widgets.Select,
     "bool": pn.widgets.Checkbox,
     "whole": pn.widgets.IntInput,
     "number": pn.widgets.FloatInput,
@@ -333,7 +338,6 @@ _WIDGETS = {
     "seconds": pn.widgets.FloatInput,
     "numbers or null": pn.widgets.LiteralInput,
     "window": pn.widgets.LiteralInput,
-    "times": pn.widgets.LiteralInput,
 }
 _CARDS = (
     (None, "Downsample and start", False),
@@ -478,12 +482,12 @@ class _OptionalFloatInput(pn.widgets.FloatInput):
 
 
 class RecordingSettings(param.Parameterized):
-    """The start rejection, reference window and fixed steps of one recording.
+    """The start rejection and the reference window of one recording.
 
     They are settings of the recording file (``Dataset.load_overrides``):
-    ``reject_start_s`` under its own key, the window and the steps under
-    the key ``joint``. They apply to the recording in place of those of
-    the project, the window and the steps to its joint fit. A change is
+    ``reject_start_s`` under its own key, the window under the key
+    ``joint``. They apply to the recording in place of those of the
+    project, the window to its joint fit. A change is
     written with ``Dataset.update_overrides``, merged into what the file
     holds, so that its other keys stay; a setting that is emptied is
     removed from the file, and the file goes when nothing is left. A file
@@ -502,10 +506,6 @@ class RecordingSettings(param.Parameterized):
     reference_end = param.Number(
         default=None, allow_None=True, label="Reference window end (s)",
     )
-    fixed_steps = param.List(
-        default=None, allow_None=True, item_type=(int, float), label="Fixed steps (s)",
-        doc="Times of known instrument changes in this recording; []: none; None: those of the project.",
-    )
     automatic = param.String(default="", doc="The reference segment that the last fit used")
     message = param.String(default="", doc="Why the settings were not written")
 
@@ -515,9 +515,7 @@ class RecordingSettings(param.Parameterized):
         self._rec = None
         self._on_saved = on_saved
         self._loading = False
-        self.param.watch(
-            self._on_change, ["reject_start_s", "reference_start", "reference_end", "fixed_steps"]
-        )
+        self.param.watch(self._on_change, ["reject_start_s", "reference_start", "reference_end"])
 
     @property
     def window(self) -> list | None:
@@ -542,7 +540,6 @@ class RecordingSettings(param.Parameterized):
             reject_start_s=overrides.get("reject_start_s"),
             reference_start=None if window is None else window[0],
             reference_end=None if window is None else window[1],
-            fixed_steps=None if joint.get("fixed_steps") is None else list(joint["fixed_steps"]),
             automatic="",
             message=message,
         )
@@ -558,47 +555,12 @@ class RecordingSettings(param.Parameterized):
         self._set(reference_start=float(start), reference_end=float(end))
         self.save()
 
-    def project_steps(self) -> list:
-        """The fixed steps of the config of the project; [] when it does
-        not load or no recording is shown."""
-        if self._dataset is None:
-            return []
-        try:
-            return sorted(self._dataset.load_config().joint.fixed_steps)
-        except ValueError:
-            return []
-
-    @property
-    def steps(self) -> list:
-        """The fixed steps that the recording's joint fit takes: its own,
-        or those of the project when it has none of its own."""
-        return self.project_steps() if self.fixed_steps is None else sorted(self.fixed_steps)
-
-    def add_step(self, time: float) -> None:
-        """Add a step at ``time`` s to those the recording takes, which
-        then become its own; a time it has already is passed over."""
-        steps = self.steps
-        if float(time) in steps:
-            return
-        self._set(fixed_steps=sorted([*steps, float(time)]))
-        self.save()
-
-    def remove_step_near(self, time: float) -> None:
-        """Remove the step nearest to ``time`` s from those the recording
-        takes; the others become its own ([] when none is left)."""
-        steps = self.steps
-        if not steps:
-            return
-        steps.remove(min(steps, key=lambda s: abs(s - time)))
-        self._set(fixed_steps=steps)
-        self.save()
-
     def _on_change(self, *events):
         if not self._loading:
             self.save()
 
     def save(self) -> bool:
-        """Write the four settings into the file of the recording.
+        """Write the three settings into the file of the recording.
 
         Returns:
             Whether the file was written (or removed). Not when no
@@ -612,16 +574,12 @@ class RecordingSettings(param.Parameterized):
             self.message = "Set both ends of the reference window, or neither."
             return False
         # an empty setting (None) is removed: the recording takes that of the
-        # project; fixed steps of [] are kept, for none
+        # project
         joint, remove = {}, []
         if self.window is not None:
             joint["reference_window"] = self.window
         else:
             remove.append("joint.reference_window")
-        if self.fixed_steps is None:
-            remove.append("joint.fixed_steps")
-        else:
-            joint["fixed_steps"] = sorted(self.fixed_steps)
         changes = {"joint": joint}
         if self.reject_start_s is not None:
             changes["reject_start_s"] = self.reject_start_s
@@ -654,12 +612,11 @@ class RecordingSettings(param.Parameterized):
     def view(self):
         widgets = pn.Param(
             self,
-            parameters=["reject_start_s", "reference_start", "reference_end", "fixed_steps"],
+            parameters=["reject_start_s", "reference_start", "reference_end"],
             widgets={
                 "reject_start_s": _OptionalFloatInput,
                 "reference_start": _OptionalFloatInput,
                 "reference_end": _OptionalFloatInput,
-                "fixed_steps": pn.widgets.LiteralInput,
             },
             show_name=False,
         )
@@ -680,13 +637,16 @@ class RecordingSettings(param.Parameterized):
 
 REJECT = "Reject"
 REFERENCE_WINDOW = "Reference window"
-FIXED_STEP = "Fixed step"
-SELECTION_MODES = (REJECT, REFERENCE_WINDOW, FIXED_STEP)
+INSTRUMENT_STEP = "Instrument step"
+KEEP_STEP = "Keep step"
+SELECTION_MODES = (REJECT, REFERENCE_WINDOW, INSTRUMENT_STEP, KEEP_STEP)
+# The kind of step that each mode marks
+_MODE_KINDS = {INSTRUMENT_STEP: "instrument", KEEP_STEP: "keep"}
 # What each mode does, shown under the buttons
 MODE_HELP = {
     REJECT: (
         "Drag a box across the trace with the box select tool to reject that "
-        "stretch. Double-click inside a pink interval to keep it again."
+        "stretch. Double-click inside a rejected interval to remove it."
     ),
     REFERENCE_WINDOW: (
         "Drag a box across the trace with the box select tool to make that "
@@ -694,10 +654,18 @@ MODE_HELP = {
         "dF/F = 0. Empty it under Settings of the recording to let the fit "
         "choose."
     ),
-    FIXED_STEP: (
-        "Drag a box across the trace with the box select tool to add a fixed "
-        "step at its left edge, for a known change of the instrument. "
-        "Double-click near a step to remove it."
+    INSTRUMENT_STEP: (
+        "Drag a box across the trace with the box select tool to reject that "
+        "stretch and mark it 'instrument': a step of the light there, at any "
+        "length of the interval, goes into both baselines and out of dF/F. "
+        "Double-click inside a rejected interval to mark it so, or to take the "
+        "mark off."
+    ),
+    KEEP_STEP: (
+        "Drag a box across the trace with the box select tool to reject that "
+        "stretch and mark it 'keep': a change of the level across it stays in "
+        "dF/F, as after an injection. Double-click inside a rejected interval "
+        "to mark it so, or to take the mark off."
     ),
 }
 
@@ -708,8 +676,9 @@ class PreprocessDashboard(pn.viewable.Viewer):
     A box selection on the raw trace does what ``selection_mode`` says:
     ``"Reject"`` adds a rejected interval (and a double tap removes the
     interval under it), ``"Reference window"`` sets the reference window
-    of the recording, and ``"Fixed step"`` adds a fixed step at the start
-    of the box (and a double tap removes the step nearest to it).
+    of the recording, and ``"Instrument step"`` and ``"Keep step"`` add
+    a rejected interval marked with that kind of step (and a double tap
+    marks the interval under it so, or takes that mark off).
     """
 
     selected_index = param.Integer(default=None, allow_None=True)
@@ -910,7 +879,7 @@ class PreprocessDashboard(pn.viewable.Viewer):
         ):
             if begin < end:
                 self.intervals.add(Interval(float(begin), float(end)))
-        self.intervals.merge_overlaps()
+        self.intervals.merge_overlaps(data_reducer=merge_kinds)
         logger.debug(f"Intervals now {self.intervals}.")
         self.save_intervals()
         self._redraw_marks()
@@ -922,27 +891,30 @@ class PreprocessDashboard(pn.viewable.Viewer):
         if self.recording is None or start is None or end is None:
             return
         start, end = sorted((float(start), float(end)))
-        if self.selection_mode == REJECT:
-            if start < end:
-                self.intervals.add(Interval(start, end))
-                self.intervals.merge_overlaps()
-                self.save_intervals()
-        elif self.selection_mode == REFERENCE_WINDOW:
+        if self.selection_mode == REFERENCE_WINDOW:
             self.recording_settings.set_window(start, end)
-        elif self.selection_mode == FIXED_STEP:
-            self.recording_settings.add_step(start)
+        elif start < end:
+            # rejected, marked as the mode says; a plain one keeps the
+            # marks of the intervals it merges with
+            add_rejection(self.intervals, start, end, _MODE_KINDS.get(self.selection_mode))
+            self.save_intervals()
 
     def on_double_tap(self, x: float) -> None:
-        """A double tap at ``x`` s: removes the interval under it, or the
-        nearest fixed step."""
+        """A double tap at ``x`` s: removes the interval under it, or marks
+        it with the kind of step of the mode (or takes that mark off)."""
         if self.recording is None or x is None:
             return
+        x = float(x)
         if self.selection_mode == REJECT:
             if self.intervals.overlaps(x):
                 self.intervals.remove_overlap(x)
                 self.save_intervals()
-        elif self.selection_mode == FIXED_STEP:
-            self.recording_settings.remove_step_near(float(x))
+        elif self.selection_mode in _MODE_KINDS:
+            kind = _MODE_KINDS[self.selection_mode]
+            held = sorted(self.intervals.at(x))
+            if held:
+                mark_rejection(self.intervals, x, None if held[0].data == kind else kind)
+                self.save_intervals()
 
     def _trace_marks(self, bounds=None, x=None, y=None, data=None):
         self._on_trace = True
@@ -971,17 +943,18 @@ class PreprocessDashboard(pn.viewable.Viewer):
         return fp.rejection.start_interval(self.raw_recording, start_s)
 
     def marks_overlay(self) -> hv.Overlay:
-        """The rejected intervals, the rejected start, the reference window
-        and the fixed steps."""
-        rejected = [(i.begin, i.end) for i in sorted(self.intervals or [])]
+        """The rejected intervals, by their marks, the rejected start and
+        the reference window."""
+        intervals = sorted(self.intervals or [])
         start = self.start_interval()
         window = self.recording_settings.window
         return hv.Overlay(
             [
-                _mark("Rejected", rejected),
+                _mark("Rejected", [(i.begin, i.end) for i in intervals if i.data is None]),
+                _mark("Instrument", [(i.begin, i.end) for i in intervals if i.data == "instrument"]),
+                _mark("Keep", [(i.begin, i.end) for i in intervals if i.data == "keep"]),
                 _mark("Start", [] if start is None else [(start.begin, start.end)]),
                 _mark("Window", [tuple(window)] if window else []),
-                _mark("Steps", self.recording_settings.steps),
             ]
         )
 

@@ -1,9 +1,13 @@
-"""Detected transitions and fixed steps (instrument and gap steps) in the step-aware joint fit.
+"""Detected transitions and the steps at rejected intervals (instrument and kept steps) in the
+step-aware joint fit.
 
 Synthetic recordings of 1200 s at 16 Hz: double-exponential bleaching in both channels, a power
 step that scales the sensor and the control at a known time, sensor-only activity (AR(1), 5 s)
-and white noise. The checks are on dF/F and on the steps the fit reports.
+and white noise. The checks are on dF/F and on the steps the fit reports. An instrument step where
+nothing is rejected is an interval marked "instrument" of no length.
 """
+import logging
+
 import numpy as np
 import pytest
 
@@ -39,7 +43,19 @@ def recording(seed=0, duration=1200.0, power=None, sensor=0.79, control=0.80, sh
 
 
 def fit(t, Fa, Fb, fixed_steps=(), **kw):
-    return joint_fit_arrays(t, Fa, Fb, FS, fixed_steps=fixed_steps, n_starts=kw.pop("n_starts", 2), **kw)
+    """The joint fit with an instrument step at each time of ``fixed_steps``."""
+    marks = [(s, s, "instrument") for s in fixed_steps] + list(kw.pop("interval_steps", ()))
+    return joint_fit_arrays(t, Fa, Fb, FS, interval_steps=marks, n_starts=kw.pop("n_starts", 2), **kw)
+
+
+def rejected(t, Fa, Fb, *intervals):
+    """Copies of ``Fa`` and ``Fb`` with NaN in each ``(start, end)``."""
+    Fa, Fb = Fa.copy(), Fb.copy()
+    for a, b in intervals:
+        bad = (t >= a) & (t <= b)
+        Fa[bad] = np.nan
+        Fb[bad] = np.nan
+    return Fa, Fb
 
 
 def level_change(res, t, at, gap=40.0, span=250.0):
@@ -147,7 +163,7 @@ def test_control_power_steps_of_the_simulator():
         Fa[(t >= a) & (t <= b)] = np.nan
         Fb[(t >= a) & (t <= b)] = np.nan
     fixed = tuple(float(s) for s in spec.meta["step_times"])
-    res = joint_fit_arrays(t, Fa, Fb, fs, fixed_steps=fixed, n_starts=4)
+    res = joint_fit_arrays(t, Fa, Fb, fs, interval_steps=[(s, s, "instrument") for s in fixed], n_starts=4)
     truth = 1 + sim.truth["dff"].to_numpy(float)
     for s in fixed:
         before, after = (t > s - 260) & (t < s - 60), (t > s + 60) & (t < s + 260)
@@ -200,7 +216,117 @@ def test_too_few_changes_raise_a_clear_error():
             fit(t, Fa, Fb, fixed_steps=fixed)
 
 
-def test_the_config_refuses_a_time_given_twice():
-    with pytest.raises(ValueError, match=r"'joint.fixed_steps' holds 300 more than once"):
-        PreprocessConfig.from_dict({"joint": {"fixed_steps": [300.0, 100.0, 300]}})
-    assert PreprocessConfig.from_dict({"joint": {"fixed_steps": []}}).joint.fixed_steps == ()
+def test_the_config_has_no_fixed_steps():
+    with pytest.raises(ValueError, match=r"'joint.fixed_steps' is no longer a setting.*behapy convert"):
+        PreprocessConfig.from_dict({"joint": {"fixed_steps": [300.0]}})
+    assert PreprocessConfig().joint.gap_step_kind == "instrument"
+    assert PreprocessConfig.from_dict({"joint": {"gap_step_kind": "keep"}}).joint.gap_step_kind == "keep"
+    with pytest.raises(ValueError, match=r"'joint.gap_step_kind' must be one of 'instrument', 'keep'"):
+        PreprocessConfig.from_dict({"joint": {"gap_step_kind": "tonic"}})
+
+
+# ---------------------------------------------------------------------------
+# steps at rejected intervals
+
+@pytest.mark.parametrize("sensor, control", [(0.79, 0.80), (1.0, 1.2), (1.08, 1.0)])
+def test_a_rejected_interval_is_an_instrument_step_by_default(sensor, control):
+    # a 20 s rejection across a change of the light: nothing is left in dF/F, whichever channel moved
+    t, Fa, Fb = recording(power=[600.0], sensor=sensor, control=control)
+    Fa, Fb = rejected(t, Fa, Fb, (590.0, 610.0))
+    res = fit(t, Fa, Fb)
+    assert res.gap_steps == []
+    assert res.instrument_steps == [pytest.approx(600.0, abs=0.1)]
+    assert abs(level_change(res, t, 600.0)) < 0.005
+    (inst,) = record_steps(res)["instrument_steps"]
+    assert (inst["start"], inst["end"]) == (pytest.approx(590.0, abs=0.1), pytest.approx(610.0, abs=0.1))
+    assert inst["marked"] is False
+    assert inst["relative_step"] == pytest.approx(sensor / control - 1, abs=0.01)
+
+
+def test_keep_leaves_the_relative_step_in_dff():
+    # the sensor alone rises 8% across a rejection: a response that "keep" leaves in dF/F, in the
+    # whole project or for the one interval
+    t, Fa, Fb = recording(shift=(600.0, 1.08))
+    Fa, Fb = rejected(t, Fa, Fb, (590.0, 610.0))
+    for res in (fit(t, Fa, Fb, gap_step_kind="keep"), fit(t, Fa, Fb, interval_steps=[(590.0, 610.0, "keep")])):
+        assert res.instrument_steps == []
+        assert res.gap_steps == [pytest.approx(600.0, abs=0.1)]
+        assert level_change(res, t, 600.0) == pytest.approx(0.08, abs=0.006)
+        (kept,) = record_steps(res)["gap_steps"]
+        assert kept["relative_step"] == pytest.approx(0.08, abs=0.01)
+        assert res.large_steps == []
+    assert record_steps(fit(t, Fa, Fb, interval_steps=[(590.0, 610.0, "keep")]))["gap_steps"][0]["marked"]
+    # an interval marked "instrument" in a project that keeps the steps
+    res = fit(t, Fa, Fb, gap_step_kind="keep", interval_steps=[(595.0, 605.0, "instrument")])
+    assert res.instrument_steps == [pytest.approx(600.0, abs=0.1)] and res.gap_steps == []
+    assert abs(level_change(res, t, 600.0)) < 0.005
+
+
+def test_a_large_instrument_step_is_flagged(caplog):
+    t, Fa, Fb = recording(shift=(600.0, 1.08))
+    Fa, Fb = rejected(t, Fa, Fb, (590.0, 610.0))
+    with caplog.at_level(logging.WARNING, logger="behapy.fp.joint"):
+        res = fit(t, Fa, Fb)
+    ((s, v),) = res.large_steps
+    assert s == pytest.approx(600.0, abs=0.1) and v == pytest.approx(0.08, abs=0.01)
+    assert record_steps(res)["large_steps"] == [s]
+    assert "mark that rejected interval 'keep'" in caplog.text
+    # the interval between the last sample before it and the first after it
+    assert "from 589.9 to 610.1 s" in caplog.text
+    # a small one is not
+    t, Fa, Fb = recording(shift=(600.0, 1.02))
+    Fa, Fb = rejected(t, Fa, Fb, (590.0, 610.0))
+    assert fit(t, Fa, Fb).large_steps == []
+
+
+def test_a_short_rejection_marked_instrument_gets_a_step():
+    # 3 s rejected at a power step: shorter than gap_step_s, so only the mark gives it a step
+    t, Fa, Fb = recording(power=[600.0], sensor=0.79, control=0.70)
+    Fa, Fb = rejected(t, Fa, Fb, (599.0, 602.0))
+    plain = fit(t, Fa, Fb)
+    assert plain.instrument_steps == [] and plain.gap_steps == []
+    assert abs(level_change(plain, t, 600.0)) > 0.1
+    marked = fit(t, Fa, Fb, interval_steps=[(599.0, 602.0, "instrument")])
+    assert marked.instrument_steps == [pytest.approx(600.5, abs=0.1)]
+    assert abs(level_change(marked, t, 600.0)) < 0.005
+    # "keep" gives a short rejection no step, and none gets one without gap_step_s
+    assert fit(t, Fa, Fb, interval_steps=[(599.0, 602.0, "keep")]).gap_steps == []
+    assert fit(t, Fa, Fb, gap_step_s=None, interval_steps=[(599.0, 602.0, "instrument")]).instrument_steps == [
+        pytest.approx(600.5, abs=0.1)]
+
+
+def test_marks_of_merged_rejections():
+    # two rejections with 10 s of data between them are one gap: marked "instrument" if one of
+    # them is, else "keep" if one is
+    t, Fa, Fb = recording()
+    Fa, Fb = rejected(t, Fa, Fb, (580.0, 590.0), (600.0, 610.0))
+    both = [(580.0, 590.0, "keep"), (600.0, 610.0, "instrument")]
+    res = fit(t, Fa, Fb, gap_step_kind="keep", interval_steps=both)
+    assert res.instrument_steps == [pytest.approx(595.0, abs=0.1)] and res.gap_steps == []
+    res = fit(t, Fa, Fb, interval_steps=[(600.0, 610.0, "keep")])
+    assert res.gap_steps == [pytest.approx(595.0, abs=0.1)] and res.instrument_steps == []
+
+
+def test_marks_that_cannot_give_a_step(caplog):
+    t, Fa, Fb = recording()
+    # rejected in the first 15 s: too little data before it
+    Fa, Fb = rejected(t, Fa, Fb, (5.0, 15.0))
+    with caplog.at_level(logging.WARNING, logger="behapy.fp.steps"):
+        res = fit(t, Fa, Fb, interval_steps=[(5.0, 15.0, "instrument"), (2000.0, 2001.0, "instrument")])
+    assert res.instrument_steps == []
+    assert "marked 'instrument', has less than 20 s of data on one side" in caplog.text
+    assert "lies outside the valid samples" in caplog.text
+
+
+@pytest.mark.parametrize("marks, match", [
+    ([(1.0, 2.0)], "is \\(start, end, kind\\)"),
+    ([(2.0, 1.0, "keep")], "start <= end"),
+    ([(1.0, float("nan"), "keep")], "start <= end"),
+    ([(1.0, 2.0, "tonic")], "must be one of 'instrument', 'keep'"),
+])
+def test_marks_are_checked(marks, match):
+    t, Fa, Fb = recording(duration=300.0)
+    with pytest.raises(ValueError, match=match):
+        fit(t, Fa, Fb, interval_steps=marks)
+    with pytest.raises(ValueError, match="gap_step_kind must be one of"):
+        fit(t, Fa, Fb, gap_step_kind="tonic")

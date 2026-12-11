@@ -26,7 +26,7 @@ SECTIONS = (
     ("joint", "Joint fit"),
 )
 # The kinds whose value is a list; an empty field is null for a window
-_LIST_KINDS = ("numbers or null", "window", "times")
+_LIST_KINDS = ("numbers or null", "window")
 
 
 def _number(value) -> str:
@@ -50,14 +50,6 @@ def _numbers(text: str) -> list:
         return [float(p) for p in parts]
     except ValueError:
         raise ValueError(f"{text!r} is not a list of numbers.") from None
-
-
-def _steps_text(steps) -> str:
-    """Fixed steps as the settings form shows them: the times, ``none``
-    for none, and an empty field for those of the project (None)."""
-    if steps is None:
-        return ""
-    return ", ".join(_number(s) for s in steps) if len(steps) else "none"
 
 
 def parse_value(kind: str, text: str):
@@ -143,7 +135,7 @@ class ConfigForm(QtWidgets.QWidget):
         self.setEnabled(False)
 
     def _widget(self, f: ConfigField):
-        if f.kind == "method":
+        if f.kind in ("method", "choice"):
             widget = QtWidgets.QComboBox()
             widget.addItems(list(f.choices))
             widget.currentTextChanged.connect(lambda text, f=f: self._changed(f, text))
@@ -193,7 +185,7 @@ class ConfigForm(QtWidgets.QWidget):
         try:
             for f, widget in self.fields.values():
                 value = _field_value(stored, f)
-                if f.kind == "method":
+                if f.kind in ("method", "choice"):
                     widget.setCurrentText(str(value))
                 elif f.kind == "bool":
                     widget.setChecked(bool(value))
@@ -250,42 +242,35 @@ class ConfigForm(QtWidgets.QWidget):
 
 
 class RecordingSettingsForm(QtWidgets.QWidget):
-    """The seconds rejected at the start, the reference window and the
-    fixed steps of the open recording, and what its settings file holds
-    and the config it gets.
+    """The seconds rejected at the start and the reference window of the
+    open recording, and what its settings file holds and the config it
+    gets.
 
-    The form shows; the window edits: ``startEdited``, ``windowEdited``
-    and ``stepsEdited`` say what was typed, and the window hands it to
-    the recording editor, so that the window and the steps can be undone
-    as a gesture can.
+    The form shows; the window edits: ``startEdited`` and
+    ``windowEdited`` say what was typed, and the window hands it to the
+    recording editor, so that the reference window can be undone as a
+    gesture can.
 
     Signals:
         startEdited(object): The seconds rejected at the start, or None
             to take the setting of the project.
         windowEdited(object): ``(start, end)`` in s, or None to take the
             window of the project.
-        stepsEdited(object): The fixed steps in s, a tuple; empty for
-            none (typed as ``none``), or None to take those of the
-            project (an empty field).
     """
 
     startEdited = QtCore.Signal(object)
     windowEdited = QtCore.Signal(object)
-    stepsEdited = QtCore.Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._window = None
-        self._steps = None
         self._reject_start = None
         self.reject_start = QtWidgets.QLineEdit()
         self.reject_start.setPlaceholderText("that of the project")
         self.start = QtWidgets.QLineEdit()
         self.end = QtWidgets.QLineEdit()
-        self.steps = QtWidgets.QLineEdit()
         for w in (self.start, self.end):
             w.setPlaceholderText("that of the project")
-        self.steps.setPlaceholderText("those of the project")
         self.clear_window = QtWidgets.QPushButton("Take the project's window")
         self.automatic = QtWidgets.QLabel()
         self.automatic.setWordWrap(True)
@@ -299,11 +284,11 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         form.addRow("Reference window start (s)", self.start)
         form.addRow("Reference window end (s)", self.end)
         form.addRow("", self.clear_window)
-        form.addRow("Fixed steps (s)", self.steps)
         help_text = QtWidgets.QLabel(
-            "Empty fields take the setting of the project; 'none' in Fixed steps "
-            "gives the recording no fixed steps. These settings are saved in the "
-            "recording's settings file, which keeps its other keys."
+            "Empty fields take the setting of the project. These settings are saved "
+            "in the recording's settings file, which keeps its other keys. The step "
+            "at a rejected interval is marked on the trace: click the interval, then "
+            "press I (instrument), K (keep) or D (the kind of the config)."
         )
         help_text.setWordWrap(True)
         layout = QtWidgets.QVBoxLayout(self)
@@ -315,7 +300,6 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         self.reject_start.editingFinished.connect(self._start_typed)
         self.start.editingFinished.connect(self._window_typed)
         self.end.editingFinished.connect(self._window_typed)
-        self.steps.editingFinished.connect(self._steps_typed)
         self.clear_window.clicked.connect(lambda: self.windowEdited.emit(None))
         self.setEnabled(False)
 
@@ -332,17 +316,10 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         """
         self.setEnabled(marks is not None)
         self._window = None if marks is None else marks.reference_window
-        self._steps = None if marks is None else marks.fixed_steps
         self._reject_start = None if marks is None else settings.get("reject_start_s")
         self.reject_start.setText("" if self._reject_start is None else _number(self._reject_start))
         self.start.setText("" if self._window is None else _number(self._window[0]))
         self.end.setText("" if self._window is None else _number(self._window[1]))
-        self.steps.setText(_steps_text(self._steps))
-        project = None if effective is None else effective.get("joint", {}).get("fixed_steps")
-        self.steps.setPlaceholderText(
-            "those of the project"
-            + ("" if self._steps is not None or project is None else f": {_steps_text(project)}")
-        )
         self.set_message(problem)
         self.tree.clear()
         if marks is not None:
@@ -384,19 +361,3 @@ class RecordingSettingsForm(QtWidgets.QWidget):
         self.set_message("")
         if window != self._window:
             self.windowEdited.emit(window)
-
-    def _steps_typed(self) -> None:
-        text = self.steps.text().strip()
-        try:
-            if not text:
-                steps = None
-            elif text.lower() == "none":
-                steps = ()
-            else:
-                steps = tuple(sorted(_numbers(text)))
-        except ValueError as e:
-            self.set_message(f"{e} Type the times, 'none', or nothing for those of the project.")
-            return
-        self.set_message("")
-        if steps != self._steps:
-            self.stepsEdited.emit(steps)

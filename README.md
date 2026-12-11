@@ -70,23 +70,25 @@ behapy desktop <root>
      `behapy.fp.find_disconnects` finds (the samples at which a channel
      or the whole fibre lost its light). With *Reject* chosen above the
      trace, a box selection adds an interval and a double tap removes
-     the interval under it. The buttons reset the intervals, find the
-     disconnects again, or reject the recording before its first event
-     and after its last.
+     the interval under it. With *Instrument step* or *Keep step*, a box
+     selection adds an interval marked with that kind of step, and a
+     double tap marks the interval under it, or takes that mark off (see
+     [Steps at rejected intervals](#steps-at-rejected-intervals)). The
+     buttons reset the intervals, find the disconnects again, or reject
+     the recording before its first event and after its last.
    - the **settings of the project**, `etc/preprocess.json`: the
      downsampling factor, the seconds rejected at the start of every
      recording, the method for each type of reference channel, and the
      settings of `detrend` and of the joint fit.
    - the **settings of the recording**: the seconds rejected at its
-     start, its reference window (with *Reference window* chosen, a box
-     selection sets it) and its fixed steps (with *Fixed step*, a box
-     selection adds one at its start and a double tap removes the
-     nearest). They apply to that recording only.
+     start and its reference window (with *Reference window* chosen, a
+     box selection sets it). They apply to that recording only.
 
    Every change is written at once. *Update normalised data* draws the
    recording normalised as `preprocess` would store it; for a joint fit
    it also draws the reference segment that the fit used, the detected
-   transitions, and the gap and instrument steps. A line under the mode
+   transitions, the kept and instrument steps, and the instrument steps
+   that took more than 5% out of dF/F. A line under the mode
    buttons says what a box selection does in that mode, and a legend
    above the trace and one above the plots of the fit name each mark.
 3. **`behapy preprocess <root> [<derivative>]`** normalises every
@@ -121,9 +123,11 @@ extraction.
 
 - **Preprocessing** is the dashboard in a window: the table of the
   recordings with what each has for preprocessing, the raw trace of the
-  open recording, the three modes (Shift and a drag rejects, sets the
-  reference window or adds a fixed step; a double click keeps an
-  interval or removes a step) with undo and redo, the config of the
+  open recording, two modes (Shift and a drag rejects, or sets the
+  reference window; a double click removes an interval), with a click
+  to select a rejected interval and keys to mark its step (I for
+  instrument, K for keep, D for the kind of the config) or remove it
+  (Delete), all with undo and redo, the config of the
   project and the settings of the recording (the seconds rejected at its
   start among them, drawn on the trace), a preview of what
   `preprocess` would store (a recording that the chosen derivative
@@ -197,7 +201,8 @@ still runs after the project is moved.
     fp/<stem>_channel-<c>.npy          a raw channel, with its .json
     <run>_events.csv                   the events of a run
   derivatives/preprocess/sub-<s>/ses-<s>/
-    <stem>_rejected-intervals.csv      the rejected intervals of a recording
+    <stem>_rejected-intervals.csv      the rejected intervals of a recording,
+                                       with the kind of step of each
     <stem>_preprocess.json             the settings of a recording
   derivatives/<derivative>/
     dataset_description.json           what preprocess made, from rawdata
@@ -213,8 +218,12 @@ recording site): its stem is `sub-<s>_ses-<s>_task-<t>_run-<r>_label-<l>`.
 A raw recording can also be one parquet file, `fp/<stem>.parquet` with
 its `.json`. `derivatives/preprocess/` holds the hand-made inputs to
 preprocessing, not a derivative: `preprocess` is a reserved name, and no
-derivative can have it. A rejections file without intervals means that
-nothing is rejected; a recording without a file has not been looked at.
+derivative can have it. A rejections file has the columns `start_time`,
+`end_time` (seconds) and `step` (`instrument`, `keep` or empty; see
+[Steps at rejected intervals](#steps-at-rejected-intervals)); a file of
+an earlier version, without `step`, has no marks. A rejections file
+without intervals means that nothing is rejected; a recording without a
+file has not been looked at.
 
 ## The methods
 
@@ -225,7 +234,7 @@ method returns dF/F and a fit record (`Preprocessed.fits[signal]`) that
 holds the method, `zero_level` (the rule that sets the zero of dF/F),
 the baselines, every setting and the diagnostics of the fit.
 
-- **`joint`** (the default for every type of control). The sensor and the control each get a double-exponential bleaching baseline, and the level of the sensor relative to the control may step: at a detected tonic change of the sensor, across a rejected interval of at least `gap_step_s`, and at the `fixed_steps` given. The control, divided by its baseline, divides the sensor, with a coefficient fitted per frequency range (`control_ranges`), so that artefacts shared by both channels are removed. **The zero** (`zero_level` `"reference"`) is the level of the reference segment: the `reference_window`, or the first segment with at least 120 s of kept data; dF/F averages about 0 over it. **Slow changes** of the sensor stay in dF/F, apart from the steps, which the fit takes out. The fit runs from `n_starts` starts (32) and keeps the best. A fixed step is a known instrument change: both baselines step there, so dF/F does not, whichever channel it moved. A detected step that the fit cannot place apart from one (its strongest 30 s change next to the one across the fixed step) goes into the baselines with it, so a real tonic change within about 30 to 45 s of a fixed step is taken out of dF/F too. A detected step further away is cut back to its strongest change where the 120 s window stretched it towards the fixed step, and stays in dF/F; in synthetic tests one 60 s or more before, or 75 s or more after, a fixed step was always kept, and between those and 30 s it depends on where the 30 s bins fall.
+- **`joint`** (the default for every type of control). The sensor and the control each get a double-exponential bleaching baseline, and the level of the sensor relative to the control may step: at a detected tonic change of the sensor, and across a rejected interval (see [Steps at rejected intervals](#steps-at-rejected-intervals)). The control, divided by its baseline, divides the sensor, with a coefficient fitted per frequency range (`control_ranges`), so that artefacts shared by both channels are removed. **The zero** (`zero_level` `"reference"`) is the level of the reference segment: the `reference_window`, or the first segment with at least 120 s of kept data; dF/F averages about 0 over it. **Slow changes** of the sensor stay in dF/F, apart from the steps, which the fit takes out. The fit runs from `n_starts` starts (32) and keeps the best. An instrument step is a known change of the instrument: both baselines step there, so dF/F does not, whichever channel it moved. A detected step that the fit cannot place apart from one (its strongest 30 s change next to the one across the instrument step) goes into the baselines with it, so a real tonic change within about 30 to 45 s of an instrument step is taken out of dF/F too. A detected step further away is cut back to its strongest change where the 120 s window stretched it towards the instrument step, and stays in dF/F; in synthetic tests one 60 s or more before, or 75 s or more after, an instrument step was always kept, and between those and 30 s it depends on where the 30 s bins fall.
 - **`sequential`**. Each channel gets a double-exponential baseline
   through all its valid samples, and a robust regression of the sensor
   on the control (both divided by their baselines) gives
@@ -245,6 +254,39 @@ the baselines, every setting and the diagnostics of the fit.
 
 Rejected samples are NaN in the output of every method.
 
+### Steps at rejected intervals
+
+Most intervals are rejected for noise from the fibre moving or from
+handling, and the level across one often steps because the light path
+changed. The joint fit therefore takes a step across a rejected interval
+as a change of the instrument by default (`joint.gap_step_kind`
+`"instrument"`): both baselines step there, so dF/F does not. With
+`"keep"`, what earlier versions did, the step of the sensor relative to
+the control stays in dF/F as a tonic change, and only a step shared by
+both channels is divided out.
+
+A rejected interval of at least `gap_step_s` (10 s) gets a step of that
+kind; the fit bridges a shorter one with no step. One interval can have
+a kind of its own in the column `step` of the rejections file,
+`instrument` or `keep` (empty: the kind of the config); the dashboard
+marks it in the modes *Instrument step* and *Keep step*, and the desktop
+app with the keys I, K and D on a selected interval. An interval marked `instrument` gets an instrument step whatever
+its length, so a known change of the instrument, such as a change of LED
+power, is a short rejected interval around it, marked `instrument`. A
+mark applies to the gap it touches (within 1 s). Rejected intervals with
+less than 20 s of data between them are one gap, which is `instrument`
+if any of its marks is; a step needs 20 s of data on each side, and a
+marked interval that cannot have one is named in a warning.
+
+**Designs that reject the handling around an injection should mark
+those intervals `keep`**, or set `gap_step_kind` to `"keep"` for the
+project. As instrument steps, they would take a tonic response that
+starts while the animal is handled out of dF/F. An instrument step that
+takes more than 5% of the level out of dF/F
+(`behapy.fp.steps.LARGE_STEP`) is named in a warning, listed in
+`large_steps` of the fit record and drawn on the plots of the fit:
+check each one.
+
 ## The config and the settings of a recording
 
 `etc/preprocess.json` holds a `behapy.config.PreprocessConfig` in its
@@ -259,7 +301,8 @@ dict form; a key that is absent has its default. For example:
                     "control": "joint", "ratiometric": "joint"},
   "detrend": {"hp_numtaps": 1001, "hp_cutoff": 0.05,
               "lp_numtaps": 1001, "lp_cutoff": 1.0, "scale": true},
-  "joint": {"reference_window": null, "fixed_steps": [], "gap_step_s": 10.0}
+  "joint": {"reference_window": null, "gap_step_s": 10.0,
+            "gap_step_kind": "instrument"}
 }
 ```
 
@@ -272,13 +315,13 @@ rejections file is not changed. 0, the default, rejects nothing.
 The `joint` section has the settings of `JointSettings` (in
 `behapy.config`): `inverted_sensor`, `control_ranges`,
 `control_min_samples`, `control_max_coefficient`, `reference_window`,
-`fixed_steps`, `gap_step_s`, `min_step`, `n_starts` and `seed`; the
+`gap_step_s`, `gap_step_kind`, `min_step`, `n_starts` and `seed`; the
 `detrend` section those of `DetrendSettings`. A key that the config does
 not have, or a method name that is not a method, raises: `behapy
 convert` rewrites a config of an earlier version. Times are in seconds
 on the clock of the recording.
 
-The settings of one recording, `<stem>_preprocess.json`, are a partial config of the same form (any key but `default_derivative`), for example `{"joint": {"reference_window": [300, 900], "fixed_steps": [1500]}}` or `{"reject_start_s": 10}`. They replace the values of the project for that recording; the other keys keep the values of the project. A recording's `fixed_steps` replace those of the project, and `[]` gives it none. The dashboard writes the seconds rejected at the start, the reference window and the fixed steps. `Dataset.load_overrides` and `Dataset.save_overrides` read and write the file, `Dataset.update_overrides` changes some of its keys and keeps the others, and `Dataset.effective_config` gives the config that a recording gets, that of the project with its settings in it.
+The settings of one recording, `<stem>_preprocess.json`, are a partial config of the same form (any key but `default_derivative`), for example `{"joint": {"reference_window": [300, 900], "gap_step_kind": "keep"}}` or `{"reject_start_s": 10}`. They replace the values of the project for that recording; the other keys keep the values of the project. The dashboard writes the seconds rejected at the start and the reference window. `Dataset.load_overrides` and `Dataset.save_overrides` read and write the file, `Dataset.update_overrides` changes some of its keys and keeps the others, and `Dataset.effective_config` gives the config that a recording gets, that of the project with its settings in it.
 
 ## The API
 
@@ -334,8 +377,8 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
 - **`behapy.workbench`**: what the desktop app does, without a window,
   on the names above only. `ProjectSession(root)` has the table
   of the recordings and what each has for preprocessing, and opens a
-  recording as a `RecordingEditor`: its rejected intervals, reference
-  window and fixed steps, edited as the dashboard edits them and saved
+  recording as a `RecordingEditor`: its rejected intervals and their
+  marks, and its reference window, edited as the dashboard edits them and saved
   at once, with undo, and a preview of what `preprocess` would store.
   `JobPool` runs long calls in worker processes, with progress, logs and
   cancel. `EventsRecipe`, `ErtRecipe` and `TemplateRecipe` hold the
@@ -471,7 +514,13 @@ their new form. With `--apply` it rewrites those files and keeps each
 old one as `<name>.before-convert`; it never edits a script. Derivatives
 of earlier versions are not read: preprocess again under a new name.
 A config of 0.0.3 (keys `method` and `detrend_cutoff`) is reported but
-not converted: set `normalisation` and `detrend` by hand.
+not converted: set `normalisation` and `detrend` by hand. Fixed steps
+(`joint.fixed_steps` of the config or of the settings of a recording,
+or the old `<stem>_joint-settings.json`) become rejected intervals marked
+`instrument`: a time inside a rejected interval marks that interval, and
+any other time gets a new one from 1 s before to 1 s after it. For a
+recording without a rejections file the report names the intervals to
+reject and mark when it is reviewed.
 `python -m behapy.convert` is the same command.
 
 ## Known limits

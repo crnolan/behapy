@@ -61,7 +61,8 @@ from . import config as _config
 from .containers import Analysis, Derivative, OldFormatError, Preprocessed, Raw
 from .fp.io import downsample
 from .fp.normalise import normalise
-from .fp.rejection import reject
+from .fp.rejection import interval_steps, merge_kinds, reject
+from .fp.steps import GAP_STEP_KINDS
 
 __all__ = [
     "RecordingId",
@@ -199,8 +200,12 @@ class PreprocessStatus(enum.Enum):
 
 
 def _interval_list(intervals: IntervalTree) -> list:
-    """Intervals as the sorted list of their [start, end], for a JSON file."""
-    return [[float(i.begin), float(i.end)] for i in sorted(intervals)]
+    """Intervals as the sorted list of their [start, end], for a JSON file;
+    [start, end, kind] for one marked with the kind of its step."""
+    return [
+        [float(i.begin), float(i.end)] + ([i.data] if i.data is not None else [])
+        for i in sorted(intervals)
+    ]
 
 
 def _filters(filters: dict) -> dict:
@@ -745,21 +750,40 @@ class Dataset:
         Returns:
             None when the recording has no rejections file. Otherwise an
             IntervalTree of the rejected intervals, in seconds on the
-            clock of the recording. A file without intervals gives a tree
-            without intervals, whether it holds the header only or
+            clock of the recording, each with the kind of its step as
+            its ``data``: ``"instrument"``, ``"keep"`` or None (the
+            column ``step`` of the file; None for an empty cell or a
+            file without the column). A file without intervals gives a
+            tree without intervals, whether it holds the header only or
             nothing at all. So None says that nobody has saved intervals
             for the recording, and a tree without intervals that nothing
             in it is rejected.
+
+        Raises:
+            ValueError: If the column ``step`` holds anything but
+                ``instrument``, ``keep`` or nothing.
         """
         fn = self.rejections_path(rec)
         if not fn.exists():
             return None
         try:
-            rej = pd.read_csv(fn)
+            rej = pd.read_csv(fn, dtype={"step": "string"})
         except pd.errors.EmptyDataError:
             # A file without any content.
             return IntervalTree()
-        intervals = [(r.start_time, r.end_time) for r in rej.itertuples()]
+        kinds = [None] * len(rej)
+        if "step" in rej:
+            kinds = [None if pd.isna(k) or not str(k).strip() else str(k).strip() for k in rej["step"]]
+            wrong = sorted({k for k in kinds if k is not None and k not in GAP_STEP_KINDS})
+            if wrong:
+                raise ValueError(
+                    f"The column 'step' of {fn} holds {', '.join(map(repr, wrong))}; it holds "
+                    f"{' or '.join(map(repr, GAP_STEP_KINDS))} for a rejected interval whose step is "
+                    "of that kind, or nothing."
+                )
+        intervals = [
+            (r.start_time, r.end_time, kind) for r, kind in zip(rej.itertuples(), kinds)
+        ]
         return IntervalTree.from_tuples(intervals)
 
     def save_rejections(self, rec: RecordingId, intervals: IntervalTree) -> None:
@@ -768,24 +792,42 @@ class Dataset:
         The file is ``<stem>_rejected-intervals.csv`` in
         ``derivatives/preprocess/sub-<subject>/ses-<session>/``, with the
         columns ``start_time`` and ``end_time`` and one row per interval,
-        sorted, so that the same intervals give the same file. An
-        existing file is replaced.
+        sorted, so that the same intervals give the same file. When an
+        interval carries the kind of its step (its ``data``,
+        ``"instrument"`` or ``"keep"``), the file has a third column,
+        ``step``, which holds it, empty for the others. An existing file
+        is replaced.
 
         Args:
             rec: The recording.
             intervals: An IntervalTree of the intervals to reject, in
                 seconds on the clock of the recording. Overlapping
-                intervals are merged, in ``intervals`` itself. A tree
+                intervals are merged, in ``intervals`` itself; the kind
+                of merged intervals is ``"instrument"`` if one of them
+                is, else ``"keep"`` if one is
+                (``behapy.fp.rejection.merge_kinds``). A tree
                 without intervals writes a file that holds the header
                 only: it records that the recording was looked at and
                 that nothing is rejected, and ``preprocess`` processes
                 such a recording.
+
+        Raises:
+            ValueError: If an interval carries anything but a kind or
+                None; nothing is written then.
         """
         fn = self.rejections_path(rec)
-        intervals.merge_overlaps()
-        df = pd.DataFrame.from_records(
-            [(b[0], b[1]) for b in sorted(intervals)], columns=["start_time", "end_time"]
-        )
+        intervals.merge_overlaps(data_reducer=merge_kinds)
+        interval_steps(intervals)  # checks the kinds
+        rows = sorted(intervals)
+        if any(i.data is not None for i in rows):
+            df = pd.DataFrame.from_records(
+                [(i.begin, i.end, i.data) for i in rows],
+                columns=["start_time", "end_time", "step"],
+            )
+        else:
+            df = pd.DataFrame.from_records(
+                [(i.begin, i.end) for i in rows], columns=["start_time", "end_time"]
+            )
         fn.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(fn, index=False, lineterminator="\n")
 
@@ -858,8 +900,8 @@ class Dataset:
         values of the project for them again; and the result is written
         with ``save_overrides``. A section left without keys is dropped,
         and the file is removed when nothing is left. The dashboard
-        writes the reference window and the fixed steps of a recording
-        this way.
+        writes the seconds rejected at the start and the reference
+        window of a recording this way.
 
         Args:
             rec: The recording.
@@ -867,7 +909,7 @@ class Dataset:
                 ``{"joint": {"reference_window": [300, 900]}}``; None for
                 none.
             remove: The names of the keys to take out: ``"section.key"``
-                for a key of a section (``"joint.fixed_steps"``), the key
+                for a key of a section (``"joint.reference_window"``), the key
                 for a key outside one (``"downsample_factor"``), or the
                 name of a section for all of its keys (``"joint"``). One
                 name can be given as a string. A key that the file does
@@ -1080,7 +1122,9 @@ class Dataset:
         (``effective_config``), the samples in the rejected intervals and
         in the first ``reject_start_s`` seconds are set to NaN
         (``behapy.fp.reject``), and each signal channel is
-        normalised (``behapy.fp.normalise``). ``preprocess`` stores what
+        normalised (``behapy.fp.normalise``), with the kinds of the steps
+        that the intervals carry (``load_rejections``) as its
+        ``interval_steps``. ``preprocess`` stores what
         this returns, so with the same files the two are equal to the
         last bit. It is the preview of a front end, which can pass
         intervals and settings that are not saved yet.
@@ -1088,7 +1132,9 @@ class Dataset:
         Args:
             rec: The recording.
             intervals: The rejected intervals, in seconds on the clock of
-                the recording. None reads the rejections file. A
+                the recording, each with the kind of its step or None as
+                its ``data`` (as ``load_rejections`` gives them). None
+                reads the rejections file. A
                 recording without one is then normalised with nothing
                 rejected, and a warning says that ``preprocess`` does not
                 process it.
@@ -1123,7 +1169,11 @@ class Dataset:
         config = self._effective_config(rec, config, overrides)
         raw = self.load_raw(rec)
         raw = downsample(raw, config.downsample_factor)
-        return normalise(reject(raw, intervals, start_s=config.reject_start_s), config)
+        return normalise(
+            reject(raw, intervals, start_s=config.reject_start_s),
+            config,
+            interval_steps=interval_steps(intervals),
+        )
 
     def preprocess(
         self, rec: RecordingId, name: str | None = None, overwrite: bool = False

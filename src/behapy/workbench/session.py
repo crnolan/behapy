@@ -3,8 +3,9 @@
 A ``ProjectSession`` is one project folder opened in the workbench: the
 table of its recordings with what each has for preprocessing, and the
 recording that is open. A ``RecordingEditor`` is one recording opened
-for the edits that the dashboard makes: its rejected intervals, the
-reference window and the fixed steps of its joint fit, its other
+for the edits that the dashboard makes: its rejected intervals with the
+kind of the step at each (``instrument`` or ``keep``, see
+``behapy.fp.steps``), the reference window of its joint fit, its other
 settings, and a preview of what ``Dataset.preprocess`` would store.
 ``preprocess_recordings`` preprocesses a list of recordings, as
 ``behapy preprocess`` does all of them.
@@ -39,6 +40,7 @@ from behapy import fp
 from behapy.config import PreprocessConfig
 from behapy.containers import Preprocessed, Raw
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId
+from behapy.fp.rejection import add_rejection, mark_rejection, merge_kinds
 
 __all__ = [
     "BatchResult",
@@ -179,13 +181,20 @@ class ProjectSession:
 class Mode(enum.Enum):
     """What a box selection or a double tap on the trace edits."""
 
-    # a box rejects its stretch; a double tap keeps the interval under it
+    # a box rejects its stretch; a double tap removes the rejected
+    # interval under it
     REJECT = "reject"
     # a box is the reference window of the joint fit
     REFERENCE_WINDOW = "reference window"
-    # a box adds a fixed step at its start; a double tap removes the
-    # step nearest to it
-    FIXED_STEP = "fixed step"
+    # a box rejects its stretch, marked "instrument"; a double tap marks
+    # the rejected interval under it so, or takes the mark off
+    INSTRUMENT_STEP = "instrument step"
+    # the same, with the mark "keep"
+    KEEP_STEP = "keep step"
+
+
+# The kind of step that each mode marks.
+_MODE_KINDS = {Mode.INSTRUMENT_STEP: "instrument", Mode.KEEP_STEP: "keep"}
 
 
 @dataclass(frozen=True)
@@ -195,23 +204,45 @@ class Marks:
     Attributes:
         rejected: The rejected intervals, ``(start, end)`` in seconds on
             the clock of the recording, sorted and not overlapping.
+        marked: The rejected intervals that are marked with the kind of
+            their step, ``(start, end, kind)`` with ``kind``
+            ``"instrument"`` or ``"keep"``, sorted; the others take the
+            kind of the config (``joint.gap_step_kind``).
         reference_window: ``(start, end)`` of the reference window of the
             recording's joint fit, or None for that of the project.
-        fixed_steps: The fixed steps of the recording's joint fit in
-            seconds, sorted; empty for none, and None for those of the
-            project.
     """
 
     rejected: tuple = ()
+    marked: tuple = ()
     reference_window: tuple | None = None
-    fixed_steps: tuple | None = None
+
+    def kinds(self) -> dict:
+        """``(start, end)`` of each rejected interval to its mark, or None."""
+        marked = {(a, b): kind for a, b, kind in self.marked}
+        return {iv: marked.get(iv) for iv in self.rejected}
 
 
-def _merged(intervals) -> tuple:
-    """Intervals with the overlapping ones merged, sorted."""
+def _by_interval(tree: IntervalTree) -> dict:
+    """``(start, end)`` to the mark of each interval of ``tree``, sorted."""
+    return {(float(i.begin), float(i.end)): i.data for i in sorted(tree)}
+
+
+def _merged(intervals) -> dict:
+    """Rejected intervals ``(start, end, mark)`` with the overlapping ones
+    merged (their marks as ``merge_kinds`` says), as ``_by_interval``."""
     tree = IntervalTree.from_tuples(intervals)
-    tree.merge_overlaps()
-    return tuple(sorted((float(i.begin), float(i.end)) for i in tree))
+    tree.merge_overlaps(data_reducer=merge_kinds)
+    return _by_interval(tree)
+
+
+def _marks_of(intervals: dict, reference_window=None) -> Marks:
+    """Marks from ``(start, end)`` to the mark of each rejected interval."""
+    rejected = tuple(sorted(intervals))
+    return Marks(
+        rejected=rejected,
+        marked=tuple((a, b, intervals[a, b]) for a, b in rejected if intervals[a, b] is not None),
+        reference_window=reference_window,
+    )
 
 
 class RecordingEditor:
@@ -222,14 +253,13 @@ class RecordingEditor:
     what ``fp.find_disconnects`` finds in ``trace``; when that raises, a
     warning says so, nothing is rejected and no file is written.
 
-    Every edit of the marks (``Marks``: the rejected intervals, the
-    reference window and the fixed steps) is written at once: the
-    intervals with ``Dataset.save_rejections``, the other two with
+    Every edit of the marks (``Marks``: the rejected intervals with
+    their marks, and the reference window) is written at once: the
+    intervals with ``Dataset.save_rejections``, the window with
     ``Dataset.update_overrides``, which keeps the other keys of the
-    settings file; a setting set back to that of the project (None) is
-    removed from the file, and fixed steps set to none are written as
-    ``[]``, which the config of the recording takes for none. The marks
-    are then read back from the files. An edit that changes
+    settings file; a window set back to that of the project (None) is
+    removed from the file. The marks are then read back from the
+    files. An edit that changes
     nothing writes nothing. Each edit can be undone and redone; undoing
     writes the marks as they were. Undoing the first edit of a recording
     that had no rejections file leaves a file without intervals.
@@ -247,8 +277,8 @@ class RecordingEditor:
             do not load), as the dashboard draws it. It is made again
             when a change of the settings changes the factor.
         settings_problem: Why the settings file of the recording does
-            not load, or ``""``. Edits of the reference window and the
-            fixed steps raise ValueError while it does not.
+            not load, or ``""``. Edits of the reference window raise
+            ValueError while it does not.
 
     Raises:
         FileNotFoundError, ValueError: If the raw recording does not
@@ -340,30 +370,21 @@ class RecordingEditor:
 
     @property
     def marks(self) -> Marks:
-        """The rejected intervals, the reference window and the fixed steps."""
-        joint = self._settings.get("joint", {})
-        window = joint.get("reference_window")
-        steps = joint.get("fixed_steps")
-        return Marks(
-            rejected=tuple(sorted((float(i.begin), float(i.end)) for i in self._intervals)),
-            reference_window=None if window is None else (float(window[0]), float(window[1])),
-            fixed_steps=None if steps is None else tuple(sorted(float(s) for s in steps)),
+        """The rejected intervals with their marks, and the reference window."""
+        window = self._settings.get("joint", {}).get("reference_window")
+        return _marks_of(
+            {(float(i.begin), float(i.end)): i.data for i in self._intervals},
+            None if window is None else (float(window[0]), float(window[1])),
         )
 
-    def project_fixed_steps(self) -> tuple:
-        """The fixed steps of the config of the project, sorted; empty
-        when it does not load."""
+    def step_kind(self) -> str:
+        """The kind of step that a rejected interval without a mark gets:
+        ``joint.gap_step_kind`` of the recording's config, or of the
+        project's when the recording's settings do not load."""
         try:
-            steps = self.dataset.load_config().joint.fixed_steps
+            return self.config().joint.gap_step_kind
         except ValueError:
-            return ()
-        return tuple(sorted(float(s) for s in steps))
-
-    def fixed_steps(self) -> tuple:
-        """The fixed steps that the recording's joint fit takes, sorted:
-        its own, or those of the project when it has none of its own."""
-        steps = self.marks.fixed_steps
-        return self.project_fixed_steps() if steps is None else steps
+            return self.dataset.load_config().joint.gap_step_kind
 
     def config(self) -> PreprocessConfig:
         """The config that ``Dataset.preprocess`` applies to the recording
@@ -379,22 +400,21 @@ class RecordingEditor:
     def _write(self, old: Marks, new: Marks) -> None:
         # the settings first: they are what can be refused, and then
         # nothing is written
-        if (new.reference_window, new.fixed_steps) != (old.reference_window, old.fixed_steps):
-            joint, remove = {}, []
+        if new.reference_window != old.reference_window:
             if new.reference_window is None:
-                remove.append("joint.reference_window")
+                self._settings = self.dataset.update_overrides(
+                    self.recording, remove=["joint.reference_window"]
+                )
             else:
-                joint["reference_window"] = list(new.reference_window)
-            if new.fixed_steps is None:
-                remove.append("joint.fixed_steps")
-            else:
-                joint["fixed_steps"] = list(new.fixed_steps)
-            self._settings = self.dataset.update_overrides(
-                self.recording, {"joint": joint} if joint else None, remove=remove
-            )
+                self._settings = self.dataset.update_overrides(
+                    self.recording, {"joint": {"reference_window": list(new.reference_window)}}
+                )
             self.settings_problem = ""
-        if new.rejected != old.rejected:
-            self.dataset.save_rejections(self.recording, IntervalTree.from_tuples(new.rejected))
+        if (new.rejected, new.marked) != (old.rejected, old.marked):
+            self.dataset.save_rejections(
+                self.recording,
+                IntervalTree.from_tuples((a, b, kind) for (a, b), kind in new.kinds().items()),
+            )
             # kept as the file gives them back (see visuals.save_intervals)
             self._intervals = self.dataset.load_rejections(self.recording)
 
@@ -408,10 +428,29 @@ class RecordingEditor:
         self._redo.clear()
         return True
 
+    def _change_intervals(self, intervals: dict) -> bool:
+        """Make ``intervals``, ``(start, end)`` to the mark, the rejected ones."""
+        new = _marks_of(intervals)
+        return self._change(rejected=new.rejected, marked=new.marked)
+
+    def _triples(self) -> list:
+        return [(a, b, kind) for (a, b), kind in self.marks.kinds().items()]
+
+    def _tree(self) -> IntervalTree:
+        return IntervalTree.from_tuples(self._triples())
+
     # -- the rejected intervals
 
-    def reject(self, start: float, end: float) -> bool:
+    def reject(self, start: float, end: float, step: str | None = None) -> bool:
         """Reject the stretch from ``start`` to ``end`` s.
+
+        It merges with the rejected intervals it overlaps. The merged
+        interval keeps their marks (``instrument`` over ``keep``), or,
+        with ``step``, takes that mark.
+
+        Args:
+            start, end: The stretch, in seconds.
+            step: ``"instrument"``, ``"keep"`` or None.
 
         Returns:
             Whether the intervals changed.
@@ -419,21 +458,47 @@ class RecordingEditor:
         start, end = sorted((float(start), float(end)))
         if start == end:
             return False
-        return self._change(rejected=_merged(self.marks.rejected + ((start, end),)))
+        tree = self._tree()
+        add_rejection(tree, start, end, step)
+        return self._change_intervals(_by_interval(tree))
 
-    def keep(self, time: float) -> bool:
-        """Keep again the rejected interval that holds ``time`` s.
+    def remove_rejection(self, time: float) -> bool:
+        """Remove the rejected interval that holds ``time`` s: its
+        stretch is kept again.
 
         Returns:
             Whether an interval was removed.
         """
         tree = IntervalTree(self._intervals)
         tree.remove_overlap(float(time))
-        return self._change(rejected=_merged((i.begin, i.end) for i in tree))
+        return self._change_intervals({(float(i.begin), float(i.end)): i.data for i in tree})
+
+    def mark(self, time: float, step: str | None) -> bool:
+        """Mark the rejected interval that holds ``time`` s with the kind
+        of its step: ``"instrument"``, ``"keep"``, or None to take the
+        mark off (it then takes the kind of the config).
+
+        Returns:
+            Whether the mark changed; False when no interval holds the time.
+        """
+        tree = self._tree()
+        return mark_rejection(tree, time, step) and self._change_intervals(_by_interval(tree))
+
+    def toggle_mark(self, time: float, step: str) -> bool:
+        """Mark the rejected interval that holds ``time`` s with ``step``,
+        or, if it has that mark, take the mark off.
+
+        Returns:
+            Whether the mark changed.
+        """
+        held = [kind for (a, b), kind in self.marks.kinds().items() if a <= float(time) <= b]
+        if not held:
+            return False
+        return self.mark(time, None if held[0] == step else step)
 
     def clear_rejections(self) -> bool:
         """Reject nothing: the file is kept, without intervals."""
-        return self._change(rejected=())
+        return self._change_intervals({})
 
     def _find_disconnects(self) -> IntervalTree | None:
         try:
@@ -457,7 +522,7 @@ class RecordingEditor:
         found = self._find_disconnects()
         if found is None:
             return False
-        return self._change(rejected=_merged((i.begin, i.end) for i in found))
+        return self._change_intervals(_merged([(i.begin, i.end, None) for i in found]))
 
     def add_event_bounds(self) -> bool:
         """Reject the recording before its first event and after its last.
@@ -479,15 +544,15 @@ class RecordingEditor:
             return False
         onsets = fp.index_seconds(events.index.get_level_values("onset"))
         times = fp.index_seconds(self.trace.data.index)
-        added = tuple(
-            (float(begin), float(end))
+        added = [
+            (float(begin), float(end), None)
             for begin, end in (
                 (times[0] - 1, onsets.min() - 1),
                 (onsets.max() + 1, times[-1] + 1),
             )
             if begin < end
-        )
-        return self._change(rejected=_merged(self.marks.rejected + added))
+        ]
+        return self._change_intervals(_merged(self._triples() + added))
 
     # -- the settings of the joint fit
 
@@ -499,31 +564,6 @@ class RecordingEditor:
     def clear_reference_window(self) -> bool:
         """Let the joint fit take the reference window of the project."""
         return self._change(reference_window=None)
-
-    def add_fixed_step(self, time: float) -> bool:
-        """Add a fixed step at ``time`` s to those that the recording
-        takes (``fixed_steps``); the recording then has them as its own."""
-        steps = self.fixed_steps()
-        if float(time) in steps:
-            return False
-        return self._change(fixed_steps=tuple(sorted(steps + (float(time),))))
-
-    def remove_fixed_step_near(self, time: float) -> bool:
-        """Remove the fixed step nearest to ``time`` s from those that
-        the recording takes, if there is one; the recording then has the
-        others as its own, none if none are left."""
-        steps = list(self.fixed_steps())
-        if not steps:
-            return False
-        steps.remove(min(steps, key=lambda s: abs(s - time)))
-        return self._change(fixed_steps=tuple(steps))
-
-    def set_fixed_steps(self, steps) -> bool:
-        """Make ``steps`` (in seconds) the fixed steps of the recording:
-        empty for none, None for those of the project."""
-        if steps is None:
-            return self._change(fixed_steps=None)
-        return self._change(fixed_steps=tuple(sorted(float(s) for s in steps)))
 
     # -- the gestures on the trace
 
@@ -538,21 +578,23 @@ class RecordingEditor:
             return self.reject(start, end)
         if mode is Mode.REFERENCE_WINDOW:
             return self.set_reference_window(start, end)
-        return self.add_fixed_step(min(float(start), float(end)))
+        return self.reject(start, end, _MODE_KINDS[mode])
 
     def double_tap(self, time: float, mode: Mode = Mode.REJECT) -> bool:
-        """A double tap at ``time`` s: in ``REJECT`` mode it keeps the
-        interval under it, in ``FIXED_STEP`` mode it removes the nearest
-        step, and in ``REFERENCE_WINDOW`` mode it does nothing.
+        """A double tap at ``time`` s: in ``REJECT`` mode it removes the
+        rejected interval under it; in ``INSTRUMENT_STEP`` and
+        ``KEEP_STEP`` mode it marks that interval with the kind of the
+        mode, or takes off a mark of that kind; in ``REFERENCE_WINDOW``
+        mode it does nothing.
 
         Returns:
             Whether the marks changed.
         """
         mode = Mode(mode)
         if mode is Mode.REJECT:
-            return self.keep(time)
-        if mode is Mode.FIXED_STEP:
-            return self.remove_fixed_step_near(time)
+            return self.remove_rejection(time)
+        if mode in _MODE_KINDS:
+            return self.toggle_mark(time, _MODE_KINDS[mode])
         return False
 
     # -- undo
@@ -598,8 +640,8 @@ class RecordingEditor:
     def update_settings(self, changes: dict | None = None, *, remove=()) -> dict:
         """Change settings of the recording, as ``Dataset.update_overrides``.
 
-        A change of the reference window or the fixed steps can be undone
-        as the gestures can. When the downsampling factor changes,
+        A change of the reference window can be undone as the gestures
+        can. When the downsampling factor changes,
         ``trace`` is made again.
 
         Returns:

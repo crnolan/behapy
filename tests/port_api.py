@@ -11,6 +11,10 @@ Array-level functions (numpy arrays in, numpy arrays out; NaN = rejected sample)
         x0: (8,) double-exponential parameters of sensor then control; bounds: (8, 2).
     joint_fit_arrays(t, Fa, Fb, fs, *, fixed_steps=(), reference_window=None, inverted_sensor=False,
                      x0=None, bounds=None, min_step=0.015, n_starts=32, seed=0, **options) -> result
+        An adapter, defined below, of behapy.fp.joint_fit_arrays: the reference takes the times of
+        known instrument changes as fixed_steps, and gives every rejected interval of at least
+        gap_step_s a step that stays in dF/F. behapy takes an instrument change as an interval
+        marked "instrument", and gives a rejected interval an instrument step by default.
         min_step: detected steps smaller than this fraction are pruned (None or 0: none are).
         n_starts: both stages run from the usual start and n_starts - 1 random starts (seed).
         result.dff, .Pa, .Pb, .control_ratio: arrays as long as t.
@@ -42,11 +46,11 @@ the events with ``event_id`` as a column and the templates as a Series named ``b
 """
 import pandas as pd
 
+from behapy import fp as _fp
 from behapy import templates as _templates
 from behapy.fp import (  # noqa: F401
     dblexp,
     debleach_arrays,
-    joint_fit_arrays,
     sequential_fit_arrays,
     starting_point,
 )
@@ -63,6 +67,15 @@ from behapy.templates.solvers import (  # noqa: F401
     solve_templates,
     template_statistics,
 )
+
+
+def joint_fit_arrays(t, Fa, Fb, fs, *, fixed_steps=(), **options):
+    """behapy.fp.joint_fit_arrays with the arguments of the reference code: an instrument step at
+    each time of ``fixed_steps`` (a marked interval of no length), and the steps at rejected
+    intervals kept in dF/F."""
+    options.setdefault("gap_step_kind", "keep")
+    marks = [(float(s), float(s), "instrument") for s in fixed_steps]
+    return _fp.joint_fit_arrays(t, Fa, Fb, fs, interval_steps=marks, **options)
 
 
 def fit_event_scales(data, events, templates, **arguments):

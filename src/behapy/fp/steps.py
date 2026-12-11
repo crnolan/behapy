@@ -46,31 +46,44 @@ Rejected samples (NaN in either channel) and gaps:
   few valid samples) is not used in the changes fit, is not counted in
   the robust spread and cannot be flagged as a transition; the 120 s
   windows of the detection do not run across a gap either.
-- Every rejected interval of at least GAP_STEP_S (between the first and
-  last valid sample) gets a free step at its midpoint (``gap_steps``):
-  a multiplicative step of the control baseline (both terms) and a free
+- Rejected intervals (gaps between the first and last valid sample)
+  get a free step at their midpoint (``interval_steps_for``): a
+  multiplicative step of the control baseline (both terms) and a free
   step of the sensor (the ratio term), as at a detected transition.
-  Manual exclusions often coincide with handling, disconnections or
-  injections, when the level may shift. The control step constrains the
-  fit but is not put into the control baseline used downstream, so the
-  control ratio ``N = (Fb / Pb) / mean`` divides a shift shared by both
-  channels out of the signal, and a shift of the sensor alone stays in
-  it (putting it into Pb kept shared shifts in the signal and changed
-  the 0.02-7 Hz output: median 2%, up to 40%, in recorded segments with
-  artefact gaps). Gaps with less than 20 s of valid data between them
-  are merged first (a sliver of samples inside an exclusion would leave
-  the two steps unidentified), and a gap with less than 20 s of valid
-  data on either side gets no step. The ratio step is kept in the signal
-  (it may be a tonic change). Shorter gaps are bridged by the level fit
-  with no step. For every gap the residual level jump is reported
-  (``gaps``).
-- ``fixed_steps`` (times in s, for example changes of the excitation
-  power) are known instrument changes: the same two free steps, but
-  both go into the baselines (in recorded data the sensor level also
-  moved by up to 2% across some power steps). A gap that contains a
-  fixed step gets no gap step of its own.
+  Manual exclusions often coincide with fibre movement, handling,
+  disconnections, changes of the excitation power or injections, when
+  the level may shift. Gaps with less than 20 s of valid data between
+  them are merged first (a sliver of samples inside an exclusion would
+  leave the two steps unidentified), and a gap with less than 20 s of
+  valid data on either side gets no step. What a gap's step is comes
+  from its kind:
 
-Detected transitions and fixed steps (instrument and gap steps):
+  - ``"instrument"``: a change of the instrument (the light path, the
+    power of an LED). Both of its steps go into the baselines, so that
+    no step is left in dF/F there, whichever channel moved (in recorded
+    data the sensor level also moved by up to 2% across some power
+    steps, and a power step of one LED moves one channel only).
+  - ``"keep"``: a change that may be real, such as a tonic response to
+    an injection. The control step constrains the fit but is not put
+    into the control baseline used downstream, so the control ratio
+    ``N = (Fb / Pb) / mean`` divides a shift shared by both channels
+    out of the signal, and the shift of the sensor relative to the
+    control stays in it (putting the control step into Pb kept shared
+    shifts in the signal and changed the 0.02-7 Hz output: median 2%,
+    up to 40%, in recorded segments with artefact gaps).
+
+  A gap of at least ``gap_step_s`` gets a step of the kind
+  ``gap_step_kind`` (``"instrument"`` by default), unless a rejected
+  interval in it is marked (``interval_steps``): one marked
+  ``"instrument"`` gets an instrument step at any length, and one
+  marked ``"keep"`` a kept step if it is long enough. Shorter gaps are
+  bridged by the level fit with no step. For every gap the residual
+  level jump is reported (``gaps``).
+- An interval marked ``"instrument"`` that holds no rejected sample
+  (``start == end``, say) is an instrument step at its midpoint: a known
+  change of the instrument where nothing is rejected.
+
+Detected transitions and fixed steps (the instrument and kept steps):
 
 - Fixed steps are not detected and do not count toward MAX_STEPS; the
   30 s change across each is not formed. The levels fit gives each a
@@ -78,7 +91,7 @@ Detected transitions and fixed steps (instrument and gap steps):
   no 10 s bin between their pads are merged into one.
 - An instrument step wins over what is merged with it: a transition of
   the levels fit that holds an instrument step goes into the baselines
-  as a whole (``baseline_steps``), detected transitions and gap steps
+  as a whole (``baseline_steps``), detected transitions and kept steps
   in it included. Pb steps by the control step of each fixed step in
   it, and Pa by the same plus, at its first instrument step, the rest
   of the fitted sensor step, so that no step is left in dF/F there. A
@@ -106,20 +119,31 @@ Zero level of dF/F (``segments``, ``reference_level``). The zero is the
 fitted log-ratio level ``c_ref`` of a reference: by default the first
 segment between zero-moving steps with at least MIN_REF_S of kept 10 s
 bins, so dF/F averages about 0 there; or the kept bins of a window given
-by the user. Detected transitions and gap steps delimit the segments;
+by the user. Detected transitions and kept steps delimit the segments;
 transitions that hold an instrument step do not (their steps are in Pa
-and Pb already). Against the downstream baselines a gap step moves the
+and Pb already). Against the downstream baselines a kept step moves the
 log ratio by ``h - hb``, since its control step stays out of Pb.
+
+An instrument step whose sensor step, relative to its control step, is
+more than LARGE_STEP of the level takes that much out of dF/F. If the
+level really changed there, as after an injection, the interval should
+be marked ``"keep"``: ``behapy.fp.joint_fit_arrays`` warns and lists
+those steps (``large_steps``).
 
 ``baselines`` gives the baselines on the samples, and
 ``behapy.fp.joint.joint_fit_arrays`` the control ratio and dF/F.
 """
 from __future__ import annotations
 
+import logging
+import math
+
 import numpy as np
 from scipy.optimize import least_squares
 
 from .baseline import fit_dblexp
+
+logger = logging.getLogger(__name__)
 
 BIN_S = 10.0              # width of the bins of the levels fit, s
 DERIV_BIN_S = 30.0        # width of the bins of the changes fit, s
@@ -130,6 +154,9 @@ MAX_STEPS = 6             # detected transitions kept at most
 MIN_VALID = 0.9           # fraction of a full bin that must be valid
 TRANSITION_PAD_S = 15.0   # bins within this of a transition are left out of the levels fit, s
 GAP_STEP_S = 10.0         # rejected intervals at least this long get a free step, s
+GAP_STEP_KINDS = ("instrument", "keep")   # what the step of a rejected interval is; the first is the default
+LARGE_STEP = 0.05         # instrument steps that take more than this fraction out of dF/F are flagged
+MARK_TOLERANCE_S = 1.0    # a marked interval this close to a gap marks the gap, s
 MIN_REF_S = 120.0         # zero level: first segment with at least this much kept data, s
 EDGE_S = 60.0             # edge rule: level bins needed between a transition and the ends or its neighbour, s
 MIN_STEP = 0.015          # pruning: detected steps smaller than this fraction are removed from the model
@@ -693,38 +720,128 @@ def merged_gaps(t, Fa, Fb, min_valid_s=2 * BIN_S):
     return out
 
 
-def gap_steps_for(t, Fa, Fb, fixed_steps=(), min_s=GAP_STEP_S, min_side_s=2 * BIN_S):
-    """Times of the free steps given to rejected intervals.
+def check_interval_steps(interval_steps) -> list:
+    """The marked intervals of a fit, checked: a list of ``(start, end, kind)``.
+
+    Args:
+        interval_steps: ``(start, end, kind)`` per marked interval: times
+            in seconds with ``start <= end``, and ``kind`` one of
+            GAP_STEP_KINDS.
+
+    Raises:
+        ValueError: For an entry that is not of that form.
+    """
+    out = []
+    for entry in interval_steps:
+        try:
+            start, end, kind = entry
+            start, end = float(start), float(end)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"A marked interval is (start, end, kind) with times in seconds, not {entry!r}."
+            ) from None
+        if not (math.isfinite(start) and math.isfinite(end) and start <= end):
+            raise ValueError(
+                f"A marked interval needs finite times with start <= end, not {entry!r}."
+            )
+        if kind not in GAP_STEP_KINDS:
+            raise ValueError(
+                f"The kind of the marked interval {start:g} to {end:g} s is {kind!r}; it must be one "
+                f"of {', '.join(map(repr, GAP_STEP_KINDS))}."
+            )
+        out.append((start, end, kind))
+    return out
+
+
+def interval_steps_for(t, Fa, Fb, gap_step_s=GAP_STEP_S, gap_step_kind=GAP_STEP_KINDS[0], interval_steps=(),
+                       min_side_s=2 * BIN_S):
+    """The steps given to rejected intervals, and the kind of each.
+
+    The gaps of ``merged_gaps`` (rejected intervals between the first
+    and last valid sample, those with less than ``min_side_s`` of data
+    between them merged) are taken in turn. A gap that a marked interval
+    touches (within MARK_TOLERANCE_S) takes the mark; with both kinds
+    among its marks it is ``"instrument"``. Then:
+
+    - marked ``"instrument"``: an instrument step, whatever the length
+      of the gap;
+    - marked ``"keep"``, or not marked: a step if the gap is at least
+      ``gap_step_s`` long, of the marked kind or else ``gap_step_kind``;
+      none for a shorter gap;
+    - no step for a gap with less than ``min_side_s`` of valid data on
+      either side, which could not identify it (a marked one is named in
+      a warning).
+
+    An interval marked ``"instrument"`` that touches no gap is an
+    instrument step at its midpoint, when that lies between the first
+    and the last valid sample (a known change of the instrument where
+    nothing was rejected); otherwise it is passed over with a warning.
+    Marks ``"keep"`` that touch no gap give nothing.
 
     Args:
         t: Time of each sample in seconds.
         Fa: Sensor samples; NaN marks a rejected sample.
         Fb: Control samples; NaN marks a rejected sample.
-        fixed_steps: Times in seconds of the instrument steps.
-        min_s: Shortest gap in seconds that gets a step.
-        min_side_s: Seconds of valid data needed on each side of a gap
-            (otherwise the step could not be identified).
+        gap_step_s: Shortest gap in seconds that gets a step when it is
+            not marked ``"instrument"``; None or 0 for none.
+        gap_step_kind: The kind of the step of a gap that is not marked.
+        interval_steps: The marked intervals, ``(start, end, kind)``
+            (check_interval_steps).
+        min_side_s: Seconds of valid data needed on each side of a gap.
 
     Returns:
-        The midpoints in seconds of the merged gaps of at least
-        ``min_s`` that do not contain a fixed step and have enough data
-        on each side.
+        One dict per step, in time order: ``time`` (the midpoint of the
+        gap, s), ``start`` and ``end`` (the last valid sample before the
+        gap and the first after it, s; both ``time`` for a step where
+        nothing was rejected), ``kind`` and ``marked`` (whether a mark
+        gave the kind).
     """
     t = np.asarray(t, float)
     valid = np.isfinite(Fa) & np.isfinite(Fb)
     dt = float(np.median(np.diff(t)))
+    marks = check_interval_steps(interval_steps)
+    used = [False] * len(marks)
     out = []
     for a, b in merged_gaps(t, Fa, Fb):
+        kinds = set()
+        for i, (s, e, k) in enumerate(marks):
+            if s <= b + MARK_TOLERANCE_S and e >= a - MARK_TOLERANCE_S:
+                used[i] = True
+                kinds.add(k)
+        marked = next((k for k in GAP_STEP_KINDS if k in kinds), None)
+        if marked == "instrument":
+            kind = marked
+        elif gap_step_s and b - a >= gap_step_s:
+            kind = marked or gap_step_kind
+        else:
+            continue
         before, after = valid[t <= a].sum() * dt, valid[t >= b].sum() * dt
-        if (b - a >= min_s and before >= min_side_s and after >= min_side_s
-                and not any(a - 1.0 <= s <= b + 1.0 for s in fixed_steps)):
-            out.append(0.5 * (a + b))
-    return out
+        if before < min_side_s or after < min_side_s:
+            if marked is not None:
+                logger.warning(
+                    f"The rejected interval from {a:.1f} to {b:.1f} s, marked {marked!r}, has less than "
+                    f"{min_side_s:.0f} s of data on one side, and gets no step."
+                )
+            continue
+        out.append({"time": 0.5 * (a + b), "start": a, "end": b, "kind": kind, "marked": marked is not None})
+    tv = t[valid]
+    for (s, e, k), hit in zip(marks, used):
+        if hit or k != "instrument":
+            continue
+        m = 0.5 * (s + e)
+        if not (tv.size and tv[0] < m < tv[-1]):
+            logger.warning(
+                f"The interval from {s:g} to {e:g} s, marked 'instrument', lies outside the valid samples "
+                "and gets no step."
+            )
+            continue
+        out.append({"time": m, "start": m, "end": m, "kind": k, "marked": True})
+    return sorted(out, key=lambda g: g["time"])
 
 
-def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_step_s=GAP_STEP_S,
+def fit_baselines(t, Fa, Fb, fs=None, interval_steps=(), x0=None, bounds=None, gap_step_s=GAP_STEP_S,
                   ref_rule="first", min_ref_s=MIN_REF_S, reference_window=None, min_step=MIN_STEP,
-                  n_starts=N_STARTS, seed=0):
+                  n_starts=N_STARTS, seed=0, gap_step_kind=GAP_STEP_KINDS[0]):
     """Step-aware baselines of one recording.
 
     The order of the fit: changes fit from all starts; find_transitions;
@@ -748,12 +865,14 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
         Fb: Control samples; NaN marks a rejected sample.
         fs: Not used; kept so that calls written for the reference code
             still work.
-        fixed_steps: Times in seconds of known instrument changes.
+        interval_steps: Rejected intervals marked with the kind of their
+            step, ``(start, end, kind)`` (interval_steps_for).
         x0: Starting values of the 8 baseline parameters; from
             starting_point when ``x0`` or ``bounds`` is None.
         bounds: Their bounds, shape ``(8, 2)``.
         gap_step_s: Rejected intervals of at least this many seconds get
-            a free step; None or 0 for none.
+            a free step; None or 0 for none but those marked
+            ``"instrument"``.
         ref_rule: Rule of the zero level, see reference_level.
         min_ref_s: Seconds of kept bins a reference segment needs.
         reference_window: ``(start, end)`` in seconds of a reference
@@ -763,6 +882,8 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
             no fixed step are pruned; None or 0 for no pruning.
         n_starts: Starts of the changes fit and of every levels fit.
         seed: Seed of the generator of the random starts.
+        gap_step_kind: The kind of the step of a rejected interval that
+            is not marked, one of GAP_STEP_KINDS.
 
     Returns:
         ``x``: the 8 baseline parameters (``a1, a2, b1, b2`` of sensor
@@ -775,8 +896,9 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
         (``x_deriv``, ``stage1_cost``), the spread ``dscale``, the
         transitions of the levels fit (``transitions_with_fixed``) with
         their ratio steps ``h`` and the control steps ``hb`` at
-        ``fixed_steps`` (log units), ``instrument_steps`` and
-        ``gap_steps`` (s), ``cost``, ``status`` and ``nfev`` of the last
+        ``fixed_steps`` (log units), the times of the
+        ``instrument_steps`` and of the kept ``gap_steps`` (s), the
+        ``interval_steps`` (interval_steps_for), ``cost``, ``status`` and ``nfev`` of the last
         levels fit, the ``gaps`` in the bins with their residual level
         jump, the offsets ``c_ratio`` and ``c_control``, the 10 s bins
         ``b10``, ``n_detected``, ``n_edge`` (dropped or merged by the
@@ -787,15 +909,21 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
     Raises:
         ValueError: If fewer than MIN_CHANGES changes between adjacent
             30 s bins are left once rejected intervals and fixed steps
-            are taken out, or the changes have no spread.
+            are taken out, the changes have no spread, or a marked
+            interval or ``gap_step_kind`` is not valid.
     """
     t = np.asarray(t, float)
     if x0 is None or bounds is None:
         g0, gb = starting_point(t, Fa, Fb)
         x0 = g0 if x0 is None else x0
         bounds = gb if bounds is None else bounds
-    instrument = tuple(float(s) for s in fixed_steps)
-    gap_steps = tuple(gap_steps_for(t, Fa, Fb, instrument, gap_step_s)) if gap_step_s else ()
+    if gap_step_kind not in GAP_STEP_KINDS:
+        raise ValueError(
+            f"gap_step_kind must be one of {', '.join(map(repr, GAP_STEP_KINDS))}, not {gap_step_kind!r}."
+        )
+    steps_at = interval_steps_for(t, Fa, Fb, gap_step_s, gap_step_kind, interval_steps)
+    instrument = tuple(g["time"] for g in steps_at if g["kind"] == "instrument")
+    gap_steps = tuple(g["time"] for g in steps_at if g["kind"] == "keep")
     fixed_steps = tuple(sorted(instrument + gap_steps))
     b10 = bin_channels(t, Fa, Fb, BIN_S)
     b3 = bin_channels(t, Fa, Fb, DERIV_BIN_S)
@@ -803,9 +931,9 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
     if ok.sum() < MIN_CHANGES:
         raise ValueError(
             f"The joint fit needs at least {MIN_CHANGES} changes between adjacent {DERIV_BIN_S:.0f} s bins that "
-            f"no rejected interval or fixed step interrupts, and this recording has {int(ok.sum())} "
-            f"({b3['t'].size} usable {DERIV_BIN_S:.0f} s bins; fixed steps at "
-            f"{', '.join(f'{s:g}' for s in instrument) or 'none'} s). Remove fixed steps or rejected intervals, "
+            f"no rejected interval or step interrupts, and this recording has {int(ok.sum())} "
+            f"({b3['t'].size} usable {DERIV_BIN_S:.0f} s bins; steps at "
+            f"{', '.join(f'{s:g}' for s in fixed_steps) or 'none'} s). Reject less of it, "
             "or use the sequential or debleach method."
         )
     dr = np.diff(b3["la"] - b3["lb"])[ok]
@@ -842,7 +970,8 @@ def fit_baselines(t, Fa, Fb, fs=None, fixed_steps=(), x0=None, bounds=None, gap_
             x, cost, r, h, hb = levels(trans)
     trans_all = merge_transitions(b10["t"], trans, fixed_steps)
     diag = {"transitions_with_fixed": trans_all, "fixed_steps": fixed_steps, "instrument_steps": instrument,
-            "gap_steps": gap_steps, "x_deriv": x_deriv, "dscale": float(dscale), "h": h, "hb": hb, "cost": cost,
+            "gap_steps": gap_steps, "interval_steps": steps_at, "x_deriv": x_deriv, "dscale": float(dscale),
+            "h": h, "hb": hb, "cost": cost,
             "status": int(r.status), "nfev": int(r.nfev), "n_bins10": int(b10["t"].size),
             "n_changes30": int(ok.sum()), "gaps": level_gaps(x, b10, trans_all, h, fixed_steps, hb),
             "c_ratio": float(r.x[8]), "c_control": float(r.x[9]), "b10": b10,
@@ -897,7 +1026,7 @@ def baseline_steps(diag):
     """The steps that ``baselines`` puts into Pa and Pb.
 
     Every transition of the levels fit that holds an instrument step
-    (``_in_baselines``), detected transitions and gap steps in it
+    (``_in_baselines``), detected transitions and kept steps in it
     included, goes into the baselines as a whole: at each fixed step in
     it Pb steps by that step's control step ``hb``, and Pa by the same,
     except at the first instrument step in it, where Pa steps by the
@@ -926,6 +1055,44 @@ def baseline_steps(diag):
         rest = sum(hb[i] for i in members if i != lead)
         out += [(fixed[i], np.nan_to_num(h) - rest if i == lead else hb[i], hb[i]) for i in members]
     return out
+
+
+def relative_steps(diag) -> dict:
+    """The step that each instrument step takes out of dF/F.
+
+    The step of the sensor relative to the control that ``baselines``
+    puts into Pa and Pb at each instrument step (``baseline_steps``): the
+    whole transition's for its first instrument step, 0 for the others
+    in it. dF/F would have had this step there had the interval been
+    marked ``"keep"``.
+
+    Args:
+        diag: The diagnostics of fit_baselines.
+
+    Returns:
+        Time of each instrument step (s) to the step as a fraction of the
+        level, or None where the step of its transition is not fitted.
+    """
+    unfitted = [e for e, h, whole in zip(diag["transitions_with_fixed"], diag["h"], _in_baselines(diag))
+                if whole and not np.isfinite(h)]
+    out = {}
+    for s, va, vb in baseline_steps(diag):
+        if s not in diag["instrument_steps"]:
+            continue
+        if any(_holds(e, s) for e in unfitted):
+            out[s] = None
+        elif out.get(s, 0.0) is not None:
+            out[s] = float(np.expm1(np.log1p(out.get(s, 0.0)) + va - vb))
+    return out
+
+
+def large_steps(diag, limit=LARGE_STEP) -> list:
+    """The instrument steps that take more than ``limit`` out of dF/F.
+
+    Returns:
+        ``(time, step)`` in time order, ``step`` from relative_steps.
+    """
+    return [(s, v) for s, v in sorted(relative_steps(diag).items()) if v is not None and abs(v) > limit]
 
 
 def _downstream_log_ratio(x, diag, tb):
@@ -963,7 +1130,7 @@ def segments(x, diag):
     ``baselines`` puts the transitions that hold an instrument step into
     Pa and Pb (baseline_steps), so against those baselines the log ratio
     is ``c_ratio + sum(h)`` over the detected transitions and ``h - hb``
-    over the gap steps (whose control step is kept out of Pb and divided
+    over the kept steps (whose control step is kept out of Pb and divided
     out by N downstream). Transitions that hold an instrument step
     therefore do not delimit segments and add nothing; their +-15 s bins
     are still left out.
@@ -1042,7 +1209,7 @@ def reference_level(x, diag, rule="first", min_s=MIN_REF_S, window=None):
         if not m.any():
             raise ValueError(
                 f"No kept 10 s bin in the reference window {tuple(window)}. The window must hold data that is "
-                "not rejected and not within 15 s of a transition, gap step or instrument step."
+                "not rejected and not within 15 s of a transition or a step at a rejected interval."
             )
         kept_s = float(m.sum() * BIN_S)
         return {"rule": "window", "c_ref": float(np.mean(off[m])), "segment": None, "start": float(window[0]),
@@ -1066,7 +1233,7 @@ def baselines(x, t, diag=None):
     """Unscaled baselines Pa, Pb (1 + double exponential) on the samples t.
 
     With ``diag`` from fit_baselines: Pb times ``exp(hb)`` and Pa times
-    ``exp(h)`` after every instrument step (gap steps stay out of both
+    ``exp(h)`` after every instrument step (kept steps stay out of both
     baselines; see the module docstring). The ratio term is ``la - lb``
     against ``pa - (pb + hb) + h``, and ``lb`` follows ``pb + hb``, so
     the sensor level steps by ``h``. What the levels fit merges with an

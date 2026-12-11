@@ -7,7 +7,8 @@ filter of ``detrend``), the high-pass filtered signal, the control
 ratio, dF/F and z. A panel without a curve is left out. For a signal
 fitted with ``joint``, the panels of the raw signal and of dF/F also
 draw what the fit found (``joint_marks``): the reference segment, the
-transitions, and the steps it used.
+transitions, the steps it gave the rejected intervals, and those of
+them that take a large step out of dF/F.
 
 Both front ends take the panels, the curves, the marks and the words of
 their legends from here, so that they cannot draw a recording
@@ -191,8 +192,10 @@ def joint_marks(fit: dict) -> dict | None:
         ``reference``, ``(start, end)`` in s of the reference segment of
         the fit (``diagnostics.reference``), or None; ``transitions``,
         the ``(start, end)`` of each detected transition; ``gap_steps``
-        and ``instrument_steps``, the time of each step
-        (``diagnostics.steps``).
+        (kept steps) and ``instrument_steps``, the time of each step;
+        ``large_steps``, the times of the instrument steps that take
+        more than ``fp.steps.LARGE_STEP`` of the sensor, relative to the
+        control, out of dF/F (``diagnostics.steps``).
     """
     if fit.get("method") != "joint":
         return None
@@ -205,6 +208,7 @@ def joint_marks(fit: dict) -> dict | None:
         "transitions": [(t["start"], t["end"]) for t in steps.get("transitions", [])],
         "gap_steps": [s["time"] for s in steps.get("gap_steps", [])],
         "instrument_steps": [s["time"] for s in steps.get("instrument_steps", [])],
+        "large_steps": list(steps.get("large_steps", [])),
     }
 
 
@@ -215,21 +219,27 @@ def joint_marks(fit: dict) -> dict | None:
 MARK_STYLES = {
     "Rejected": {"line": False, "color": "pink", "alpha": 0.6,
                  "label": "rejected interval"},
+    "Instrument": {"line": False, "color": "red", "alpha": 0.45,
+                   "label": "rejected interval marked 'instrument': its step is taken "
+                            "out of dF/F"},
+    "Keep": {"line": False, "color": "royalblue", "alpha": 0.35,
+             "label": "rejected interval marked 'keep': its step stays in dF/F"},
     "Start": {"line": False, "color": "gray", "alpha": 0.35,
               "label": "start rejected by the setting 'Reject at the start'"},
     "Window": {"line": False, "color": "green", "alpha": 0.15,
                "label": "reference window set for this recording"},
-    "Steps": {"line": True, "color": "red", "dash": "dashed",
-              "label": "fixed step set for this recording"},
     "Reference": {"line": False, "color": "green", "alpha": 0.15,
                   "label": "reference segment: its level is dF/F = 0"},
     "Transitions": {"line": False, "color": "orange", "alpha": 0.3,
                     "label": "transition: a change of the sensor level that the fit found"},
     "Instrument_steps": {"line": True, "color": "red", "dash": "dotted",
-                         "label": "fixed step that the fit used"},
-    "Gap_steps": {"line": True, "color": "gray", "dash": "dotted",
-                  "label": "free step that the fit gave a rejected gap"},
+                         "label": "instrument step at a rejected interval: out of dF/F"},
+    "Gap_steps": {"line": True, "color": "royalblue", "dash": "dotted",
+                  "label": "kept step at a rejected interval: in dF/F"},
+    "Large_steps": {"line": True, "color": "red", "dash": "dashed",
+                    "label": f"instrument step that takes more than {fp.steps.LARGE_STEP:.0%} "
+                             "out of dF/F: if the level really changed there, mark it 'keep'"},
 }
-TRACE_MARKS = ("Rejected", "Start", "Window", "Steps")
-FIT_MARKS = ("Reference", "Transitions", "Instrument_steps", "Gap_steps")
+TRACE_MARKS = ("Rejected", "Instrument", "Keep", "Start", "Window")
+FIT_MARKS = ("Reference", "Transitions", "Instrument_steps", "Gap_steps", "Large_steps")
 

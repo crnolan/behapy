@@ -14,7 +14,7 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
-from intervaltree import IntervalTree
+from intervaltree import Interval, IntervalTree
 
 from behapy import fp
 from behapy.config import PreprocessConfig
@@ -144,9 +144,9 @@ class SelectionModeTests(unittest.TestCase):
         self.dataset = _project(self.root)
         self.dashboard = _open(self.root)
 
-    def test_the_three_modes(self):
+    def test_the_four_modes(self):
         self.assertEqual(
-            visuals.SELECTION_MODES, ("Reject", "Reference window", "Fixed step")
+            visuals.SELECTION_MODES, ("Reject", "Reference window", "Instrument step", "Keep step")
         )
         self.assertEqual(self.dashboard.selection_mode, "Reject")
         self.assertEqual(
@@ -208,26 +208,38 @@ class SelectionModeTests(unittest.TestCase):
         window = [e for e in dashboard.marks_overlay() if e.group == "Window"][0]
         self.assertEqual([tuple(r) for r in window.array()], [(150.0, 250.0)])
 
-    def test_fixed_step_adds_a_step_at_the_start_of_the_box(self):
+    def test_a_step_mode_rejects_marked_and_marks(self):
         dashboard, dataset = self.dashboard, self.dataset
-        dashboard.selection_mode = "Fixed step"
+        dashboard.selection_mode = "Instrument step"
         dashboard.on_box_select(310.0, 300.0)
+        dashboard.selection_mode = "Keep step"
         dashboard.on_box_select(120.0, 121.0)
-        self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": [120.0, 300.0]}})
-        steps = [e for e in dashboard.marks_overlay() if e.group == "Steps"][0]
-        self.assertEqual(list(steps.dimension_values(0)), [120.0, 300.0])
-        # a double tap removes the step nearest to it
-        dashboard.on_double_tap(290.0)
-        self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": [120.0]}})
-        # the last one removed, the recording has none ([]), not those of the project
-        dashboard.on_double_tap(0.0)
-        self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
-        dashboard.on_double_tap(0.0)   # no step left: nothing happens
-        self.assertEqual(dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
-        # None takes those of the project again, and the file goes with the last setting
-        dashboard.recording_settings.fixed_steps = None
+        # a box over a marked interval gives it the mark of the mode
+        dashboard.on_box_select(305.0, 320.0)
+        expected = [(50.0, 53.0, None), (120.0, 121.0, "keep"), (300.0, 320.0, "keep")]
+        self.assertEqual(sorted(dataset.load_rejections(REC)), [Interval(*i) for i in expected])
+        # a plain box keeps the marks of what it merges with
+        dashboard.selection_mode = "Reject"
+        dashboard.on_box_select(315.0, 330.0)
+        self.assertIn(Interval(300.0, 330.0, "keep"), dataset.load_rejections(REC))
+        # a double tap in a step mode marks the interval under it, or takes
+        # that mark off
+        dashboard.selection_mode = "Instrument step"
+        dashboard.on_double_tap(51.0)
+        dashboard.on_double_tap(310.0)
+        dashboard.selection_mode = "Keep step"
+        dashboard.on_double_tap(120.5)
+        dashboard.on_double_tap(200.0)   # no interval: nothing happens
+        expected = [(50.0, 53.0, "instrument"), (120.0, 121.0, None), (300.0, 330.0, "instrument")]
+        self.assertEqual(sorted(dataset.load_rejections(REC)), [Interval(*i) for i in expected])
+        self.assertEqual(sorted(dashboard.intervals), [Interval(*i) for i in expected])
+        # what the trace draws, by mark
+        marks = {e.group: [tuple(r) for r in e.array()] for e in dashboard.marks_overlay()}
+        self.assertEqual(marks["Rejected"], [(120.0, 121.0)])
+        self.assertEqual(marks["Instrument"], [(50.0, 53.0), (300.0, 330.0)])
+        self.assertEqual(marks["Keep"], [])
+        # nothing goes to the settings of the recording
         self.assertFalse(dataset.overrides_path(REC).exists())
-        self.assertEqual(dataset.load_rejections(REC), IntervalTree.from_tuples([(50.0, 53.0)]))
 
     def test_no_recording_selected(self):
         dashboard = visuals.PreprocessDashboard(self.root)
@@ -261,8 +273,6 @@ class TraceTests(unittest.TestCase):
 
     def _drawn(self, group):
         element = [e for e in self.marks.last if e.group == group][0]
-        if group == "Steps":
-            return [float(x) for x in element.dimension_values(0)]
         return [tuple(float(x) for x in row) for row in element.array()]
 
     def test_each_selection_is_handled_once(self):
@@ -276,23 +286,23 @@ class TraceTests(unittest.TestCase):
             dashboard.bounds_stream.event(bounds=(120.0, 0.0, 130.0, 1.0))
             dashboard.selection_mode = "Reference window"
             dashboard.bounds_stream.event(bounds=(150.0, 0.0, 250.0, 1.0))
-            dashboard.selection_mode = "Fixed step"
+            dashboard.selection_mode = "Instrument step"
             dashboard.bounds_stream.event(bounds=(300.0, 0.0, 301.0, 1.0))
             dashboard.bounds_stream.event(bounds=(320.0, 0.0, 330.0, 1.0))
             dashboard.tap_stream.event(x=325.0, y=0.0)
         self.assertEqual(box.call_count, 4)
         self.assertEqual(tap.call_count, 1)
         self.assertEqual(
-            dataset.load_rejections(REC),
-            IntervalTree.from_tuples([(50.0, 53.0), (120.0, 130.0)]),
+            sorted(dataset.load_rejections(REC)),
+            [Interval(50.0, 53.0), Interval(120.0, 130.0), Interval(300.0, 301.0, "instrument"),
+             Interval(320.0, 330.0)],
         )
         self.assertEqual(
-            dataset.load_overrides(REC),
-            {"joint": {"reference_window": [150.0, 250.0], "fixed_steps": [300.0]}},
+            dataset.load_overrides(REC), {"joint": {"reference_window": [150.0, 250.0]}}
         )
-        self.assertEqual(self._drawn("Rejected"), [(50.0, 53.0), (120.0, 130.0)])
+        self.assertEqual(self._drawn("Rejected"), [(50.0, 53.0), (120.0, 130.0), (320.0, 330.0)])
+        self.assertEqual(self._drawn("Instrument"), [(300.0, 301.0)])
         self.assertEqual(self._drawn("Window"), [(150.0, 250.0)])
-        self.assertEqual(self._drawn("Steps"), [300.0])
 
     def test_a_change_elsewhere_redraws_the_marks(self):
         dashboard = self.dashboard
@@ -326,7 +336,7 @@ class TraceTests(unittest.TestCase):
 
 @unittest.skipIf(visuals is None, "the dashboard needs panel and holoviews")
 class RecordingSettingsTests(unittest.TestCase):
-    """The reference window and the fixed steps of a recording."""
+    """The reference window and the start rejected of a recording."""
 
     def setUp(self):
         logging.disable(logging.WARNING)
@@ -343,52 +353,23 @@ class RecordingSettingsTests(unittest.TestCase):
         dashboard = _open(self.root)
         settings = dashboard.recording_settings
         self.assertIsNone(settings.window)
-        self.assertIsNone(settings.fixed_steps)
         # the widgets write as they change
         settings.reference_start = 100.0
         self.assertIn("Set both ends", settings.message)
         self.assertEqual(dataset.load_overrides(REC), other)
         settings.reference_end = 200.0
         self.assertEqual(settings.message, "")
-        settings.fixed_steps = [300.0, 150.0]
         self.assertEqual(
             dataset.load_overrides(REC),
             {"normalisation": {"isosbestic": "sequential"},
-             "joint": {"n_starts": 2, "reference_window": [100.0, 200.0],
-                       "fixed_steps": [150.0, 300.0]}},
+             "joint": {"n_starts": 2, "reference_window": [100.0, 200.0]}},
         )
         # a second dashboard reads them back
         again = _open(self.root).recording_settings
         self.assertEqual(again.window, [100.0, 200.0])
-        self.assertEqual(again.fixed_steps, [150.0, 300.0])
-        # [] is no fixed steps for this recording
-        settings.fixed_steps = []
-        self.assertEqual(dataset.load_overrides(REC)["joint"]["fixed_steps"], [])
-        # emptied (None), each setting is removed, and the other keys stay
-        settings.fixed_steps = None
+        # emptied (None), the setting is removed, and the other keys stay
         settings.param.update(reference_start=None, reference_end=None)
         self.assertEqual(dataset.load_overrides(REC), other)
-
-    def test_the_steps_of_the_project_until_the_recording_has_its_own(self):
-        config = {**JOINT, "joint": {**JOINT["joint"], "fixed_steps": [400.0]}}
-        (Path(self.root) / "etc" / "preprocess.json").write_text(json.dumps(config))
-        dashboard = _open(self.root)
-        settings = dashboard.recording_settings
-        self.assertIsNone(settings.fixed_steps)
-        self.assertEqual(settings.steps, [400.0])
-        steps = [e for e in dashboard.marks_overlay() if e.group == "Steps"][0]
-        self.assertEqual(list(steps.dimension_values(0)), [400.0])
-        # a step added starts from those of the project, which become the recording's own
-        settings.add_step(120.0)
-        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": [120.0, 400.0]}})
-        settings.add_step(120.0)   # a time it has already: nothing changes
-        self.assertEqual(settings.fixed_steps, [120.0, 400.0])
-        # with both removed the recording has none, not those of the project
-        settings.remove_step_near(410.0)
-        settings.remove_step_near(0.0)
-        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
-        self.assertEqual(settings.steps, [])
-        self.assertEqual(dashboard.recording_config().joint.fixed_steps, ())
 
     def test_the_start_rejected_in_one_recording(self):
         dataset = self.dataset
@@ -426,7 +407,7 @@ class RecordingSettingsTests(unittest.TestCase):
         settings = dashboard.recording_settings
         self.assertIn(str(fn), settings.message)
         settings.set_window(10.0, 90.0)
-        settings.add_step(40.0)
+        settings.reject_start_s = 5.0
         self.assertIn("Nothing was written", settings.message)
         self.assertEqual(fn.read_bytes(), before)
         # and the dashboard does not normalise with the settings of the project
@@ -564,9 +545,11 @@ class NormalisedTests(unittest.TestCase):
                 self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.WRITTEN)
                 self.assert_same(drawn, dataset.load_preprocessed(REC, "dff"))
                 self.assertEqual(len(drawn.data), 4000 // config["downsample_factor"])
-                # with one: a window and a fixed step of the recording
+                # with a window of the recording, and the step of the light
+                # rejected and marked "instrument"
                 dashboard.recording_settings.set_window(100.0, 200.0)
-                dashboard.recording_settings.add_step(250.0)
+                dashboard.selection_mode = "Instrument step"
+                dashboard.on_box_select(249.5, 250.5)
                 with_settings = dashboard.update_normalised()
                 self.assertIs(
                     dataset.preprocess(REC, "dff", overwrite=True), PreprocessStatus.WRITTEN
@@ -667,15 +650,17 @@ class DrawingTests(unittest.TestCase):
                     self.assertIsNone(visuals.joint_marks(pre.fits["sig"]))
 
     def test_the_marks_are_those_of_the_fit_record(self):
-        # a disconnect of 20 s, long enough for a free step
+        # a disconnect of 20 s, long enough for a step, marked "keep"; the
+        # step of the light at 400 s rejected and marked "instrument"
         frame = _frame(duration=600.0, step_at=400.0, drop=(200.0, 220.0))
         raw = Raw(frame, FS, {"sig": "signal", "ctl": "isosbestic"}, {"sig": "ctl", "ctl": None})
-        rejected = fp.reject(raw, IntervalTree.from_tuples([(199.0, 221.0)]))
+        marked = [(199.0, 221.0, "keep"), (399.5, 400.5, "instrument")]
+        rejected = fp.reject(raw, IntervalTree.from_tuples(marked))
         config = PreprocessConfig.from_dict(
             {"normalisation": {"isosbestic": "joint"},
-             "joint": {"n_starts": 1, "fixed_steps": [400.0], "gap_step_s": 5.0}}
+             "joint": {"n_starts": 1, "gap_step_s": 5.0}}
         )
-        pre = fp.normalise(rejected, config)
+        pre = fp.normalise(rejected, config, interval_steps=marked)
         fit = pre.fits["sig"]
         marks = visuals.joint_marks(fit)
         diagnostics = fit["diagnostics"]
@@ -687,11 +672,14 @@ class DrawingTests(unittest.TestCase):
                 "transitions": [(t["start"], t["end"]) for t in steps["transitions"]],
                 "gap_steps": [s["time"] for s in steps["gap_steps"]],
                 "instrument_steps": [s["time"] for s in steps["instrument_steps"]],
+                "large_steps": list(steps["large_steps"]),
             },
         )
-        # the fit has a gap step and an instrument step to draw
-        self.assertTrue(marks["gap_steps"])
-        self.assertEqual(marks["instrument_steps"], [400.0])
+        # the fit has a kept step and an instrument step to draw
+        self.assertEqual(len(marks["gap_steps"]), 1)
+        self.assertAlmostEqual(marks["gap_steps"][0], 210.0, delta=0.5)
+        self.assertEqual(len(marks["instrument_steps"]), 1)
+        self.assertAlmostEqual(marks["instrument_steps"][0], 400.0, delta=0.1)
         layout = visuals.normalised_layout(pre)
         names = [overlay.get(0).vdims[0].name for overlay in layout]
         self.assertEqual(names, ["F", "control_ratio", "dff", "z"])
