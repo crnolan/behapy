@@ -794,6 +794,7 @@ class PreprocessTests(unittest.TestCase):
                 meta_bytes = dataset.preprocessed_path(REC, "dff", "json").read_bytes()
                 stored = pd.read_parquet(dataset.preprocessed_path(REC, "dff"))
                 config = dataset.load_config()
+                fingerprint = dataset.raw_fingerprint(REC)
             meta = json.loads(meta_bytes)
             # what is loaded is what normalise returned: the samples and
             # every field
@@ -827,7 +828,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(
                 list(meta),
                 ["format_version", "behapy_version", "id", "fs", "n_samples", "duration_s",
-                 "n_valid", "types", "references", "fits", "config", "rejections"],
+                 "n_valid", "types", "references", "fits", "config", "rejections", "raw"],
             )
             self.assertEqual(meta["format_version"], FORMAT_VERSION)
             self.assertEqual(FORMAT_VERSION, 2)
@@ -843,6 +844,9 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(meta["fits"], pre.fits)
             self.assertEqual(meta["config"], pre.config)
             self.assertEqual(meta["rejections"], [[50.0, 53.0]])
+            # the fingerprint of the raw files it read
+            self.assertEqual(meta["raw"], fingerprint)
+            self.assertEqual(len(fingerprint), 64)
             self.assertNotIn(b"\r", meta_bytes)
             self.assertNotIn("root", meta)
 
