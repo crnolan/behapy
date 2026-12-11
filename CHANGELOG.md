@@ -576,6 +576,24 @@ preprocess again under a new derivative name.
   call that changed nothing and is deprecated.
 - `medpc.events_to_bids` writes the onsets, in seconds, which it left
   out, and takes the root as a string too.
+- `Dataset.save_raw(rec, raw)` and `Dataset.save_raw_channel(rec,
+  channel, samples, fs, ...)` write raw recordings, and
+  `Dataset.save_events(rec, events, name=...)` events files, as
+  `load_raw` and `load_events` read them; `tdt2bids`,
+  `medpc.events_to_bids`, the importers and `behapy.simulate` write
+  through them. Each file is written to a temporary file first. A name
+  that the listings cannot read back (with `_`, for one; see
+  `dataset.name_problem`) is refused, where it was written and then not
+  listed. With `source`, the JSON file of a channel, and a JSON file
+  beside an events file, record where the data came from
+  (`raw_sources`, `events_source`).
+- `Dataset.load_events(rec, name="sync")` reads another events file of
+  the run, such as the camera frames written as `<run stem>_sync.csv`;
+  `Dataset.events_names(rec)` lists the names a run has.
+- `preprocess` records a fingerprint of the raw files it read
+  (`Dataset.raw_fingerprint`), and `preprocessed_is_stale` returns
+  `"raw"` when they were written again with other data. The desktop app
+  greys out such a stored result, as it does when the settings changed.
 
 ### Known defects that stay
 

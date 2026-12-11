@@ -90,19 +90,15 @@ def write_recording(
     t0 = float(index_seconds(raw.data.index[:1])[0]) if len(raw.data) else 0.0
     written = []
     for ch in raw.data.columns:
-        f_npy, f_json = dataset.raw_path(rec, ch, "npy"), dataset.raw_path(rec, ch, "json")
-        f_npy.parent.mkdir(parents=True, exist_ok=True)
-        np.save(f_npy, raw.data[ch].to_numpy(dtype=np.float32))
-        meta = {"fs": float(raw.fs), "start_time": t0, "type": raw.types[ch]}
-        if raw.references.get(ch) is not None:
-            meta["reference"] = raw.references[ch]
-        f_json.write_text(json.dumps(meta, indent=4), encoding="utf-8", newline="\n")
-        written += [f_npy, f_json]
+        f_npy = dataset.save_raw_channel(
+            rec, ch, raw.data[ch].to_numpy(dtype=np.float32), raw.fs, start_time=t0,
+            channel_type=raw.types[ch], reference=raw.references.get(ch), overwrite=True,
+        )
+        written += [f_npy, dataset.raw_path(rec, ch, "json")]
     if events is not None:
-        fn = dataset.events_path(rec)
-        fn.parent.mkdir(parents=True, exist_ok=True)
-        events.loc[:, ["onset", "duration", "event_id"]].to_csv(fn, index=False, lineterminator="\n")
-        written.append(fn)
+        written.append(dataset.save_events(
+            rec, events.loc[:, ["onset", "duration", "event_id"]], overwrite=True
+        ))
     if rejected is not None:
         dataset.save_rejections(rec, IntervalTree.from_tuples(
             (float(a), float(b)) for a, b in rejected if b > a))

@@ -179,37 +179,28 @@ def convert_stream(df, block, root, event_names=None, invert_events=False) -> st
         str(df.subject), str(df.session), str(df.task), str(df.run), str(df.label)
     )
     if df.type in ["stream", "signal", "ratiometric", "isosbestic", "control"]:
-        data_fn = dataset.raw_path(rec, df.channel, "npy")
-        meta_fn = dataset.raw_path(rec, df.channel, "json")
-        data_fn.parent.mkdir(parents=True, exist_ok=True)
-        meta = {
-            "fs": block.streams[df.tdt_id].fs,
-            "start_time": block.streams[df.tdt_id].start_time,
-            "type": "signal" if df.type == "stream" else df.type,
-        }
-        if not df.isna().reference:
-            meta["reference"] = df.reference
-        np.save(data_fn, block.streams[df.tdt_id].data, allow_pickle=False)
-        with open(meta_fn, "w", newline="\n") as file:
-            json.dump(meta, file, indent=4)
+        stream = block.streams[df.tdt_id]
+        dataset.save_raw_channel(
+            rec, str(df.channel), stream.data, stream.fs,
+            start_time=stream.start_time,
+            channel_type="signal" if df.type == "stream" else df.type,
+            reference=None if pd.isna(df.reference) else df.reference,
+            overwrite=True,
+        )
         return "written"
     elif df.type == "epoc":
         _event_names = event_names[df.label] if event_names else None
-        fn = dataset.events_path(rec, name=rec.label)
-        fn.parent.mkdir(parents=True, exist_ok=True)
         events_df = get_epoch_df(
             block.epocs[df.tdt_id], event_names=_event_names, invert_events=invert_events
         )
-        events_df.to_csv(fn, sep=",", na_rep="n/a", lineterminator="\n")
+        dataset.save_events(rec, events_df, name=rec.label, overwrite=True)
         return "written"
     elif df.type == "bounded_epoc":
         _event_names = event_names[df.label] if event_names else None
-        fn = dataset.events_path(rec, name=rec.label)
-        fn.parent.mkdir(parents=True, exist_ok=True)
         events_df = get_bounded_epoch_df(
             block.epocs[df.tdt_id], event_names=_event_names
         )
-        events_df.to_csv(fn, sep=",", na_rep="n/a", lineterminator="\n")
+        dataset.save_events(rec, events_df, name=rec.label, overwrite=True)
         return "written"
     else:
         logger.warning(

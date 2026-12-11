@@ -490,7 +490,7 @@ class LineEndTests(unittest.TestCase):
             dataset = Dataset(root)
             for _, row in rows.iterrows():
                 tdt.convert_stream(row, block, root)
-            self.assertLF(dataset.raw_path(REC, "sig", "json"), lines=5)
+            self.assertLF(dataset.raw_path(REC, "sig", "json"), lines=6)
             for label, lines in (("ttl", 4), ("cam", 3)):
                 rec = RecordingId("s1", "a", "t", "1", label)
                 self.assertLF(dataset.events_path(rec, name=label), lines=lines)
