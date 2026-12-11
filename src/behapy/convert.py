@@ -8,7 +8,7 @@ or as ``python -m behapy.convert`` with the same arguments.
 
 Without ``--apply`` nothing is written: the converter prints what it
 would change, and a report on the analysis scripts of the project. With
-``--apply`` it writes two kinds of file and nothing else:
+``--apply`` it writes three kinds of file and nothing else:
 
 - ``etc/preprocess.json``. The options and sections that no longer
   exist are dropped, ``downsample.factor`` becomes ``downsample_factor``
@@ -18,17 +18,29 @@ would change, and a report on the analysis scripts of the project. With
   and such a copy is never overwritten. What the converter cannot map
   is left as it is and reported, and the file does not load until it is
   set by hand: a method name that is not a method (the converter guesses
-  none) and a key that is neither current nor removed. A
-  ``joint.fixed_steps`` of ``null``, which an earlier version accepted
-  for no fixed steps, becomes ``[]``.
+  none) and a key that is neither current nor removed.
 - The settings of a recording. For each
   ``<stem>_joint-settings.json`` under ``derivatives/preprocess/`` it
-  writes ``<stem>_preprocess.json`` beside it, with the content of the
-  old file under the key ``joint``, and then renames the old file to
-  ``<stem>_joint-settings.json.before-convert``. A ``fixed_steps`` of
-  ``null`` becomes ``[]``, as in the config. Where
+  writes ``<stem>_preprocess.json`` beside it, with the
+  ``reference_window`` of the old file under the key ``joint``, and
+  then renames the old file to
+  ``<stem>_joint-settings.json.before-convert``. Where
   ``<stem>_preprocess.json`` exists already, nothing is written or
-  renamed for that recording.
+  renamed for that recording. A ``<stem>_preprocess.json`` that has
+  ``joint.fixed_steps`` is rewritten without it, after a copy as for
+  the config.
+- The rejections files ``<stem>_rejected-intervals.csv``, for the
+  fixed steps of the joint fit. They are no longer a setting: a step
+  of the light is now a rejected interval marked ``instrument``
+  (``behapy.fp.steps``). Each fixed time becomes a rejected interval of
+  2 s around it, marked so, or marks the rejected interval that holds
+  it already. A recording takes its own fixed steps
+  (``fixed_steps`` of its settings file), or else those of the project
+  (``joint.fixed_steps`` of the config), which the config and the
+  settings files then lose. A rejections file is rewritten after a
+  copy, as the config is, and before the config and the settings, so
+  that a run that stops halfway loses no time. A recording without a
+  rejections file gets none: its times are in the report.
 
 A second run changes nothing. The converter never writes a script,
 anything under ``rawdata/`` or a preprocessed file, and ``--report
@@ -76,7 +88,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import csv
+import io
 import json
+import math
 import re
 import shutil
 import sys
@@ -122,12 +137,9 @@ __all__ = [
 # rewritten.
 BACKUP_SUFFIX = ".before-convert"
 
-# What an earlier version accepted for no fixed steps of the joint fit,
-# and what this one has for it.
-_NULL_FIXED_STEPS_NOTE = (
-    "changed: '{key}' was null, which is now [] (no fixed steps; this "
-    "version does not accept null)"
-)
+# A fixed step of an earlier version becomes a rejected interval of
+# this length around its time, marked "instrument".
+FIXED_STEP_REJECTION_S = 2.0
 
 # The dict form of behapy.config.PreprocessConfig, which is what
 # etc/preprocess.json holds: its keys, and for a section the keys of the
@@ -144,8 +156,8 @@ CONFIG_KEYS = {
         "control_min_samples",
         "control_max_coefficient",
         "reference_window",
-        "fixed_steps",
         "gap_step_s",
+        "gap_step_kind",
         "min_step",
         "n_starts",
         "seed",
@@ -213,6 +225,8 @@ REMOVED_NOTES = {
 OLD_SETTINGS_SUFFIX = "_joint-settings.json"
 SETTINGS_SUFFIX = "_preprocess.json"
 OLD_SETTINGS_KEYS = ("reference_window", "fixed_steps")
+# The rejections file of a recording, and its columns.
+REJECTIONS_SUFFIX = "_rejected-intervals.csv"
 
 # What can happen to a name.
 CHANGES = ("moved", "renamed", "new arguments", "new result", "removed")
@@ -1215,6 +1229,58 @@ def _drop_removed(section: str, values: dict, notes: list) -> dict:
     return kept
 
 
+def _fixed_times(value) -> list | None:
+    """The times of a ``fixed_steps`` of an earlier version, sorted and
+    without repeats; ``[]`` for null; None for what is not a list of
+    finite numbers."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        return None
+    times = []
+    for v in value:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return None
+        times.append(float(v))
+    return sorted(set(times))
+
+
+def _time_text(x: float) -> str:
+    """A time in seconds as a rejections file and the report hold it."""
+    return repr(round(float(x), 6))
+
+
+def _spans(times) -> str:
+    """The rejected intervals that stand for fixed steps at ``times``, as text."""
+    half = FIXED_STEP_REJECTION_S / 2
+    return ", ".join(
+        f"{_time_text(max(0.0, t - half))} to {_time_text(t + half)} s" for t in times
+    )
+
+
+def _fixed_steps_note(key: str, value, times, where: str) -> str:
+    """The note on fixed steps that are moved (or, for none, dropped)."""
+    if not times:
+        return (
+            f"dropped: '{key}', which held {_held(value)} (no fixed steps; the "
+            "option no longer exists)"
+        )
+    return (
+        f"moved: '{key}' held {_held(value)}. The option no longer exists: a step of "
+        "the light is a rejected interval marked 'instrument', and each time becomes "
+        f"one of {FIXED_STEP_REJECTION_S:g} s around it in the rejections file {where}"
+    )
+
+
+def _bad_fixed_steps(key: str, value) -> str:
+    """The problem of fixed steps that are not a list of times."""
+    return (
+        f"'{key}' holds {_held(value)}, which is not a list of times. The option no "
+        "longer exists: reject a short interval around each step of the light, mark "
+        f"it 'instrument', and remove '{key}'"
+    )
+
+
 def convert_config(stored):
     """The preprocess config of an earlier version in the form of this one.
 
@@ -1224,14 +1290,17 @@ def convert_config(stored):
     Returns:
         ``(config, notes, problems)``. ``config`` is the dict to write:
         ``stored`` without the removed options and sections, with
-        ``downsample.factor`` as ``downsample_factor`` and without the
-        sections ``debleach`` and ``sequential``; everything else as it
-        is, in the order of the file. ``notes`` has one line for each
+        ``downsample.factor`` as ``downsample_factor``, without the
+        sections ``debleach`` and ``sequential`` and without
+        ``joint.fixed_steps`` (``convert_project`` puts its times into
+        the rejections files); everything else as it is, in the order
+        of the file. ``notes`` has one line for each
         key or section that was dropped, renamed or changed, with the
         value it held. ``problems`` has one line for everything that the
         converter cannot map and leaves as it is: a method name that is
         not a method (it guesses none), a key that is neither current
-        nor removed, a section that is not a JSON object. A config with
+        nor removed, a section that is not a JSON object, fixed steps
+        that are not a list of times. A config with
         a problem does not load until it is set by hand. No value is
         checked for its kind; loading does that.
     """
@@ -1287,11 +1356,19 @@ def convert_config(stored):
                 )
                 continue
             rest = _drop_removed(key, value, notes)
-            if key == "joint" and "fixed_steps" in rest and rest["fixed_steps"] is None:
-                rest["fixed_steps"] = []
-                notes.append(_NULL_FIXED_STEPS_NOTE.format(key="joint.fixed_steps"))
+            if key == "joint" and "fixed_steps" in rest:
+                times = _fixed_times(rest["fixed_steps"])
+                if times is not None:
+                    notes.append(_fixed_steps_note(
+                        "joint.fixed_steps", rest.pop("fixed_steps"), times,
+                        "of every recording that has no fixed steps of its own",
+                    ))
+                else:
+                    problems.append(_bad_fixed_steps("joint.fixed_steps", rest["fixed_steps"]))
             config[key] = rest
             for k, v in rest.items():
+                if (key, k) == ("joint", "fixed_steps"):
+                    continue
                 if k not in CONFIG_KEYS[key]:
                     problems.append(
                         f"'{key}.{k}' ({_held(v)}) is neither a current nor a "
@@ -1330,16 +1407,19 @@ class FileChange:
     """What the converter does, or would do, about one file of a project.
 
     Args:
-        path: The file that is written: ``etc/preprocess.json``, or the
-            settings file ``<stem>_preprocess.json`` of a recording.
-        kind: ``"config"`` or ``"settings"``.
+        path: The file that is written: ``etc/preprocess.json``, the
+            settings file ``<stem>_preprocess.json`` of a recording, or
+            its rejections file ``<stem>_rejected-intervals.csv``.
+        kind: ``"config"``, ``"settings"`` or ``"rejections"``.
         text: The content to write; None when the file is not written
             (it needs no change, or cannot be converted).
-        source: For settings, the file of the earlier version that the
-            content comes from, ``<stem>_joint-settings.json``.
-        backup: The copy that keeps the first state: for the config, the
-            copy that ``rewrite_file`` makes; for settings, the name
-            that ``source`` is renamed to once ``path`` is written.
+        source: For settings of an earlier version, the file that the
+            content comes from, ``<stem>_joint-settings.json``; None for
+            a file that is rewritten in place.
+        backup: The copy that keeps the first state: the copy that
+            ``rewrite_file`` makes, or for settings of an earlier
+            version, the name that ``source`` is renamed to once
+            ``path`` is written.
         notes: One line for each key that is dropped, renamed or changed.
         problems: One line for each thing that is left as it is. For a
             config: it does not load until this is set by hand.
@@ -1354,11 +1434,13 @@ class FileChange:
     problems: list = field(default_factory=list)
 
 
-def _config_change(root: Path) -> FileChange | None:
-    """The change of ``etc/preprocess.json``; None for a project without the file."""
+def _config_change(root: Path):
+    """The change of ``etc/preprocess.json`` and the fixed steps of the
+    project that move to the rejections files: ``(change, times)``, with
+    None for a project without the file."""
     path = root / "etc" / "preprocess.json"
     if not path.is_file():
-        return None
+        return None, []
     change = FileChange(
         path, "config", backup=path.with_name(path.name + BACKUP_SUFFIX)
     )
@@ -1366,17 +1448,57 @@ def _config_change(root: Path) -> FileChange | None:
         stored = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
         change.problems.append(f"the file cannot be read as JSON ({e})")
-        return change
+        return change, []
     config, change.notes, change.problems = convert_config(stored)
     if config != stored:
         change.text = json.dumps(config, indent=4)
-    return change
+    joint = stored.get("joint") if isinstance(stored, dict) else None
+    times = []
+    if isinstance(joint, dict) and "fixed_steps" in joint:
+        times = _fixed_times(joint["fixed_steps"]) or []
+    return change, times
 
 
-def _settings_changes(root: Path) -> list:
-    """One change for each settings file of an earlier version under
-    ``derivatives/preprocess/``."""
+def _current_settings_changes(root: Path, own: dict) -> list:
+    """One change for each settings file ``<stem>_preprocess.json`` that
+    has ``joint.fixed_steps``; ``own`` gets the times of each, by stem."""
     changes = []
+    base = root / "derivatives" / "preprocess"
+    for path in sorted(base.rglob("*" + SETTINGS_SUFFIX)):
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue  # loading the recording says what is wrong
+        joint = stored.get("joint") if isinstance(stored, dict) else None
+        if not isinstance(joint, dict) or "fixed_steps" not in joint:
+            continue
+        change = FileChange(
+            path, "settings", backup=path.with_name(path.name + BACKUP_SUFFIX)
+        )
+        changes.append(change)
+        times = _fixed_times(joint["fixed_steps"])
+        if times is None:
+            change.problems.append(_bad_fixed_steps("joint.fixed_steps", joint["fixed_steps"]))
+            continue
+        change.notes.append(_fixed_steps_note(
+            "joint.fixed_steps", joint["fixed_steps"], times, "of the recording"
+        ))
+        joint = {k: v for k, v in joint.items() if k != "fixed_steps"}
+        new = {k: v for k, v in stored.items() if k != "joint"}
+        if joint:
+            new = {**stored, "joint": joint}
+        change.text = json.dumps(new, indent=4)
+        own[path.name[: -len(SETTINGS_SUFFIX)]] = (times, change)
+    return changes
+
+
+def _settings_changes(root: Path) -> tuple:
+    """One change for each settings file of an earlier version under
+    ``derivatives/preprocess/``, and for each settings file of this
+    version that has ``joint.fixed_steps``: ``(changes, own)``, where
+    ``own`` maps the stem of every recording that has fixed steps of its
+    own to ``(times, change)``."""
+    changes, own = [], {}
     base = root / "derivatives" / "preprocess"
     for source in sorted(base.rglob("*" + OLD_SETTINGS_SUFFIX)):
         if not source.is_file():
@@ -1390,10 +1512,11 @@ def _settings_changes(root: Path) -> list:
         if path.exists():
             change.problems.append(
                 f"{path.name} exists already: nothing is written or renamed for "
-                f"this recording. Put what {source.name} holds under the key "
-                f"'joint' of {path.name} by hand, if it is not there, and remove "
-                f"{source.name}; preprocess does not process the recording while "
-                "that file is there"
+                f"this recording. Put the 'reference_window' of {source.name} under "
+                f"the key 'joint' of {path.name} by hand, and its 'fixed_steps' as "
+                "rejected intervals marked 'instrument', if they are not there, and "
+                f"remove {source.name}; preprocess does not process the recording "
+                "while that file is there"
             )
             continue
         if backup.exists():
@@ -1410,11 +1533,14 @@ def _settings_changes(root: Path) -> list:
         if not isinstance(stored, dict):
             change.problems.append(f"{source.name} does not hold a JSON object")
             continue
-        joint = {}
+        joint, times = {}, None
         for key, value in stored.items():
-            if key == "fixed_steps" and value is None:
-                joint[key] = []
-                change.notes.append(_NULL_FIXED_STEPS_NOTE.format(key=key))
+            if key == "fixed_steps":
+                times = _fixed_times(value)
+                if times is None:
+                    change.problems.append(_bad_fixed_steps(key, value))
+                    break
+                change.notes.append(_fixed_steps_note(key, value, times, "of the recording"))
             elif key in OLD_SETTINGS_KEYS:
                 joint[key] = value
             else:
@@ -1423,7 +1549,115 @@ def _settings_changes(root: Path) -> list:
                     f"had the keys {' and '.join(OLD_SETTINGS_KEYS)}; any other "
                     "was ignored)"
                 )
-        change.text = json.dumps({"joint": joint}, indent=4)
+        if change.problems:
+            continue
+        change.text = json.dumps({"joint": joint} if joint else {}, indent=4)
+        if times is not None:
+            own[source.name[: -len(OLD_SETTINGS_SUFFIX)]] = (times, change)
+    changes.extend(_current_settings_changes(root, own))
+    return changes, own
+
+
+def _rejections_change(path: Path, times, whose: str) -> FileChange:
+    """The change of one rejections file for the fixed steps at ``times``.
+
+    A time inside a rejected interval marks that interval
+    ``instrument``; any other time adds an interval of
+    ``FIXED_STEP_REJECTION_S`` around it, so marked. The rows are
+    sorted by their start, and every other cell is kept as it is.
+    """
+    change = FileChange(
+        path, "rejections", backup=path.with_name(path.name + BACKUP_SUFFIX)
+    )
+    unmoved = (
+        f"the fixed steps {whose} are not moved: reject {_spans(times)} and mark "
+        "each interval 'instrument' by hand"
+    )
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as e:
+        change.problems.append(f"the file cannot be read ({e}); {unmoved}")
+        return change
+    rows = [r for r in csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+    header = [c.strip() for c in rows[0]] if rows else ["start_time", "end_time"]
+    if "start_time" not in header or "end_time" not in header:
+        change.problems.append(f"the file has no columns start_time and end_time; {unmoved}")
+        return change
+    if "step" not in header:
+        header.append("step")
+    i0, i1, ik = (header.index(c) for c in ("start_time", "end_time", "step"))
+    parsed = []
+    for row in rows[1:]:
+        row = row + [""] * (len(header) - len(row))
+        try:
+            parsed.append((float(row[i0]), float(row[i1]), row))
+        except ValueError:
+            change.problems.append(
+                f"the row {','.join(row)!r} holds no start and end time; {unmoved}"
+            )
+            return change
+    half = FIXED_STEP_REJECTION_S / 2
+    for t in times:
+        holding = [r for a, b, r in parsed if a <= t <= b]
+        for row in holding:
+            was = row[ik].strip()
+            if was != "instrument":
+                row[ik] = "instrument"
+                change.notes.append(
+                    f"marked: the rejected interval {row[i0]} to {row[i1]} s holds the "
+                    f"fixed step at {_time_text(t)} s {whose}, and its step is now "
+                    "'instrument'" + (f" (it was {was!r})" if was else "")
+                )
+        if not holding:
+            a, b = max(0.0, t - half), t + half
+            row = [""] * len(header)
+            row[i0], row[i1], row[ik] = _time_text(a), _time_text(b), "instrument"
+            parsed.append((a, b, row))
+            change.notes.append(
+                f"added: {_time_text(a)} to {_time_text(b)} s, marked 'instrument', for "
+                f"the fixed step at {_time_text(t)} s {whose}"
+            )
+    if change.notes:
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(header)
+        writer.writerows(row for _, _, row in sorted(parsed, key=lambda p: (p[0], p[1])))
+        change.text = out.getvalue()
+    return change
+
+
+def _rejections_changes(root: Path, config: FileChange | None, times, own: dict) -> list:
+    """One change for each rejections file that takes fixed steps: those
+    of the recording, or else those of the project (``times``). A
+    recording that has fixed steps and no rejections file gets a note,
+    on its settings or on the config."""
+    base = root / "derivatives" / "preprocess"
+    files = {
+        fn.name[: -len(REJECTIONS_SUFFIX)]: fn
+        for fn in sorted(base.glob("sub-*/ses-*/*" + REJECTIONS_SUFFIX))
+        if fn.is_file()
+    }
+    changes = []
+    for stem, fn in files.items():
+        mine, whose = (own[stem][0], "of the recording") if stem in own else (times, "of the project")
+        if mine:
+            changes.append(_rejections_change(fn, mine, whose))
+    for stem, (mine, settings) in own.items():
+        if mine and stem not in files:
+            settings.notes.append(
+                "the recording has no rejections file, so its fixed steps are not "
+                f"moved: when you review it, reject {_spans(mine)} and mark each "
+                "interval 'instrument'"
+            )
+    if times and config is not None:
+        raw = _recording_files(root / "rawdata", _RAW_FILE)
+        left = sorted(stem for stem in raw if stem not in files and stem not in own)
+        if left:
+            config.notes.append(
+                f"{len(left)} raw recording(s) have no rejections file, so the fixed "
+                f"steps of the project are not moved for them: when you review one, "
+                f"reject {_spans(times)} and mark each interval 'instrument'"
+            )
     return changes
 
 
@@ -1594,8 +1828,9 @@ class Conversion:
         root: The project root.
         apply: Whether files were to be written.
         changes: One FileChange for ``etc/preprocess.json``, if the
-            project has it, and one for each settings file of an earlier
-            version.
+            project has it, one for each settings file of an earlier
+            version or with fixed steps, and one for each rejections
+            file that takes fixed steps.
         rewritten: The files that were written.
         scripts: One ScriptReport per script.
         data: The DataCheck of the project.
@@ -1625,23 +1860,32 @@ def convert_project(root, apply: bool = False, scripts=None) -> Conversion:
     Args:
         root: The root folder of the project.
         apply: Whether to write the files that need it:
-            ``etc/preprocess.json`` and the settings files of the
-            recordings, and nothing else. Without it nothing is written.
+            ``etc/preprocess.json``, the settings files of the
+            recordings and their rejections files, and nothing else.
+            Without it nothing is written.
         scripts: Files or folders of analysis scripts to report on; None
             for ``<root>/scripts``. They are read, never written.
     """
     root = Path(root)
     changes = []
-    config = _config_change(root)
+    config, times = _config_change(root)
     if config is not None:
         changes.append(config)
-    changes.extend(_settings_changes(root))
+    settings, own = _settings_changes(root)
+    changes.extend(settings)
+    changes.extend(_rejections_changes(root, config, times, own))
     rewritten = []
     if apply:
-        for change in changes:
+        # the rejections files first, then the config, then the settings:
+        # a run that stops halfway leaves the fixed steps where a second
+        # run finds them again, and finds them inside the intervals it
+        # added; and the project's never reach a recording whose own
+        # are moved already
+        order = {"rejections": 0, "config": 1, "settings": 2}
+        for change in sorted(changes, key=lambda c: order[c.kind]):
             if change.text is None:
                 continue
-            if change.kind == "config":
+            if change.source is None:
                 if rewrite_file(change.path, change.text):
                     rewritten.append(change.path)
             else:
@@ -1662,14 +1906,14 @@ def format_report(conversion: Conversion) -> str:
         out.append(
             "  etc/preprocess.json: not found; the project uses the default config."
         )
-    if not any(c.kind == "settings" for c in conversion.changes):
+    if not any(c.kind == "settings" and c.source is not None for c in conversion.changes):
         out.append(
             f"  No settings file of an earlier version (*{OLD_SETTINGS_SUFFIX}) "
             "under derivatives/preprocess."
         )
     tags_note = False
     for change in conversion.changes:
-        if change.kind == "config":
+        if change.source is None:
             if change.text is None:
                 state = "needs no change" if not change.problems else "is not rewritten"
             elif apply:
@@ -1677,7 +1921,10 @@ def format_report(conversion: Conversion) -> str:
             else:
                 state = f"would be rewritten, after a copy {change.backup.name}"
             out.append(f"  {change.path}: {state}")
-            tags_note = tags_note or bool(change.notes)
+            tags_note = tags_note or (
+                change.kind == "config"
+                and any(n.startswith(("dropped:", "renamed:")) for n in change.notes)
+            )
         else:
             if change.text is None:
                 state = "not written"
@@ -1699,6 +1946,11 @@ def format_report(conversion: Conversion) -> str:
             out.append(
                 "    The config does not load until this is set by hand in "
                 f"{change.path.name}."
+            )
+        elif change.kind == "settings" and change.source is None and change.problems:
+            out.append(
+                "    The settings of the recording do not load until this is set by "
+                f"hand in {change.path.name}."
             )
     if tags_note:
         out.append(

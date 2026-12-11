@@ -53,13 +53,22 @@ recording.
 ``steps`` of the joint fit holds ``transitions`` (the free steps of the
 levels fit at detected transitions: ``start``, ``end`` in s and
 ``step``, the fitted step of the sensor level relative to the control
-as a fraction), ``gap_steps`` and ``instrument_steps`` (``time`` in s,
-``step`` and ``control_step`` as fractions: the steps of the sensor and
-the control level; for an instrument step, and a gap step merged with
-one, the steps the baselines take there; ``step`` is None for a gap
-step inside a detected transition), ``pruned`` (``start``, ``end``,
-``step``), ``n_detected`` and ``n_edge`` (transitions detected, and
-dropped or merged by the edge rule). ``reference`` is the zero level (``rule``,
+as a fraction), ``gap_steps`` (the steps at rejected intervals that stay
+in dF/F, of the kind ``"keep"``) and ``instrument_steps`` (the steps
+that go into both baselines): each with ``time`` (s), ``start`` and
+``end`` (the last valid sample before the rejected interval and the
+first after it, s; both ``time`` where nothing is rejected),
+``marked`` (whether the rejections file gave its kind), ``step`` and
+``control_step`` (fractions: the steps of the sensor and the control
+level; for an instrument step, and a kept step merged with one, the
+steps the baselines take there; ``step`` is None for a kept step
+inside a detected transition) and ``relative_step`` (the step of the
+sensor relative to the control: what a kept step leaves in dF/F, and
+what an instrument step takes out of it). ``large_steps`` lists the
+times of the instrument steps whose ``relative_step`` is more than
+``behapy.fp.steps.LARGE_STEP``, which a warning names. Then ``pruned``
+(``start``, ``end``, ``step``), ``n_detected`` and ``n_edge``
+(transitions detected, and dropped or merged by the edge rule). ``reference`` is the zero level (``rule``,
 ``start``, ``end``, ``kept_s``, ``short``, ``fallback``, ``c_ref``,
 ...), ``control_ranges`` the output of fit_control_ranges, and
 ``optimiser`` holds ``status``, ``cost`` and ``nfev`` (number of
@@ -135,8 +144,8 @@ class Method:
         settings: The class of the settings of the method
             (``JointSettings``, ``DetrendSettings``), or None for a
             method without settings.
-        run: ``run(t, F, F_control, fs, settings, *, names=None)``
-            returns a MethodResult. ``t`` is the time of each sample in
+        run: ``run(t, F, F_control, fs, settings, *, names=None,
+            interval_steps=())`` returns a MethodResult. ``t`` is the time of each sample in
             seconds, ``F`` and ``F_control`` the samples of the signal
             and of the control (NaN marks a rejected sample;
             ``F_control`` is None for a method without a control), all
@@ -144,7 +153,10 @@ class Method:
             sampling rate in Hz; ``settings`` is an instance of
             ``settings``, or None for its defaults; ``names`` is a pair
             of texts for the signal and the control that is used in
-            error messages only (None: "the sensor channel" and so on).
+            error messages only (None: "the sensor channel" and so on);
+            ``interval_steps`` are the rejected intervals with the kind
+            of their step, ``(start, end, kind)``, which only ``joint``
+            uses.
     """
 
     name: str
@@ -163,7 +175,7 @@ def _need_control(method: str, F_control) -> None:
         raise ValueError(f"The method '{method}' needs a control channel.")
 
 
-def _run_joint(t, F, F_control, fs, settings=None, *, names: Names = None) -> MethodResult:
+def _run_joint(t, F, F_control, fs, settings=None, *, names: Names = None, interval_steps=()) -> MethodResult:
     """The step-aware joint fit (joint_fit_arrays) as a method."""
     _need_control(JOINT_METHOD, F_control)
     if fs is None:
@@ -179,7 +191,7 @@ def _run_joint(t, F, F_control, fs, settings=None, *, names: Names = None) -> Me
         F,
         F_control,
         fs,
-        fixed_steps=tuple(settings.fixed_steps or ()),
+        interval_steps=tuple(interval_steps),
         reference_window=None if window is None else tuple(window),
         inverted_sensor=settings.inverted_sensor,
         min_step=settings.min_step,
@@ -189,6 +201,7 @@ def _run_joint(t, F, F_control, fs, settings=None, *, names: Names = None) -> Me
         control_min_samples=settings.control_min_samples,
         control_max_coefficient=settings.control_max_coefficient,
         gap_step_s=settings.gap_step_s,
+        gap_step_kind=settings.gap_step_kind,
     )
     diag = fit.diagnostics
     parameters = ("a1", "a2", "b1", "b2")
@@ -223,7 +236,8 @@ def _run_joint(t, F, F_control, fs, settings=None, *, names: Names = None) -> Me
     return MethodResult(columns=columns, record=record)
 
 
-def _run_sequential(t, F, F_control, fs=None, settings=None, *, names: Names = None) -> MethodResult:
+def _run_sequential(t, F, F_control, fs=None, settings=None, *, names: Names = None,
+                    interval_steps=()) -> MethodResult:
     """The sequential fit (sequential_fit_arrays) as a method; it has no settings."""
     _need_control(SEQUENTIAL_METHOD, F_control)
     t, F, F_control = _arrays(t, F, F_control)
@@ -244,7 +258,8 @@ def _run_sequential(t, F, F_control, fs=None, settings=None, *, names: Names = N
     return MethodResult(columns=columns, record=record)
 
 
-def _run_debleach(t, F, F_control=None, fs=None, settings=None, *, names: Names = None) -> MethodResult:
+def _run_debleach(t, F, F_control=None, fs=None, settings=None, *, names: Names = None,
+                  interval_steps=()) -> MethodResult:
     """The single-channel fit (debleach_arrays) as a method; it has no settings
     and does not use a control."""
     t, F = _arrays(t, F)
@@ -259,7 +274,8 @@ def _run_debleach(t, F, F_control=None, fs=None, settings=None, *, names: Names 
     return MethodResult(columns={"dff": fit.dff, "baseline": fit.P}, record=record)
 
 
-def _run_detrend(t, F, F_control=None, fs=None, settings=None, *, names: Names = None) -> MethodResult:
+def _run_detrend(t, F, F_control=None, fs=None, settings=None, *, names: Names = None,
+                  interval_steps=()) -> MethodResult:
     """The high-pass filter (detrend_arrays) as a method; it uses neither the
     times nor a control."""
     settings = DetrendSettings() if settings is None else settings

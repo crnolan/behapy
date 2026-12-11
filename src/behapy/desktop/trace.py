@@ -12,8 +12,11 @@ drawn by one item per kind and plot (``SpansItem``, ``LinesItem``),
 which stays cheap with hundreds of intervals.
 
 Dragging pans the time axis and the wheel zooms it. Shift and a drag
-select a stretch of time (``boxSelected``) and a double click names a
-time (``doubleTapped``); what they do is up to the window.
+select a stretch of time (``boxSelected``), a click names a time
+(``clicked``) and a double click another (``doubleTapped``); what they
+do is up to the window. A click gives the trace the keyboard focus, so
+that shortcuts of the trace work, and ``set_selection`` outlines a
+stretch, such as a selected interval.
 """
 
 from __future__ import annotations
@@ -252,8 +255,8 @@ def mark_item(group: str):
 
 
 class _ViewBox(pg.ViewBox):
-    """Pans and zooms the time axis; Shift and a drag select, a double
-    click names a time."""
+    """Pans and zooms the time axis; Shift and a drag select, a click and
+    a double click name a time."""
 
     def __init__(self, owner: "TraceView") -> None:
         super().__init__(enableMenu=False)
@@ -274,9 +277,14 @@ class _ViewBox(pg.ViewBox):
         super().mouseDragEvent(ev, axis)
 
     def mouseClickEvent(self, ev):
-        if self.owner.gestures and ev.button() == LEFT and ev.double():
+        if self.owner.gestures and ev.button() == LEFT:
             ev.accept()
-            self.owner.doubleTapped.emit(self.mapSceneToView(ev.scenePos()).x())
+            time = self.mapSceneToView(ev.scenePos()).x()
+            if ev.double():
+                self.owner.doubleTapped.emit(time)
+            else:
+                self.owner.layout_widget.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
+                self.owner.clicked.emit(time)
             return
         super().mouseClickEvent(ev)
 
@@ -286,16 +294,19 @@ class TraceView(QtWidgets.QWidget):
 
     Args:
         parent: The parent widget.
-        gestures: Whether Shift and a drag, and a double click, emit
-            ``boxSelected`` and ``doubleTapped``.
+        gestures: Whether Shift and a drag, a click and a double click
+            emit ``boxSelected``, ``clicked`` and ``doubleTapped``.
 
     Signals:
         boxSelected(start, end): A stretch of time was selected, in s,
             ``start <= end``.
+        clicked(time): A click at a time, in s. A double click sends one
+            first, for its first click.
         doubleTapped(time): A double click at a time, in s.
     """
 
     boxSelected = QtCore.Signal(float, float)
+    clicked = QtCore.Signal(float)
     doubleTapped = QtCore.Signal(float)
 
     def __init__(self, parent=None, *, gestures: bool = True) -> None:
@@ -311,6 +322,8 @@ class TraceView(QtWidgets.QWidget):
         self._row_curves: list[list[PyramidCurve]] = []
         self._marks: dict = {}
         self._bands: list[SpansItem] = []
+        self._selection_items: list[SpansItem] = []
+        self._selection = None
         self._fit_y = True
 
     # -- building
@@ -320,6 +333,7 @@ class TraceView(QtWidgets.QWidget):
         self.layout_widget.clear()
         self.plots, self.curves, self._row_curves = [], {}, []
         self._marks, self._bands = {}, []
+        self._selection_items, self._selection = [], None
 
     def add_plot(self, label: str = "", legend: bool = False) -> int:
         """Add a plot under the others, on their time axis.
@@ -352,6 +366,12 @@ class TraceView(QtWidgets.QWidget):
         band.setZValue(-5)
         plot.addItem(band, ignoreBounds=True)
         self._bands.append(band)
+        selection = SpansItem(colors().ink, 0.08)
+        selection.pen = pg.mkPen(colors().ink, width=2)
+        selection.setZValue(-9)
+        selection.set_spans([] if self._selection is None else [self._selection])
+        plot.addItem(selection, ignoreBounds=True)
+        self._selection_items.append(selection)
         self.plots.append(plot)
         self._row_curves.append([])
         return row
@@ -388,6 +408,16 @@ class TraceView(QtWidgets.QWidget):
                 item.set_times(data)
             else:
                 item.set_spans(data)
+
+    def set_selection(self, span) -> None:
+        """Outline ``(start, end)`` in s on every plot, or nothing (None)."""
+        self._selection = None if span is None else (float(span[0]), float(span[1]))
+        for item in self._selection_items:
+            item.set_spans([] if self._selection is None else [self._selection])
+
+    def selection(self):
+        """The stretch that ``set_selection`` outlines, or None."""
+        return self._selection
 
     def marks(self, group: str, row: int = 0):
         """What one kind of mark draws on the plot of ``row``: an array of

@@ -6,6 +6,14 @@ and ``reject`` apply rejected intervals to a recording, and
 ``start_interval`` gives the interval of its first seconds, which
 ``reject`` can reject with them.
 
+A rejected interval may carry the kind of the step that the joint fit
+gives it, as the ``data`` of its ``Interval``: ``"instrument"`` or
+``"keep"`` (``behapy.fp.steps.GAP_STEP_KINDS``), or None for the kind
+that the config gives. ``merge_kinds`` is the kind of two intervals
+that are merged, ``add_rejection`` and ``mark_rejection`` are the edits
+of the dashboard and the desktop app, and ``interval_steps`` lists the
+marked intervals as ``behapy.fp.normalise`` takes them.
+
 The rejections file of a recording is read and written through
 ``behapy.dataset.Dataset``.
 """
@@ -19,6 +27,7 @@ from intervaltree import IntervalTree, Interval
 
 from ..containers import Raw
 from .io import channels_and_fs, index_seconds
+from .steps import GAP_STEP_KINDS
 
 
 logger = logging.getLogger(__name__)
@@ -315,6 +324,99 @@ def find_disconnects(signal, pad: float = 2.0, *, fs=None) -> IntervalTree:
             end = begin + 0.5 / fs
         intervals.add(Interval(float(begin), float(end)))
     return intervals
+
+
+def merge_kinds(a, b):
+    """The kind of the step of two rejected intervals that are merged.
+
+    ``"instrument"`` if either is, else ``"keep"`` if either is, else
+    None: a known change of the instrument wins. Use it as the
+    ``data_reducer`` of ``IntervalTree.merge_overlaps``, which drops the
+    kinds without one.
+    """
+    return next((kind for kind in GAP_STEP_KINDS if kind in (a, b)), None)
+
+
+def add_rejection(intervals: IntervalTree, start: float, end: float, step=None) -> None:
+    """Reject ``start`` to ``end`` s, in ``intervals`` itself.
+
+    The new interval is merged with the intervals it overlaps. The
+    merged interval keeps their marks, as ``merge_kinds`` says; with
+    ``step``, it takes that mark.
+
+    Args:
+        intervals: The rejected intervals, each with its mark as its
+            ``data``.
+        start, end: The stretch to reject, in seconds; start < end.
+        step: ``"instrument"``, ``"keep"`` or None.
+
+    Raises:
+        ValueError: If ``step`` is not a kind of step or None.
+    """
+    if step is not None and step not in GAP_STEP_KINDS:
+        raise ValueError(f"step must be one of {GAP_STEP_KINDS} or None, not {step!r}.")
+    start, end = float(start), float(end)
+    intervals.addi(start, end, step)
+    intervals.merge_overlaps(data_reducer=merge_kinds)
+    if step is not None:
+        for i in list(intervals.overlap(start, end)):
+            if i.begin <= start and end <= i.end and i.data != step:
+                intervals.remove(i)
+                intervals.addi(i.begin, i.end, step)
+
+
+def mark_rejection(intervals: IntervalTree, time: float, step) -> bool:
+    """Mark the rejected interval that holds ``time`` s, in ``intervals``
+    itself.
+
+    Args:
+        intervals: The rejected intervals, each with its mark as its
+            ``data``.
+        time: A time in seconds.
+        step: ``"instrument"``, ``"keep"``, or None to take the mark off.
+
+    Returns:
+        Whether a mark changed; False when no interval holds the time.
+
+    Raises:
+        ValueError: If ``step`` is not a kind of step or None.
+    """
+    if step is not None and step not in GAP_STEP_KINDS:
+        raise ValueError(f"step must be one of {GAP_STEP_KINDS} or None, not {step!r}.")
+    changed = False
+    for i in list(intervals.at(float(time))) + [i for i in intervals if i.end == float(time)]:
+        if i.data != step and i in intervals:
+            intervals.remove(i)
+            intervals.addi(i.begin, i.end, step)
+            changed = True
+    return changed
+
+
+def interval_steps(intervals: IntervalTree) -> list:
+    """The rejected intervals that carry the kind of their step.
+
+    Args:
+        intervals: Rejected intervals, the kind of each in its ``data``
+            (None: the kind that the config gives).
+
+    Returns:
+        ``(start, end, kind)`` for each interval with a kind, sorted; what
+        ``behapy.fp.normalise`` takes as ``interval_steps``.
+
+    Raises:
+        ValueError: If an interval carries anything but a kind or None.
+    """
+    out = []
+    for i in sorted(intervals):
+        if i.data is None:
+            continue
+        if i.data not in GAP_STEP_KINDS:
+            raise ValueError(
+                f"The rejected interval from {i.begin:g} to {i.end:g} s is marked {i.data!r}; the "
+                f"step of a rejected interval is {' or '.join(map(repr, GAP_STEP_KINDS))}, or not marked."
+            )
+        out.append((float(i.begin), float(i.end), i.data))
+    return out
 
 
 def intervals_to_mask(signal, intervals: IntervalTree) -> pd.Series:

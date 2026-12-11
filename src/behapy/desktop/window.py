@@ -3,8 +3,10 @@
 It does for a project what the dashboard does (``behapy dashboard``),
 through the workbench (``behapy.workbench``): the table of the
 recordings with what each has for preprocessing, the raw trace of the
-open recording with its rejected intervals, reference window and fixed
-steps edited by gestures in three modes (with undo), the config of the
+open recording with its rejected intervals, the marks of their steps
+and its reference window edited by gestures in two modes and keys on a
+selected interval (with undo),
+the config of the
 project and the settings of the recording, a preview of what
 ``Dataset.preprocess`` stores with the marks of a joint fit and its fit
 record (what the derivative holds of the recording when it is opened,
@@ -54,27 +56,30 @@ logger = logging.getLogger(__name__)
 # what changed since a result was stored, in words
 _CHANGES = {"rejections": "rejected intervals", "config": "settings"}
 
+# The modes of the desktop app. The workbench has two more, those of the
+# dashboard that mark a step; here a selected interval is marked by keys.
 MODE_NAMES = {
     Mode.REJECT: "Reject",
     Mode.REFERENCE_WINDOW: "Reference window",
-    Mode.FIXED_STEP: "Fixed step",
 }
 MODE_HELP = {
     Mode.REJECT: (
-        "Shift + drag across the trace to reject that stretch. Double-click "
-        "inside a pink interval to keep it again."
+        "Shift + drag across the trace to reject that stretch. Click a rejected "
+        "interval to select it, then press I to mark its step 'instrument' (a "
+        "step of the light there, at any length of the interval, goes into both "
+        "baselines and out of dF/F), K to mark it 'keep' (a change of the level "
+        "across it stays in dF/F, as after an injection) or D to take the mark "
+        "off (the kind of the config). Delete, or a double click, removes it."
     ),
     Mode.REFERENCE_WINDOW: (
         "Shift + drag across the trace to make that stretch the reference "
         "window: the joint fit takes its level as dF/F = 0. Clear it under "
-        "Recording settings to let the fit choose."
-    ),
-    Mode.FIXED_STEP: (
-        "Shift + drag across the trace to add a fixed step at its left edge, "
-        "for a known change of the instrument. Double-click near a step to "
-        "remove it."
+        "Recording settings to let the fit choose. A click selects a rejected "
+        "interval, and its keys work as in Reject."
     ),
 }
+# The keys on a selected interval: the mark each gives (None: no mark)
+MARK_KEYS = {"I": "instrument", "K": "keep", "D": None}
 _NAVIGATION = "Drag to pan, turn the wheel to zoom."
 _STATUS_HEADERS = {
     "rejections": "rejections file",
@@ -211,7 +216,6 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.settings_form = RecordingSettingsForm()
         self.settings_form.startEdited.connect(self._start_typed)
         self.settings_form.windowEdited.connect(self._window_typed)
-        self.settings_form.stepsEdited.connect(self._steps_typed)
         self.tabs.addTab(self.settings_form, "Recording settings")
         self.config_form = ConfigForm()
         self.config_form.saved.connect(self._config_saved)
@@ -232,7 +236,22 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.recording_label = QtWidgets.QLabel("No recording is open.")
         self.trace = TraceView()
         self.trace.boxSelected.connect(self.box_select)
+        self.trace.clicked.connect(self.click)
         self.trace.doubleTapped.connect(self.double_tap)
+        # the keys on the selected interval, while the trace has the focus
+        self.mark_shortcuts = {}
+        for key, kind in MARK_KEYS.items():
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(key), self.trace)
+            shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda kind=kind: self.mark_selected(kind))
+            self.mark_shortcuts[key] = shortcut
+        self.delete_shortcuts = []
+        for key in (QtGui.QKeySequence.StandardKey.Delete, QtGui.QKeySequence("Backspace")):
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(key), self.trace)
+            shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(self.remove_selected)
+            self.delete_shortcuts.append(shortcut)
+        self.selected = None
         top = QtWidgets.QWidget()
         top_layout = QtWidgets.QVBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
@@ -465,6 +484,7 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         self._version += 1
+        self.selected = None
         self._set_preview(*self._load_stored())
         self._show_recording()
         self._schedule_status()
@@ -500,19 +520,26 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.trace.link_x(self.preview)
 
     def draw_marks(self) -> None:
-        """Draw the rejected intervals, the start that the config rejects,
-        the reference window and the fixed steps on the trace."""
+        """Draw the rejected intervals with their marks, the start that the
+        config rejects, the reference window and the selected interval on
+        the trace."""
         editor = self.editor
         if editor is None or not self.trace.plots:
             return
         marks = editor.marks
-        self.trace.set_marks("Rejected", marks.rejected)
+        kinds = marks.kinds()
+        # the selection follows its interval as it is marked, merged or undone
+        if self.selected is not None and self.selected not in kinds:
+            self.selected = self._interval_at(sum(self.selected) / 2)
+        self.trace.set_selection(self.selected)
+        self.trace.set_marks("Rejected", [iv for iv, kind in kinds.items() if kind is None])
+        self.trace.set_marks("Instrument", [iv for iv, kind in kinds.items() if kind == "instrument"])
+        self.trace.set_marks("Keep", [iv for iv, kind in kinds.items() if kind == "keep"])
         start = editor.start_interval()
         self.trace.set_marks("Start", [] if start is None else [(start.begin, start.end)])
         self.trace.set_marks(
             "Window", [] if marks.reference_window is None else [marks.reference_window]
         )
-        self.trace.set_marks("Steps", editor.fixed_steps())
 
     def _show_settings(self) -> None:
         editor = self.editor
@@ -565,12 +592,47 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self._schedule_status()
 
     def box_select(self, start: float, end: float) -> bool:
-        """A Shift + drag on the trace from ``start`` to ``end`` s."""
-        return self._edit("box_select", start, end, self.mode)
+        """A Shift + drag on the trace from ``start`` to ``end`` s. In
+        Reject mode the interval that holds it is then selected."""
+        changed = self._edit("box_select", start, end, self.mode)
+        if self.mode is Mode.REJECT and self.editor is not None:
+            self.selected = self._interval_at((float(start) + float(end)) / 2)
+            self.trace.set_selection(self.selected)
+        return changed
 
     def double_tap(self, time: float) -> bool:
         """A double click on the trace at ``time`` s."""
         return self._edit("double_tap", time, self.mode)
+
+    def _interval_at(self, time: float):
+        """``(start, end)`` of the rejected interval that holds ``time`` s, or None."""
+        editor = self.editor
+        if editor is None:
+            return None
+        held = [iv for iv in editor.marks.kinds() if iv[0] <= time <= iv[1]]
+        return held[0] if held else None
+
+    def click(self, time: float) -> None:
+        """A click on the trace at ``time`` s: it selects the rejected
+        interval under it, or nothing."""
+        self.selected = self._interval_at(float(time))
+        self.trace.set_selection(self.selected)
+
+    def mark_selected(self, kind) -> bool:
+        """Mark the step of the selected interval: ``"instrument"``,
+        ``"keep"``, or None for no mark (the kind of the config)."""
+        if self.selected is None:
+            return False
+        return self._edit("mark", sum(self.selected) / 2, kind)
+
+    def remove_selected(self) -> bool:
+        """Remove the selected interval: its stretch is kept again."""
+        if self.selected is None:
+            return False
+        time, self.selected = sum(self.selected) / 2, None
+        removed = self._edit("remove_rejection", time)
+        self.trace.set_selection(None)
+        return removed
 
     def undo(self) -> bool:
         return self._edit("undo")
@@ -583,9 +645,6 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             self._edit("clear_reference_window")
         else:
             self._edit("set_reference_window", *window)
-
-    def _steps_typed(self, steps) -> None:
-        self._edit("set_fixed_steps", steps)
 
     def _start_typed(self, start_s) -> None:
         editor = self.editor
@@ -822,6 +881,9 @@ class PreprocessWindow(QtWidgets.QMainWindow):
                     )
                     self.preview.set_marks(
                         "Gap_steps", [t for m in marks for t in m["gap_steps"]], [row]
+                    )
+                    self.preview.set_marks(
+                        "Large_steps", [t for m in marks for t in m["large_steps"]], [row]
                     )
         self.preview.set_fit_y(self.fit_y.isChecked())
         self.trace.link_x(self.preview)

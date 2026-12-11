@@ -145,7 +145,7 @@ class StatusTests(_TempRoot):
     def test_the_table_of_the_recordings(self):
         dataset = _project(self.root, (REC, REC2), rejections=None)
         dataset.save_rejections(REC, IntervalTree.from_tuples([(5.0, 8.0), (50.0, 53.0)]))
-        dataset.update_overrides(REC2, {"joint": {"fixed_steps": [10.0]}, "downsample_factor": 2})
+        dataset.update_overrides(REC2, {"joint": {"gap_step_kind": "keep"}, "downsample_factor": 2})
         self.assertIs(dataset.preprocess(REC, "d"), PreprocessStatus.WRITTEN)
         session = ProjectSession(self.root)
         table = session.status()
@@ -154,7 +154,7 @@ class StatusTests(_TempRoot):
         self.assertEqual(list(table.index), [astuple(REC), astuple(REC2)])
         self.assertEqual(list(table["rejections"]), [True, False])
         self.assertEqual(list(table["n_rejected"]), [2, 0])
-        self.assertEqual(list(table["settings"]), [(), ("downsample_factor", "joint.fixed_steps")])
+        self.assertEqual(list(table["settings"]), [(), ("downsample_factor", "joint.gap_step_kind")])
         self.assertEqual(list(table["problem"]), ["", ""])
         # without a derivative nothing is stored
         self.assertEqual(list(table["stored"]), [False, False])
@@ -252,13 +252,12 @@ class EditorTests(_TempRoot):
 
     def _on_disk(self):
         """The marks as the files hold them."""
-        joint = self.dataset.load_overrides(REC).get("joint", {})
-        window = joint.get("reference_window")
-        steps = joint.get("fixed_steps")
+        window = self.dataset.load_overrides(REC).get("joint", {}).get("reference_window")
+        rows = sorted(self.dataset.load_rejections(REC))
         return Marks(
-            rejected=tuple(sorted((i.begin, i.end) for i in self.dataset.load_rejections(REC))),
+            rejected=tuple((i.begin, i.end) for i in rows),
+            marked=tuple((i.begin, i.end, i.data) for i in rows if i.data is not None),
             reference_window=None if window is None else tuple(window),
-            fixed_steps=None if steps is None else tuple(steps),
         )
 
     def test_the_gestures_in_each_mode(self):
@@ -270,50 +269,94 @@ class EditorTests(_TempRoot):
         self.assertFalse(editor.box_select(11.0, 12.0))
         self.assertFalse(editor.box_select(30.0, 30.0))
         self.assertTrue(editor.box_select(170.0, 150.0, Mode.REFERENCE_WINDOW))
-        self.assertTrue(editor.box_select(250.0, 252.0, "fixed step"))
-        self.assertTrue(editor.box_select(301.0, 300.0, Mode.FIXED_STEP))
-        self.assertFalse(editor.box_select(250.0, 260.0, Mode.FIXED_STEP))
+        # a box in a step mode rejects its stretch, marked with the kind of
+        # the mode, which wins over the marks of what it merges with; a
+        # plain box keeps them
+        self.assertTrue(editor.box_select(250.0, 252.0, "instrument step"))
+        self.assertTrue(editor.box_select(301.0, 300.0, Mode.KEEP_STEP))
+        self.assertTrue(editor.box_select(251.0, 255.0, Mode.KEEP_STEP))
+        self.assertTrue(editor.box_select(254.0, 258.0))
+        self.assertFalse(editor.box_select(300.2, 300.8, Mode.KEEP_STEP))
         self.assertEqual(
             editor.marks,
-            Marks(((10.0, 20.0), (50.0, 60.0)), (150.0, 170.0), (250.0, 300.0)),
+            Marks(
+                rejected=((10.0, 20.0), (50.0, 60.0), (250.0, 258.0), (300.0, 301.0)),
+                marked=((250.0, 258.0, "keep"), (300.0, 301.0, "keep")),
+                reference_window=(150.0, 170.0),
+            ),
         )
         self.assertEqual(self._on_disk(), editor.marks)
-        # a double tap keeps the interval under it, or removes the step
-        # nearest to it; in the reference window mode it does nothing
+        # a double tap removes the interval under it, or in a step mode
+        # marks it with that kind or takes that mark off; in the reference
+        # window mode it does nothing
         self.assertTrue(editor.double_tap(15.0))
         self.assertFalse(editor.double_tap(30.0, Mode.REJECT))
-        self.assertTrue(editor.double_tap(290.0, Mode.FIXED_STEP))
+        self.assertTrue(editor.double_tap(255.0, Mode.INSTRUMENT_STEP))
+        self.assertTrue(editor.double_tap(300.5, Mode.KEEP_STEP))
+        self.assertTrue(editor.double_tap(55.0, Mode.KEEP_STEP))
+        self.assertFalse(editor.double_tap(100.0, Mode.KEEP_STEP))
         self.assertFalse(editor.double_tap(160.0, Mode.REFERENCE_WINDOW))
-        self.assertEqual(editor.marks, Marks(((50.0, 60.0),), (150.0, 170.0), (250.0,)))
+        self.assertEqual(
+            editor.marks,
+            Marks(
+                rejected=((50.0, 60.0), (250.0, 258.0), (300.0, 301.0)),
+                marked=((50.0, 60.0, "keep"), (250.0, 258.0, "instrument")),
+                reference_window=(150.0, 170.0),
+            ),
+        )
         self.assertEqual(self._on_disk(), editor.marks)
+        # marks set by name
+        self.assertTrue(editor.mark(300.0, "instrument"))
+        self.assertFalse(editor.mark(300.0, "instrument"))
+        self.assertTrue(editor.mark(55.0, None))
+        self.assertFalse(editor.mark(100.0, "keep"))
+        self.assertEqual(editor.marks.marked, ((250.0, 258.0, "instrument"), (300.0, 301.0, "instrument")))
         with self.assertRaises(ValueError):
             editor.box_select(1.0, 2.0, "sideways")
+        with self.assertRaises(ValueError):
+            editor.reject(1.0, 2.0, "tonic")
+        with self.assertRaises(ValueError):
+            editor.mark(300.0, "tonic")
+        self.assertEqual(self._on_disk(), editor.marks)
+
+    def test_marks_stay_when_intervals_merge(self):
+        editor = self.editor
+        self.assertTrue(editor.mark(51.0, "keep"))
+        # merged with a plain interval, the mark stays; with a marked one,
+        # instrument wins
+        self.assertTrue(editor.reject(52.0, 70.0))
+        self.assertEqual(editor.marks.marked, ((50.0, 70.0, "keep"),))
+        self.assertTrue(editor.reject(80.0, 90.0, "instrument"))
+        self.assertTrue(editor.reject(65.0, 85.0))
+        self.assertEqual(editor.marks.marked, ((50.0, 90.0, "instrument"),))
+        # and so in the file, in its column step
+        text = self.dataset.rejections_path(REC).read_text()
+        self.assertEqual(text, "start_time,end_time,step\n50.0,90.0,instrument\n")
+
+    def test_unmarked_intervals_take_the_kind_of_the_config(self):
+        editor = self.editor
+        self.assertEqual(editor.step_kind(), "instrument")
+        self.dataset.update_overrides(REC, {"joint": {"gap_step_kind": "keep"}})
+        self.assertEqual(editor.step_kind(), "keep")
+        # when the settings of the recording do not load, that of the project
+        self.dataset.overrides_path(REC).write_text('{"joint": {"step": 1}}')
+        self.assertEqual(editor.step_kind(), "instrument")
 
     def test_settings_that_are_emptied_are_removed(self):
         editor = self.editor
         self.dataset.save_overrides(REC, {"downsample_factor": 1, "joint": {"n_starts": 2}})
         editor = ProjectSession(self.root).open(REC)
         editor.set_reference_window(10.0, 20.0)
-        editor.set_fixed_steps([30.0, 5.0])
         self.assertEqual(
             self.dataset.load_overrides(REC),
-            {"downsample_factor": 1,
-             "joint": {"n_starts": 2, "reference_window": [10.0, 20.0], "fixed_steps": [5.0, 30.0]}},
+            {"downsample_factor": 1, "joint": {"n_starts": 2, "reference_window": [10.0, 20.0]}},
         )
+        # None takes the window of the project: the key goes
         editor.clear_reference_window()
-        # no fixed steps for this recording is [], kept in the file
-        editor.set_fixed_steps([])
-        self.assertEqual(
-            self.dataset.load_overrides(REC),
-            {"downsample_factor": 1, "joint": {"n_starts": 2, "fixed_steps": []}},
-        )
-        self.assertEqual(editor.marks.fixed_steps, ())
-        # None takes those of the project: the key goes
-        editor.set_fixed_steps(None)
         self.assertEqual(
             self.dataset.load_overrides(REC), {"downsample_factor": 1, "joint": {"n_starts": 2}}
         )
-        self.assertIsNone(editor.marks.fixed_steps)
+        self.assertIsNone(editor.marks.reference_window)
         # with nothing else in it, the file goes
         editor.update_settings(remove=["downsample_factor", "joint"])
         editor.set_reference_window(1.0, 2.0)
@@ -321,32 +364,6 @@ class EditorTests(_TempRoot):
         editor.clear_reference_window()
         self.assertFalse(self.dataset.overrides_path(REC).exists())
         self.assertEqual(editor.settings, {})
-
-    def test_fixed_steps_of_the_project_until_the_recording_has_its_own(self):
-        config = {**SEQUENTIAL, "joint": {"fixed_steps": [400.0, 100.0]}}
-        (Path(self.root) / "etc" / "preprocess.json").write_text(json.dumps(config))
-        editor = ProjectSession(self.root).open(REC)
-        self.assertIsNone(editor.marks.fixed_steps)
-        self.assertEqual(editor.project_fixed_steps(), (100.0, 400.0))
-        self.assertEqual(editor.fixed_steps(), (100.0, 400.0))
-        # a step added or removed starts from those the recording takes
-        self.assertTrue(editor.add_fixed_step(250.0))
-        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": [100.0, 250.0, 400.0]}})
-        self.assertFalse(editor.add_fixed_step(250.0))
-        self.assertTrue(editor.set_fixed_steps(None))
-        self.assertTrue(editor.remove_fixed_step_near(90.0))
-        self.assertEqual(editor.marks.fixed_steps, (400.0,))
-        self.assertTrue(editor.remove_fixed_step_near(0.0))
-        self.assertEqual(self.dataset.load_overrides(REC), {"joint": {"fixed_steps": []}})
-        self.assertEqual(editor.fixed_steps(), ())
-        self.assertEqual(editor.config().joint.fixed_steps, ())
-        self.assertFalse(editor.remove_fixed_step_near(0.0))
-        # undoing the two removals gives the recording the steps of the project again
-        self.assertTrue(editor.undo())
-        self.assertEqual(editor.marks.fixed_steps, (400.0,))
-        self.assertTrue(editor.undo())
-        self.assertIsNone(editor.marks.fixed_steps)
-        self.assertFalse(self.dataset.overrides_path(REC).exists())
 
     def test_undo_and_redo(self):
         editor = self.editor
@@ -356,8 +373,9 @@ class EditorTests(_TempRoot):
         for edit in (
             lambda: editor.reject(10.0, 20.0),
             lambda: editor.set_reference_window(150.0, 170.0),
-            lambda: editor.add_fixed_step(250.0),
-            lambda: editor.keep(51.0),
+            lambda: editor.reject(250.0, 252.0, "instrument"),
+            lambda: editor.mark(15.0, "keep"),
+            lambda: editor.remove_rejection(51.0),
             lambda: editor.clear_rejections(),
         ):
             self.assertTrue(edit())
@@ -378,7 +396,11 @@ class EditorTests(_TempRoot):
         editor.reject(200.0, 210.0)
         self.assertFalse(editor.can_redo)
         self.assertEqual(
-            self._on_disk(), Marks(((10.0, 20.0), (50.0, 53.0), (200.0, 210.0)), (150.0, 170.0))
+            self._on_disk(),
+            Marks(
+                rejected=((10.0, 20.0), (50.0, 53.0), (200.0, 210.0)),
+                reference_window=(150.0, 170.0),
+            ),
         )
 
     def test_a_settings_file_that_does_not_load(self):
@@ -413,8 +435,8 @@ class EditorTests(_TempRoot):
         self.assertEqual(len(editor.raw.data), 3000)
         # not an edit of the marks
         self.assertFalse(editor.can_undo)
-        # the settings of the joint fit are, also through update_settings
-        editor.update_settings({"joint": {"fixed_steps": [12.0]}})
+        # the reference window is, also through update_settings
+        editor.update_settings({"joint": {"reference_window": [12.0, 20.0]}})
         self.assertTrue(editor.undo())
         self.assertEqual(self.dataset.load_overrides(REC), {"downsample_factor": 2})
 
@@ -1408,6 +1430,7 @@ class PanelsTests(_TempRoot):
                     "transitions": [{"start": 50.0, "end": 52.0}],
                     "gap_steps": [{"time": 70.0}],
                     "instrument_steps": [{"time": 90.0}, {"time": 95.0}],
+                    "large_steps": [95.0],
                 },
             },
         }
@@ -1418,11 +1441,13 @@ class PanelsTests(_TempRoot):
                 "transitions": [(50.0, 52.0)],
                 "gap_steps": [70.0],
                 "instrument_steps": [90.0, 95.0],
+                "large_steps": [95.0],
             },
         )
         self.assertEqual(
             panels.joint_marks({"method": "joint", "diagnostics": {}}),
-            {"reference": None, "transitions": [], "gap_steps": [], "instrument_steps": []},
+            {"reference": None, "transitions": [], "gap_steps": [], "instrument_steps": [],
+             "large_steps": []},
         )
         self.assertEqual(set(panels.MARK_STYLES), set(panels.TRACE_MARKS + panels.FIT_MARKS))
 
@@ -1566,9 +1591,9 @@ class LayerTests(unittest.TestCase):
             editor = session.open(REC)
             editor.box_select(20.0, 10.0)
             editor.box_select(150.0, 170.0, Mode.REFERENCE_WINDOW)
-            editor.box_select(250.0, 252.0, Mode.FIXED_STEP)
-            editor.box_select(280.0, 281.0, Mode.FIXED_STEP)
-            editor.double_tap(279.0, Mode.FIXED_STEP)
+            editor.box_select(250.0, 252.0, Mode.INSTRUMENT_STEP)
+            editor.box_select(280.0, 281.0, Mode.KEEP_STEP)
+            editor.double_tap(280.5, Mode.KEEP_STEP)
             editor.double_tap(15.0)
             editor.undo()
             editor.box_select(30.0, 40.0)
@@ -1587,10 +1612,10 @@ class LayerTests(unittest.TestCase):
                 tree = dataset.load_rejections(REC)
                 tree.add(Interval(10.0, 20.0))
                 tree.add(Interval(30.0, 40.0))
+                tree.add(Interval(250.0, 252.0, "instrument"))
+                tree.add(Interval(280.0, 281.0))
                 dataset.save_rejections(REC, tree)
-                dataset.update_overrides(
-                    REC, {"joint": {"reference_window": [150.0, 170.0], "fixed_steps": [250.0]}}
-                )
+                dataset.update_overrides(REC, {"joint": {"reference_window": [150.0, 170.0]}})
                 dataset.update_overrides(REC, {"downsample_factor": 2})
                 for rec in dataset.recordings():
                     dataset.preprocess(rec, "d")

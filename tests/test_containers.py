@@ -400,7 +400,7 @@ class LineEndTests(unittest.TestCase):
                 {"downsample_factor": 1, "normalisation": {"isosbestic": "sequential"}}
             ))
             dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0), (90.0, 91.5)]))
-            dataset.save_overrides(REC, {"joint": {"fixed_steps": [20.0]}})
+            dataset.save_overrides(REC, {"joint": {"gap_step_kind": "keep"}})
             self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.WRITTEN)
             self.assertLF(dataset.config_path())
             self.assertLF(dataset.rejections_path(REC), lines=3)

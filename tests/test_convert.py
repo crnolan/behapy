@@ -15,6 +15,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
+
+from intervaltree import Interval
 
 import behapy
 from behapy import convert
@@ -122,6 +125,7 @@ NEW_CONFIG = {
     "joint": {"n_starts": 8},
 }
 SETTINGS_STEM = "derivatives/preprocess/sub-1/ses-a/sub-1_ses-a_task-t_run-1_label-L"
+SETTINGS_REJECTIONS = SETTINGS_STEM + "_rejected-intervals.csv"
 
 
 def _checksums(root):
@@ -880,13 +884,14 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertEqual(_checksums(root), before)
             self.assertIn("Dry run: no file was written.", text)
-            self.assertIn("files that --apply would write: 2", text)
+            self.assertIn("files that --apply would write: 3", text)
             status, text = _run(root, "--apply")
             self.assertEqual(status, 0)
             after = _checksums(root)
-            self.assertIn("files written: 2", text)
+            self.assertIn("files written: 3", text)
             # the config and its copy; the new settings file, and the old
-            # one under its new name; nothing else
+            # one under its new name; the rejections file, which takes the
+            # fixed step of the old one, and its copy; nothing else
             old, new = SETTINGS_STEM + "_joint-settings.json", SETTINGS_STEM + "_preprocess.json"
             self.assertEqual(
                 {name for name in set(before) | set(after) if before.get(name) != after.get(name)},
@@ -896,14 +901,18 @@ class ProjectTests(unittest.TestCase):
                     old,
                     old + ".before-convert",
                     new,
+                    SETTINGS_REJECTIONS,
+                    SETTINGS_REJECTIONS + ".before-convert",
                 },
             )
             self.assertEqual(after["etc/preprocess.json.before-convert"], before["etc/preprocess.json"])
             self.assertEqual(after[old + ".before-convert"], before[old])
+            self.assertEqual(after[SETTINGS_REJECTIONS + ".before-convert"], before[SETTINGS_REJECTIONS])
             self.assertNotIn(old, after)
             self.assertEqual(json.loads((root / "etc/preprocess.json").read_text()), NEW_CONFIG)
+            self.assertEqual(json.loads((root / new).read_text()), {})
             self.assertEqual(
-                json.loads((root / new).read_text()), {"joint": {"fixed_steps": [1.0]}}
+                (root / SETTINGS_REJECTIONS).read_text(), "start_time,end_time,step\n0.0,2.0,instrument\n"
             )
             # a second run changes nothing
             for argv in ((root, "--apply"), (root,)):
@@ -1384,29 +1393,43 @@ class ConfigConversionTests(unittest.TestCase):
         self.assertEqual(convert.convert_config([1])[0], [1])
         self.assertTrue(convert.convert_config([1])[2])
 
-    def test_a_null_for_fixed_steps_becomes_an_empty_list(self):
-        # an earlier version took null for no fixed steps; this one does
-        # not load it (decision 27, point 1)
+    def test_fixed_steps_leave_the_config(self):
+        # fixed steps are no longer a setting: their times become rejected
+        # intervals marked "instrument" (convert_project), and the config
+        # loses them, whatever they held
         from behapy.config import PreprocessConfig
 
-        stored = {"joint": {"fixed_steps": None, "n_starts": 4}}
-        with self.assertRaisesRegex(ValueError, "joint.fixed_steps"):
-            PreprocessConfig.from_dict(stored)
-        config, notes, problems = convert.convert_config(stored)
-        self.assertEqual(config, {"joint": {"fixed_steps": [], "n_starts": 4}})
-        self.assertEqual(problems, [])
-        self.assertEqual(len(notes), 1)
-        self.assertIn("'joint.fixed_steps' was null, which is now []", notes[0])
-        self.assertEqual(PreprocessConfig.from_dict(config).joint.fixed_steps, ())
-        # the dict that was given is not changed; a second run changes nothing
-        self.assertIsNone(stored["joint"]["fixed_steps"])
-        self.assertEqual(convert.convert_config(config), (config, [], []))
+        for held, note in (
+            ([300.0, 1200], "moved: 'joint.fixed_steps' held [300.0, 1200]"),
+            ([], "dropped: 'joint.fixed_steps', which held []"),
+            (None, "dropped: 'joint.fixed_steps', which held null"),
+        ):
+            with self.subTest(held=held):
+                stored = {"joint": {"fixed_steps": held, "n_starts": 4}}
+                with self.assertRaisesRegex(ValueError, "joint.fixed_steps.*behapy convert"):
+                    PreprocessConfig.from_dict(stored)
+                config, notes, problems = convert.convert_config(stored)
+                self.assertEqual(config, {"joint": {"n_starts": 4}})
+                self.assertEqual(problems, [])
+                self.assertEqual(len(notes), 1)
+                self.assertIn(note, notes[0])
+                self.assertEqual(PreprocessConfig.from_dict(config).joint.n_starts, 4)
+                # the dict that was given is not changed; a second run changes nothing
+                self.assertEqual(stored["joint"]["fixed_steps"], held)
+                self.assertEqual(convert.convert_config(config), (config, [], []))
         # with removed keys in the same section
         config, notes, _ = convert.convert_config(
             {"joint": {"window_length": 60, "fixed_steps": None}}
         )
-        self.assertEqual(config, {"joint": {"fixed_steps": []}})
+        self.assertEqual(config, {"joint": {}})
         self.assertEqual(len(notes), 2)
+        # what is no list of times is left, and the config does not load
+        for held in ("300", [300.0, "x"], [True], [float("nan")]):
+            with self.subTest(held=held):
+                config, notes, problems = convert.convert_config({"joint": {"fixed_steps": held}})
+                self.assertEqual(config, {"joint": {"fixed_steps": held}})
+                self.assertEqual(len(problems), 1)
+                self.assertIn("which is not a list of times", problems[0])
         # null elsewhere is left to the loading: reference_window takes it
         self.assertEqual(
             convert.convert_config({"joint": {"reference_window": None}})[1], []
@@ -1469,7 +1492,7 @@ class ConfigConversionTests(unittest.TestCase):
             self.assertIn("cannot be read as JSON", text)
             self.assertEqual(
                 {n for n in before if before[n] != _checksums(root).get(n)},
-                {SETTINGS_STEM + "_joint-settings.json"},
+                {SETTINGS_STEM + "_joint-settings.json", SETTINGS_REJECTIONS},
             )
 
 
@@ -1488,8 +1511,14 @@ class SettingsConversionTests(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertEqual(
                 json.loads((root / self.NEW).read_text()),
-                {"joint": {"reference_window": [300, 900], "fixed_steps": [1.0, 2.5]}},
+                {"joint": {"reference_window": [300, 900]}},
             )
+            # the fixed steps are rejected intervals marked "instrument"
+            self.assertEqual(
+                (root / SETTINGS_REJECTIONS).read_text(),
+                "start_time,end_time,step\n0.0,2.0,instrument\n1.5,3.5,instrument\n",
+            )
+            self.assertIn("moved: 'fixed_steps' held [1.0, 2.5]", text)
             # the old file is kept under its new name, and the key that
             # the old code ignored is dropped and listed
             self.assertFalse((root / self.OLD).exists())
@@ -1503,10 +1532,14 @@ class SettingsConversionTests(unittest.TestCase):
             self.assertEqual(dataset.overrides_path(rec), root / self.NEW)
             self.assertEqual(
                 dataset.load_overrides(rec),
-                {"joint": {"reference_window": [300.0, 900.0], "fixed_steps": [1.0, 2.5]}},
+                {"joint": {"reference_window": [300.0, 900.0]}},
+            )
+            self.assertEqual(
+                sorted(dataset.load_rejections(rec)),
+                [Interval(0.0, 2.0, "instrument"), Interval(1.5, 3.5, "instrument")],
             )
 
-    def test_a_null_for_fixed_steps_becomes_an_empty_list(self):
+    def test_no_fixed_steps_are_dropped(self):
         from behapy.dataset import Dataset, RecordingId
 
         with tempfile.TemporaryDirectory() as root:
@@ -1516,15 +1549,15 @@ class SettingsConversionTests(unittest.TestCase):
             status, text = _run(root, "--apply")
             self.assertEqual(status, 0)
             self.assertEqual(
-                json.loads((root / self.NEW).read_text()),
-                {"joint": {"reference_window": None, "fixed_steps": []}},
+                json.loads((root / self.NEW).read_text()), {"joint": {"reference_window": None}}
             )
-            self.assertIn("'fixed_steps' was null, which is now []", text)
+            self.assertIn("dropped: 'fixed_steps', which held null", text)
             rec = RecordingId("1", "a", "t", "1", "L")
             self.assertEqual(
-                Dataset(root).load_overrides(rec),
-                {"joint": {"reference_window": None, "fixed_steps": []}},
+                Dataset(root).load_overrides(rec), {"joint": {"reference_window": None}}
             )
+            # the rejections file is left
+            self.assertEqual((root / SETTINGS_REJECTIONS).read_text(), "start_time,end_time\n")
             # a second run changes nothing
             before = _checksums(root)
             self.assertEqual(_run(root, "--apply")[0], 0)
@@ -1564,6 +1597,132 @@ class SettingsConversionTests(unittest.TestCase):
             text = _run(root)[1]
             self.assertIn("No settings file of an earlier version", text)
             self.assertIn("files that --apply would write: 1", text)
+
+
+class FixedStepTests(unittest.TestCase):
+    """Fixed steps of the joint fit become rejected intervals marked "instrument"."""
+
+    STEM = "sub-{0}_ses-a_task-t_run-1_label-L"
+    PRE = "derivatives/preprocess/sub-{0}/ses-a/" + STEM
+
+    def _project(self, root):
+        """Three recordings: the first with rejections, the second with
+        rejections and fixed steps of its own in a settings file of an
+        earlier version, the third with fixed steps of its own in a
+        settings file of this version and no rejections; the project has
+        fixed steps at 600 and 1500 s."""
+        root = Path(root)
+        files = {
+            "etc/preprocess.json": json.dumps({"joint": {"fixed_steps": [600.0, 1500], "n_starts": 4}}),
+            self.PRE.format(1) + "_rejected-intervals.csv": "start_time,end_time\n590.0,610.0\n100.0,120.5\n",
+            self.PRE.format(2) + "_rejected-intervals.csv": "start_time,end_time\n",
+            self.PRE.format(2) + "_joint-settings.json": '{"reference_window": [300, 900], "fixed_steps": [42.0]}',
+            self.PRE.format(3) + "_preprocess.json": '{"joint": {"fixed_steps": [7.5], "n_starts": 2}}',
+        }
+        for sub in (1, 2, 3, 4):
+            files[f"rawdata/sub-{sub}/ses-a/fp/{self.STEM.format(sub)}_channel-iso.npy"] = "raw"
+        for name, text in files.items():
+            fn = root / name
+            fn.parent.mkdir(parents=True, exist_ok=True)
+            fn.write_text(text)
+        return root
+
+    def test_the_times_of_a_recording_or_of_the_project_are_rejected(self):
+        from behapy.dataset import Dataset, RecordingId
+
+        with tempfile.TemporaryDirectory() as root:
+            root = self._project(root)
+            status, text = _run(root, "--apply")
+            self.assertEqual(status, 0)
+            dataset = Dataset(root)
+            rec = [RecordingId(str(sub), "a", "t", "1", "L") for sub in (1, 2, 3)]
+            # the project's: the interval that holds 600 s is marked, and
+            # 1500 s gets an interval of its own
+            self.assertEqual(
+                sorted(dataset.load_rejections(rec[0])),
+                [Interval(100.0, 120.5), Interval(590.0, 610.0, "instrument"),
+                 Interval(1499.0, 1501.0, "instrument")],
+            )
+            self.assertEqual(
+                (root / (self.PRE.format(1) + "_rejected-intervals.csv")).read_text(),
+                "start_time,end_time,step\n100.0,120.5,\n590.0,610.0,instrument\n"
+                "1499.0,1501.0,instrument\n",
+            )
+            # its own replace those of the project
+            self.assertEqual(
+                sorted(dataset.load_rejections(rec[1])), [Interval(41.0, 43.0, "instrument")]
+            )
+            self.assertEqual(dataset.load_overrides(rec[1]), {"joint": {"reference_window": [300.0, 900.0]}})
+            # a settings file of this version is rewritten without them
+            self.assertEqual(dataset.load_overrides(rec[2]), {"joint": {"n_starts": 2}})
+            self.assertEqual(
+                (root / (self.PRE.format(3) + "_preprocess.json.before-convert")).read_text(),
+                '{"joint": {"fixed_steps": [7.5], "n_starts": 2}}',
+            )
+            self.assertEqual(dataset.load_config().joint.n_starts, 4)
+            # what has no rejections file is in the report
+            self.assertIn("reject 6.5 to 8.5 s and mark each interval 'instrument'", text)
+            self.assertIn(
+                "1 raw recording(s) have no rejections file, so the fixed steps of the "
+                "project are not moved for them", text,
+            )
+            self.assertIn("reject 599.0 to 601.0 s, 1499.0 to 1501.0 s", text)
+            self.assertIn("files written: 5", text)
+            # a second run changes nothing
+            before = _checksums(root)
+            self.assertIn("files written: 0", _run(root, "--apply")[1])
+            self.assertEqual(_checksums(root), before)
+
+    def test_a_run_that_stops_halfway_ends_as_one_that_does_not(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = self._project(root)
+            self.assertEqual(_run(root, "--apply")[0], 0)
+            whole = _checksums(root)
+        rewrite = convert.rewrite_file
+        # it stops before the config, or before the settings of the third
+        # recording, after the settings of the earlier version
+        for stop in ("preprocess.json", self.STEM.format(3) + "_preprocess.json"):
+            def stopping(path, text):
+                if Path(path).name == stop:
+                    raise RuntimeError("stopped")
+                return rewrite(path, text)
+
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as root:
+                root = self._project(root)
+                with mock.patch.object(convert, "rewrite_file", stopping):
+                    with self.assertRaisesRegex(RuntimeError, "stopped"):
+                        _run(root, "--apply")
+                text = _run(root, "--apply")[1]
+                self.assertEqual(_checksums(root), whole)
+                self.assertNotIn("added:", text)
+                self.assertNotIn("marked:", text)
+
+    def test_a_rejections_file_that_cannot_be_read_is_left(self):
+        for content in ("a,b\n1,2\n", "start_time,end_time\n1.0,x\n"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as root:
+                root = self._project(root)
+                fn = root / (self.PRE.format(1) + "_rejected-intervals.csv")
+                fn.write_text(content)
+                status, text = _run(root, "--apply")
+                self.assertEqual(status, 0)
+                self.assertEqual(fn.read_text(), content)
+                self.assertIn(
+                    "the fixed steps of the project are not moved: reject 599.0 to 601.0 s, "
+                    "1499.0 to 1501.0 s and mark each interval 'instrument' by hand", text,
+                )
+                self.assertIn("files with something that is not converted: 1", text)
+
+    def test_a_kept_interval_that_holds_a_fixed_step_becomes_instrument(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = self._project(root)
+            fn = root / (self.PRE.format(1) + "_rejected-intervals.csv")
+            fn.write_text("start_time,end_time,step\n590.0,610.0,keep\n")
+            text = _run(root, "--apply")[1]
+            self.assertEqual(
+                fn.read_text(),
+                "start_time,end_time,step\n590.0,610.0,instrument\n1499.0,1501.0,instrument\n",
+            )
+            self.assertIn("its step is now 'instrument' (it was 'keep')", text)
 
 
 class ImportTests(unittest.TestCase):

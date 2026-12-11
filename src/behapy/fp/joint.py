@@ -12,7 +12,7 @@ from .control import (
     CONTROL_MAX_COEFFICIENT,
     fit_control_ranges,
 )
-from .steps import MIN_STEP, N_STARTS
+from .steps import GAP_STEP_KINDS, MIN_STEP, N_STARTS
 
 
 logger = logging.getLogger(__name__)
@@ -45,10 +45,16 @@ class JointFit:
             seconds, the step as a fraction of the level.
         n_detected: Number of transitions detected.
         n_edge: Number of those dropped or merged by the edge rule.
-        gap_steps: Times in seconds of the free steps given to rejected
-            intervals.
-        instrument_steps: Times in seconds of the fixed steps given by
-            the caller.
+        gap_steps: Times in seconds of the steps given to rejected
+            intervals that stay in dF/F (of the kind ``"keep"``).
+        instrument_steps: Times in seconds of the instrument steps: the
+            steps given to rejected intervals of the kind
+            ``"instrument"``, and to marked intervals where nothing is
+            rejected. Both baselines step there.
+        large_steps: The instrument steps that take more than
+            ``behapy.fp.steps.LARGE_STEP`` of the level out of dF/F,
+            ``(time, step)``: time in s, the step of the sensor relative
+            to the control as a fraction.
         reference: The zero level: ``rule``, ``start``, ``end``,
             ``kept_s``, ``short``, ``fallback``, ``c_ref`` and others
             (see ``behapy.fp.steps.reference_level``).
@@ -69,6 +75,7 @@ class JointFit:
     n_edge: int
     gap_steps: list
     instrument_steps: list
+    large_steps: list
     reference: dict
     control_ranges: dict
     diagnostics: dict
@@ -125,7 +132,7 @@ def joint_fit_arrays(
     Fb: np.ndarray,
     fs: float,
     *,
-    fixed_steps: Iterable[float] = (),
+    interval_steps: Iterable[Tuple[float, float, str]] = (),
     reference_window: Optional[Tuple[float, float]] = None,
     inverted_sensor: bool = False,
     x0: Optional[np.ndarray] = None,
@@ -137,6 +144,7 @@ def joint_fit_arrays(
     control_min_samples: float = CONTROL_MIN_SAMPLES,
     control_max_coefficient: Optional[float] = CONTROL_MAX_COEFFICIENT,
     gap_step_s: Optional[float] = steps.GAP_STEP_S,
+    gap_step_kind: str = GAP_STEP_KINDS[0],
 ) -> JointFit:
     """Step-aware joint fit of a sensor and a control channel.
 
@@ -159,8 +167,12 @@ def joint_fit_arrays(
         Fa: Sensor samples, positive; NaN marks a rejected sample.
         Fb: Control samples, positive; NaN marks a rejected sample.
         fs: Sampling rate in Hz.
-        fixed_steps: Times in seconds of known instrument changes. Both
-            baselines get a free step at each.
+        interval_steps: Rejected intervals whose step is of a kind of
+            their own, ``(start, end, kind)``: times in seconds, and
+            ``"instrument"`` or ``"keep"``. One marked ``"instrument"``
+            gets an instrument step at any length; one that holds no
+            rejected sample is an instrument step at its midpoint (a
+            known change of the instrument where nothing is rejected).
         reference_window: ``(start, end)`` in seconds of the period that
             defines the zero of dF/F. None: the first segment between
             steps with at least 120 s of kept data.
@@ -186,7 +198,12 @@ def joint_fit_arrays(
         control_max_coefficient: Upper limit of the fitted coefficients;
             None for no limit.
         gap_step_s: Rejected intervals of at least this many seconds get
-            a free step. None or 0: none do.
+            a free step. None or 0: none do but those marked
+            ``"instrument"``.
+        gap_step_kind: What the step of a rejected interval that is not
+            marked is: ``"instrument"`` (both baselines step, so dF/F
+            does not) or ``"keep"`` (the step of the sensor relative to
+            the control stays in dF/F, as a real change of level would).
 
     Returns:
         A JointFit.
@@ -195,8 +212,9 @@ def joint_fit_arrays(
         ValueError: If the arrays differ in shape, a channel has no
             valid sample or a zero or negative one, fewer than three
             30 s bins are usable, ``n_starts`` is not a whole number of
-            at least 1, ``min_step`` is negative, or no kept data lie in
-            ``reference_window``.
+            at least 1, ``min_step`` is negative, no kept data lie in
+            ``reference_window``, or a marked interval or
+            ``gap_step_kind`` is not valid.
     """
     t, Fa, Fb = (np.asarray(v, float) for v in (t, Fa, Fb))
     _validate(t, Fa, Fb)
@@ -206,6 +224,7 @@ def joint_fit_arrays(
         )
     if min_step is not None and min_step < 0:
         raise ValueError(f"min_step must be None or at least 0, not {min_step!r}.")
+    interval_steps = steps.check_interval_steps(interval_steps)
     if x0 is None or bounds is None:
         x0_, bounds_ = steps.starting_point(t, Fa, Fb)
         x0 = x0_ if x0 is None else x0
@@ -215,10 +234,11 @@ def joint_fit_arrays(
         Fa,
         Fb,
         fs,
-        fixed_steps=fixed_steps,
+        interval_steps=interval_steps,
         x0=np.asarray(x0, float),
         bounds=np.asarray(bounds, float),
         gap_step_s=gap_step_s,
+        gap_step_kind=gap_step_kind,
         reference_window=reference_window,
         min_step=min_step,
         n_starts=int(n_starts),
@@ -232,6 +252,19 @@ def joint_fit_arrays(
             f"data, less than {steps.MIN_REF_S:.0f} s. dF/F is still set to "
             "average 0 there, but its zero then follows the slow activity of "
             "that period more closely."
+        )
+    large = steps.large_steps(diag)
+    spans = {g["time"]: (g["start"], g["end"]) for g in diag["interval_steps"]}
+    for s, v in large:
+        start, end = spans[s]
+        where = (
+            f"at {s:.1f} s" if start == end else
+            f"at {s:.1f} s (across the rejected interval from {start:.1f} to {end:.1f} s)"
+        )
+        logger.warning(
+            f"The instrument step {where} takes a step of {v:+.1%} of the sensor, relative to "
+            "the control, out of dF/F. If the level really changed there, as after an injection, "
+            "mark that rejected interval 'keep'."
         )
     Pa, Pb = steps.baselines(x, t, diag)
     FbF = Fb / Pb
@@ -263,6 +296,7 @@ def joint_fit_arrays(
         n_edge=int(diag["n_edge"]),
         gap_steps=[float(s) for s in diag["gap_steps"]],
         instrument_steps=[float(s) for s in diag["instrument_steps"]],
+        large_steps=[(float(s), float(v)) for s, v in large],
         reference=reference,
         control_ranges=info,
         diagnostics=diag,
@@ -310,23 +344,34 @@ def _steps_summary(fit: JointFit) -> dict:
             sensor_step[s] = None
         elif sensor_step.get(s, 0.0) is not None:
             sensor_step[s] = sensor_step.get(s, 0.0) + va
+    relative = steps.relative_steps(diag)
+    info = {g["time"]: g for g in diag["interval_steps"]}
 
     def control_in(a, b):
         # the control steps of the fixed steps in a transition: what stays
         # in dF/F is its step relative to them
         return sum(v for s, v in control_step.items() if a - 1e-9 <= s <= b + 1e-9)
 
-    def fixed(times):
-        return [
-            {
+    def fixed(times, instrument):
+        out = []
+        for s in times:
+            step = sensor_step[s] if s in sensor_step else own_step.get(round(s, 9))
+            hb = control_step.get(s)
+            if instrument:
+                rel = relative.get(s)
+            else:
+                rel = _fraction(step - hb) if step is not None and hb is not None else None
+            g = info.get(s, {})
+            out.append({
                 "time": s,
-                "step": _fraction(
-                    sensor_step[s] if s in sensor_step else own_step.get(round(s, 9))
-                ),
-                "control_step": _fraction(control_step.get(s)),
-            }
-            for s in times
-        ]
+                "start": g.get("start", s),
+                "end": g.get("end", s),
+                "marked": bool(g.get("marked", False)),
+                "step": _fraction(step),
+                "control_step": _fraction(hb),
+                "relative_step": rel,
+            })
+        return out
 
     return {
         "transitions": [
@@ -334,8 +379,9 @@ def _steps_summary(fit: JointFit) -> dict:
             for (a, b), h, holds in fitted
             if a < b and not holds
         ],
-        "gap_steps": fixed(diag["gap_steps"]),
-        "instrument_steps": fixed(diag["instrument_steps"]),
+        "gap_steps": fixed(diag["gap_steps"], False),
+        "instrument_steps": fixed(diag["instrument_steps"], True),
+        "large_steps": [s for s, _ in fit.large_steps],
         "pruned": [{"start": a, "end": b, "step": s} for a, b, s in fit.pruned],
         "n_detected": fit.n_detected,
         "n_edge": fit.n_edge,

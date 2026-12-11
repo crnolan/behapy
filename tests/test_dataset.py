@@ -209,7 +209,7 @@ class PathTests(unittest.TestCase):
     def test_the_files_that_are_written_lie_at_these_paths(self):
         with tempfile.TemporaryDirectory() as root:
             dataset = _project(root)
-            dataset.save_overrides(REC, {"joint": {"fixed_steps": [5.0]}})
+            dataset.save_overrides(REC, {"joint": {"gap_step_kind": "keep"}})
             dataset.save_config(dataset.load_config())
             self.assertIs(dataset.preprocess(REC, "dff"), PreprocessStatus.WRITTEN)
             self.assertEqual(
@@ -745,7 +745,7 @@ class PreprocessTests(unittest.TestCase):
             dataset.save_rejections(REC, IntervalTree.from_tuples([(50.0, 53.0), (80.0, 81.0)]))
             self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["rejections"])
             # and the settings of the recording
-            dataset.save_overrides(REC, {"joint": {"fixed_steps": [5.0]}})
+            dataset.save_overrides(REC, {"joint": {"gap_step_kind": "keep"}})
             self.assertEqual(dataset.preprocessed_is_stale(REC, "dff"), ["config", "rejections"])
             # back as they were: up to date again, whatever the times of
             # the files
@@ -944,9 +944,11 @@ class NormaliseTests(unittest.TestCase):
         "detrend": {"downsample_factor": 1, "normalisation": {"isosbestic": "detrend"},
                     "detrend": {"hp_numtaps": 101, "lp_numtaps": 101}},
     }
-    # settings of the recording: its own factor, window and step
+    # settings of the recording: its own factor, window and steps at
+    # rejected intervals
     SETTINGS = {"downsample_factor": 2,
-                "joint": {"reference_window": [100.0, 200.0], "fixed_steps": [250.0]}}
+                "joint": {"reference_window": [100.0, 200.0], "gap_step_s": 2.0,
+                          "gap_step_kind": "keep"}}
 
     def setUp(self):
         logging.disable(logging.WARNING)

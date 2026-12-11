@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 import scipy.signal as sig
+from intervaltree import Interval, IntervalTree
 from scipy.optimize import least_squares
 
 from behapy import fp
@@ -538,8 +539,8 @@ class JointFitTests(unittest.TestCase):
                 "control_min_samples": 50,
                 "control_max_coefficient": 3.0,
                 "reference_window": None,
-                "fixed_steps": [],
                 "gap_step_s": 10.0,
+                "gap_step_kind": "instrument",
                 "min_step": 0.015,
                 "n_starts": 32,
                 "seed": 0,
@@ -617,12 +618,13 @@ class JointFitTests(unittest.TestCase):
         self.assertEqual(
             set(diagnostics["steps"]),
             {
-                "transitions", "gap_steps", "instrument_steps", "pruned",
-                "n_detected", "n_edge",
+                "transitions", "gap_steps", "instrument_steps", "large_steps",
+                "pruned", "n_detected", "n_edge",
             },
         )
         self.assertEqual(diagnostics["steps"]["gap_steps"], [])
         self.assertEqual(diagnostics["steps"]["instrument_steps"], [])
+        self.assertEqual(diagnostics["steps"]["large_steps"], [])
         for key in ("rule", "start", "end", "kept_s", "short", "fallback", "c_ref"):
             self.assertIn(key, diagnostics["reference"])
         self.assertEqual(diagnostics["reference"]["rule"], "first")
@@ -668,15 +670,15 @@ class JointFitTests(unittest.TestCase):
         inside = (d["t"] >= reference["start"]) & (d["t"] <= reference["end"])
         self.assertLess(abs(dff[inside].mean()), 2e-3)
 
-    def test_reference_window_and_fixed_steps(self):
+    def test_reference_window_and_an_instrument_step(self):
         d = _synthetic(seed=16, duration=1800.0, fs=10.0)
         after = d["t"] > 900.0
         d["Fa"] = d["Fa"] * np.where(after, 0.8, 1.0)
         d["Fb"] = d["Fb"] * np.where(after, 0.7, 1.0)
-        cfg = _joint_config(
-            reference_window=[1050.0, 1250.0], fixed_steps=[900.0], n_starts=4
-        )
-        out = fp.normalise(_frame(d), cfg)
+        cfg = _joint_config(reference_window=[1050.0, 1250.0], n_starts=4)
+        # an instrument step where nothing is rejected: a marked interval
+        # of no length
+        out = fp.normalise(_frame(d), cfg, interval_steps=[(900.0, 900.0, "instrument")])
         record = out.fits["sig"]
         diagnostics = record["diagnostics"]
         self.assertEqual(diagnostics["reference"]["rule"], "window")
@@ -689,10 +691,10 @@ class JointFitTests(unittest.TestCase):
         self.assertAlmostEqual(step["step"], -0.2, delta=0.01)
         self.assertAlmostEqual(step["control_step"], -0.3, delta=0.01)
         self.assertEqual(diagnostics["steps"]["transitions"], [])
-        # the two settings are recorded as they were asked for
+        # the window is recorded as it was asked for, and the step as marked
         self.assertEqual(record["settings"]["reference_window"], [1050.0, 1250.0])
-        self.assertEqual(record["settings"]["fixed_steps"], [900.0])
         self.assertEqual(record["settings"], cfg.to_dict()["joint"])
+        self.assertTrue(step["marked"])
         # dF/F averages about 0 over the window
         cols = _columns(out)
         dff = cols["dff"]
@@ -707,14 +709,25 @@ class JointFitTests(unittest.TestCase):
             self.assertAlmostEqual(fit[at] / fit[at - 1], factor, delta=0.01)
         self.assertEqual(json.loads(json.dumps(record)), record)
 
-    def test_rejected_interval_gets_a_gap_step(self):
+    def test_rejected_interval_gets_a_step(self):
         d = _synthetic(seed=17, duration=900.0, fs=10.0)
         gap = (d["t"] >= 400.0) & (d["t"] < 430.0)
         shared = np.where(d["t"] >= 430.0, 0.9, 1.0)
         Fa = np.where(gap, np.nan, d["Fa"] * shared)
         Fb = np.where(gap, np.nan, d["Fb"] * shared)
-        out = fp.normalise(_frame({**d, "Fa": Fa, "Fb": Fb}), _joint_config(n_starts=4))
+        frame = _frame({**d, "Fa": Fa, "Fb": Fb})
+        # by default an instrument step: into both baselines
+        record = fp.normalise(frame, _joint_config(n_starts=4)).fits["sig"]
+        steps = record["diagnostics"]["steps"]
+        self.assertEqual(steps["gap_steps"], [])
+        (step,) = steps["instrument_steps"]
+        self.assertAlmostEqual(step["time"], 415.0, delta=0.2)
+        self.assertFalse(step["marked"])
+        self.assertAlmostEqual(step["control_step"], -0.1, delta=0.02)
+        # with "keep", a kept step
+        out = fp.normalise(frame, _joint_config(n_starts=4, gap_step_kind="keep"))
         record = out.fits["sig"]
+        self.assertEqual(record["diagnostics"]["steps"]["instrument_steps"], [])
         (step,) = record["diagnostics"]["steps"]["gap_steps"]
         self.assertAlmostEqual(step["time"], 415.0, delta=0.2)
         self.assertAlmostEqual(step["control_step"], -0.1, delta=0.02)
@@ -1170,8 +1183,8 @@ UI_SETTINGS = (
     "detrend_hp_numtaps", "detrend_hp_cutoff", "detrend_scale",
     "detrend_lp_numtaps", "detrend_lp_cutoff",
     "joint_inverted_sensor", "joint_control_ranges", "joint_control_min_samples",
-    "joint_control_max_coefficient", "joint_reference_window", "joint_fixed_steps",
-    "joint_gap_step_s", "joint_min_step", "joint_n_starts", "joint_seed",
+    "joint_control_max_coefficient", "joint_reference_window",
+    "joint_gap_step_s", "joint_gap_step_kind", "joint_min_step", "joint_n_starts", "joint_seed",
 )
 
 
@@ -1238,7 +1251,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(loaded["joint"]["inverted_sensor"])
         for key in (
             "control_ranges", "control_min_samples", "control_max_coefficient",
-            "reference_window", "fixed_steps", "gap_step_s", "min_step",
+            "reference_window", "gap_step_s", "gap_step_kind", "min_step",
             "n_starts", "seed",
         ):
             self.assertEqual(loaded["joint"][key], defaults["joint"][key])
@@ -1256,7 +1269,7 @@ class ConfigTests(unittest.TestCase):
             user = {
                 "joint": {
                     "reference_window": [10.0, 200.0],
-                    "fixed_steps": [300.0, 600.0],
+                    "gap_step_kind": "keep",
                     "min_step": None,
                     "n_starts": 8,
                     "seed": 5,
@@ -1269,11 +1282,10 @@ class ConfigTests(unittest.TestCase):
         for key, value in user["joint"].items():
             self.assertEqual(stored["joint"][key], value)
         self.assertEqual(loaded.joint.reference_window, (10.0, 200.0))
-        self.assertEqual(loaded.joint.fixed_steps, (300.0, 600.0))
+        self.assertEqual(loaded.joint.gap_step_kind, "keep")
         self.assertIsNone(loaded.joint.min_step)
         self.assertIsNone(PreprocessConfig().joint.reference_window)
-        self.assertEqual(PreprocessConfig().joint.fixed_steps, ())
-        self.assertEqual(PreprocessConfig().to_dict()["joint"]["fixed_steps"], [])
+        self.assertEqual(PreprocessConfig().joint.gap_step_kind, "instrument")
 
     def test_values_of_the_wrong_kind_raise(self):
         for key, value in (
@@ -1286,11 +1298,10 @@ class ConfigTests(unittest.TestCase):
             ("reference_window", [5.0]),
             ("reference_window", [50.0, 10.0]),
             ("reference_window", "10, 50"),
-            ("fixed_steps", "300"),
-            ("fixed_steps", 300.0),
-            ("fixed_steps", None),
-            ("fixed_steps", [1.0, "x"]),
-            ("fixed_steps", [1.0, float("nan")]),
+            ("fixed_steps", [300.0]),
+            ("gap_step_kind", "tonic"),
+            ("gap_step_kind", None),
+            ("gap_step_kind", 1),
             ("gap_step_s", "10"),
             ("min_step", False),
             ("n_starts", 2.5),
@@ -1307,7 +1318,7 @@ class ConfigTests(unittest.TestCase):
                 "joint": {
                     "control_ranges": None, "control_max_coefficient": None,
                     "gap_step_s": None, "min_step": 0, "control_min_samples": 50,
-                    "reference_window": [300, 900], "fixed_steps": [2, 1.5],
+                    "reference_window": [300, 900], "gap_step_kind": "keep",
                 }
             }
         )
@@ -1318,10 +1329,9 @@ class ConfigTests(unittest.TestCase):
         # a number is kept as it is given
         self.assertIs(type(stored["min_step"]), int)
         self.assertIs(type(stored["control_min_samples"]), int)
-        # times are floats, in the order given
+        # times are floats
         self.assertEqual(stored["reference_window"], [300.0, 900.0])
-        self.assertEqual(stored["fixed_steps"], [2.0, 1.5])
-        self.assertTrue(all(type(v) is float for v in stored["fixed_steps"]))
+        self.assertEqual(stored["gap_step_kind"], "keep")
 
     def test_a_removed_key_cannot_reach_normalise(self):
         # Earlier versions of normalise took a dict and dropped the
@@ -1395,7 +1405,7 @@ class ConfigTests(unittest.TestCase):
                 "joint": {
                     "control_ranges": [0.02, 0.5],
                     "reference_window": [10.0, 200.0],
-                    "fixed_steps": [300.0],
+                    "gap_step_kind": "keep",
                     "gap_step_s": None,
                     "min_step": 0.03,
                     "n_starts": 8,
@@ -1433,7 +1443,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(saved, expected)
         self.assertEqual(saved["default_derivative"], "d1")
         for key in (
-            "reference_window", "fixed_steps", "gap_step_s", "min_step",
+            "reference_window", "gap_step_kind", "gap_step_s", "min_step",
             "n_starts", "seed",
         ):
             self.assertEqual(saved["joint"][key], stored["joint"][key])
@@ -1506,8 +1516,6 @@ def _write_recording(root, d, control_type="isosbestic", config_values=None):
             {"downsample_factor": 1, "joint": {"n_starts": 2, **(config_values or {})}},
             f,
         )
-    from intervaltree import IntervalTree
-
     Dataset(root).save_rejections(REC, IntervalTree.from_tuples([(100.0, 103.0)]))
 
 
@@ -1563,9 +1571,14 @@ class PreprocessTests(unittest.TestCase):
             dataset.preprocess(REC, "config")
             from_config = dataset.load_preprocessed(REC, "config")
             settings = {
-                "joint": {"reference_window": (400.0, 550.0), "fixed_steps": [300.0]}
+                "joint": {"reference_window": (400.0, 550.0), "gap_step_kind": "keep"}
             }
             dataset.save_overrides(REC, settings)
+            # the step of the light, rejected and marked "instrument", which
+            # wins over the "keep" of the settings
+            dataset.save_rejections(
+                REC, IntervalTree([Interval(100.0, 103.0), Interval(299.5, 300.5, "instrument")])
+            )
             sidecar = (
                 Path(root)
                 / "derivatives/preprocess/sub-s1/ses-a"
@@ -1581,11 +1594,11 @@ class PreprocessTests(unittest.TestCase):
             with open(sidecar) as f:
                 self.assertEqual(
                     json.load(f),
-                    {"joint": {"reference_window": [400.0, 550.0], "fixed_steps": [300.0]}},
+                    {"joint": {"reference_window": [400.0, 550.0], "gap_step_kind": "keep"}},
                 )
             self.assertEqual(
                 dataset.load_overrides(REC),
-                {"joint": {"reference_window": [400.0, 550.0], "fixed_steps": [300.0]}},
+                {"joint": {"reference_window": [400.0, 550.0], "gap_step_kind": "keep"}},
             )
             dataset.preprocess(REC, "sidecar")
             from_sidecar = dataset.load_preprocessed(REC, "sidecar")
@@ -1607,14 +1620,15 @@ class PreprocessTests(unittest.TestCase):
         reference = record["diagnostics"]["reference"]
         self.assertEqual((reference["start"], reference["end"]), (400.0, 550.0))
         (step,) = record["diagnostics"]["steps"]["instrument_steps"]
-        self.assertEqual(step["time"], 300.0)
+        self.assertAlmostEqual(step["time"], 300.0, delta=0.1)
+        self.assertTrue(step["marked"])
         self.assertAlmostEqual(step["control_step"], -0.3, delta=0.03)
         # The settings of the recording replace their keys of the
         # section and keep its other keys, those that the project set
         # among them.
         self.assertEqual(
             record["settings"],
-            {**project, "reference_window": [400.0, 550.0], "fixed_steps": [300.0]},
+            {**project, "reference_window": [400.0, 550.0], "gap_step_kind": "keep"},
         )
         self.assertEqual(record["settings"]["control_max_coefficient"], 2.5)
         self.assertEqual(record["settings"]["seed"], 7)
@@ -1627,10 +1641,9 @@ class PreprocessTests(unittest.TestCase):
                 {"reference_window": [5.0]},
                 {"reference_window": [50.0, 10.0]},
                 {"reference_window": "10, 50"},
-                {"fixed_steps": "300"},
-                {"fixed_steps": 300.0},
-                {"fixed_steps": [1.0, "x"]},
-                {"fixed_steps": [1.0, float("nan")]},
+                {"fixed_steps": [300.0]},
+                {"gap_step_kind": "tonic"},
+                {"gap_step_kind": None},
             ):
                 with self.assertRaises(ValueError, msg=settings):
                     dataset.save_overrides(REC, {"joint": settings})
@@ -1641,7 +1654,7 @@ class PreprocessTests(unittest.TestCase):
             # an unknown key raises; earlier versions ignored it with a
             # warning
             for settings, named in (
-                ({"joint": {"fixed_steps": [2.0, 1.0], "step": 20}}, "'joint.step'"),
+                ({"joint": {"min_step": 0.1, "step": 20}}, "'joint.step'"),
                 ({"fixed_steps": [2.0, 1.0]}, "'fixed_steps'"),
                 ({"default_derivative": "d1"}, "'default_derivative'"),
             ):
@@ -1654,11 +1667,11 @@ class PreprocessTests(unittest.TestCase):
             # any other key of the config can be set, a key of the joint
             # fit that the old file could not hold among them
             dataset.save_overrides(
-                REC, {"joint": {"fixed_steps": [2.0, 1.0], "min_step": 0.1}}
+                REC, {"joint": {"gap_step_kind": "keep", "min_step": 0.1}}
             )
             self.assertEqual(
                 dataset.load_overrides(REC),
-                {"joint": {"fixed_steps": [2.0, 1.0], "min_step": 0.1}},
+                {"joint": {"gap_step_kind": "keep", "min_step": 0.1}},
             )
             # a file written by hand is checked as well, and named
             fn = dataset.overrides_path(REC)

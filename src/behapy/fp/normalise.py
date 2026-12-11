@@ -21,7 +21,7 @@ def _plain(value):
     return json.loads(json.dumps(value))
 
 
-def normalise(raw: Raw, config=None) -> Preprocessed:
+def normalise(raw: Raw, config=None, *, interval_steps=()) -> Preprocessed:
     """Normalise every signal channel of a recording to dF/F.
 
     The method of a signal channel follows from the type of its
@@ -43,6 +43,12 @@ def normalise(raw: Raw, config=None) -> Preprocessed:
         config: A ``behapy.config.PreprocessConfig``: the method for
             each type of reference channel, and the settings of
             ``detrend`` and ``joint``. None: the default config.
+        interval_steps: The rejected intervals whose step is of a kind
+            of their own, ``(start, end, kind)``: times in seconds on
+            the clock of the recording, and ``"instrument"`` or
+            ``"keep"`` (``behapy.fp.joint_fit_arrays``). Only ``joint``
+            uses them. ``Dataset.normalise`` takes them from the
+            rejections file.
 
     Returns:
         A ``behapy.containers.Preprocessed`` with the index, the
@@ -162,6 +168,7 @@ def normalise(raw: Raw, config=None) -> Preprocessed:
             raw.fs,
             getattr(config, name) if method.settings is not None else None,
             names=(f"channel '{ch}'", f"channel '{control}'"),
+            interval_steps=interval_steps,
         )
         quantities.update(fit.columns)
         records[ch] = _plain({

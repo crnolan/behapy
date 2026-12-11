@@ -32,7 +32,7 @@ pytest.importorskip("pytestqt")
 
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from intervaltree import IntervalTree  # noqa: E402
+from intervaltree import Interval, IntervalTree  # noqa: E402
 
 import behapy  # noqa: E402
 from behapy import fp  # noqa: E402
@@ -155,6 +155,20 @@ def double_click(view: TraceView, time: float) -> None:
     _send(widget, QtCore.QEvent.Type.MouseButtonRelease, p, LEFT, NO_BUTTON, NO_MODIFIER)
 
 
+def click(view: TraceView, time: float) -> None:
+    """A click on the trace at ``time`` s: press and release."""
+    widget = view.layout_widget.viewport()
+    p = _point(view, time)
+    _send(widget, QtCore.QEvent.Type.MouseButtonPress, p, LEFT, LEFT, NO_MODIFIER)
+    _send(widget, QtCore.QEvent.Type.MouseButtonRelease, p, LEFT, NO_BUTTON, NO_MODIFIER)
+
+
+def press(key) -> None:
+    """A key pressed, as the keyboard sends it to the widget with the focus."""
+    QTest.keyClick(QtWidgets.QApplication.focusWidget(), key)
+    QtWidgets.QApplication.processEvents()
+
+
 def _open(w: PreprocessWindow, row: int = 0) -> None:
     w.table.selectRow(row)
     QtWidgets.QApplication.processEvents()
@@ -168,6 +182,23 @@ def _type(field: QtWidgets.QLineEdit, text: str) -> None:
 
 def _spans(view: TraceView, group: str, row: int = 0) -> list:
     return [tuple(float(v) for v in s) for s in view.marks(group, row)]
+
+
+def _us(*times):
+    """Times, or one ``(start, end)`` pair, rounded to the microsecond."""
+    if len(times) == 1 and isinstance(times[0], tuple):
+        times = times[0]
+    return tuple(round(float(v), 6) for v in times)
+
+
+def _us_spans(spans) -> list:
+    """``(start, end)`` pairs rounded to the microsecond."""
+    return [_us(span) for span in spans]
+
+
+def _stored(dataset, rec=REC) -> list:
+    """The rejected intervals of the file, ``(start, end, mark)``, to the microsecond."""
+    return [(*_us(i.begin, i.end), i.data) for i in sorted(dataset.load_rejections(rec))]
 
 
 # ----------------------------------------------------------------------
@@ -226,10 +257,10 @@ def test_marks_are_one_item_per_kind_and_plot(qtbot):
     view.add_plot("b")
     view.add_curve(0, "a", np.arange(10.0), np.arange(10.0), "#000000")
     view.set_marks("Rejected", [(5.0, 6.0), (1.0, 2.0)])
-    view.set_marks("Steps", [7.0, 3.0], rows=[1])
+    view.set_marks("Instrument_steps", [7.0, 3.0], rows=[1])
     assert _spans(view, "Rejected", 1) == [(1.0, 2.0), (5.0, 6.0)]
-    assert view.marks("Steps", 0).tolist() == []
-    assert view.marks("Steps", 1).tolist() == [3.0, 7.0]
+    assert view.marks("Instrument_steps", 0).tolist() == []
+    assert view.marks("Instrument_steps", 1).tolist() == [3.0, 7.0]
     view.set_marks("Rejected", [])
     assert _spans(view, "Rejected") == []
     kinds = {type(i).__name__ for p in view.plots for i in p.items}
@@ -258,38 +289,83 @@ def test_the_table_and_the_first_opening(window, tmp_path):
     assert w.trace.x_range() == pytest.approx((0.0, 299.9))
 
 
-def test_the_gestures_in_three_modes_with_undo(window, tmp_path):
+def test_the_gestures_and_keys_with_undo(window, tmp_path):
     dataset = _project(tmp_path, (REC,), rejections=((50.0, 53.0),))
     dataset.update_overrides(REC, {"detrend": {"hp_cutoff": 0.1}})
     w = window(tmp_path)
+    w.activateWindow()
+    qtbot_wait = QtWidgets.QApplication.processEvents
     _open(w)
     view = w.trace
     view.set_x_range(0.0, 300.0)
-    QtWidgets.QApplication.processEvents()
+    qtbot_wait()
+    # two modes: the marks of the steps are keys on a selected interval
+    assert list(w.mode_actions) == [Mode.REJECT, Mode.REFERENCE_WINDOW]
     # Reject: Shift + drag rejects, a plain drag pans (to the left: later)
     before = view.x_range()
     drag(view, 150.0, 100.0, modifiers=NO_MODIFIER)
     assert view.x_range()[0] == pytest.approx(before[0] + 50.0, abs=2.0)
     assert dataset.load_rejections(REC) == IntervalTree.from_tuples([(50.0, 53.0)])
     view.set_x_range(0.0, 300.0)
-    QtWidgets.QApplication.processEvents()
+    qtbot_wait()
     drag(view, 200.0, 220.0)
     (added,) = [i for i in dataset.load_rejections(REC) if i.begin > 100]
     assert added.begin == pytest.approx(200.0, abs=1.0)
     assert added.end == pytest.approx(220.0, abs=1.0)
-    assert _spans(view, "Rejected") == [(50.0, 53.0), (added.begin, added.end)]
-    # a double click inside keeps it again
-    double_click(view, 210.0)
+    assert added.data is None
+    # (each write of the file can move an end by a bit, as pandas reads it
+    # back: compared to the microsecond)
+    span = _us(added.begin, added.end)
+    assert _us_spans(_spans(view, "Rejected")) == [(50.0, 53.0), span]
+    # the interval made is selected, and outlined
+    assert _us(w.selected) == span and _us(view.selection()) == span
+    # a click selects the interval under it, or nothing
+    click(view, 150.0)
+    assert w.selected is None and view.selection() is None
+    click(view, 52.0)
+    assert w.selected == (50.0, 53.0)
+    click(view, 210.0)
+    assert _us(w.selected) == span and _us(view.selection()) == span
+    # I, K and D mark its step, once a click has given the trace the focus
+    assert view.isAncestorOf(QtWidgets.QApplication.focusWidget())
+    press(QtCore.Qt.Key.Key_I)
+    assert _stored(dataset) == [(50.0, 53.0, None), (*span, "instrument")]
+    assert _us_spans(_spans(view, "Instrument")) == [span]
+    assert _spans(view, "Rejected") == [(50.0, 53.0)]
+    press(QtCore.Qt.Key.Key_K)
+    assert _stored(dataset) == [(50.0, 53.0, None), (*span, "keep")]
+    assert _us_spans(_spans(view, "Keep")) == [span]
+    assert _spans(view, "Instrument") == []
+    press(QtCore.Qt.Key.Key_D)
+    assert _stored(dataset) == [(50.0, 53.0, None), (*span, None)]
+    assert _spans(view, "Keep") == []
+    # undone, the mark is back and the interval stays selected
+    w.undo_action.trigger()
+    assert _stored(dataset) == [(50.0, 53.0, None), (*span, "keep")]
+    assert _us(w.selected) == span
+    # a box that overlaps a marked interval keeps the mark, and selects
+    # what it merged into
+    drag(view, 215.0, 230.0)
+    (merged,) = [i for i in dataset.load_rejections(REC) if i.begin > 100]
+    assert merged.data == "keep" and merged.end == pytest.approx(230.0, abs=1.0)
+    assert _us(w.selected) == _us(merged.begin, merged.end)
+    w.undo_action.trigger()
+    assert _us(w.selected) == span
+    # the settings of the recording are left as they were
+    assert dataset.load_overrides(REC) == {"detrend": {"hp_cutoff": 0.1}}
+    # Delete removes the selected interval; with nothing selected the keys do nothing
+    press(QtCore.Qt.Key.Key_Delete)
     assert dataset.load_rejections(REC) == IntervalTree.from_tuples([(50.0, 53.0)])
-    # Fixed step: a step at the left edge of the box, kept with the other keys
-    w.mode_actions[Mode.FIXED_STEP].trigger()
-    assert w.mode is Mode.FIXED_STEP
-    drag(view, 240.0, 245.0)
-    settings = dataset.load_overrides(REC)
-    assert settings["detrend"] == {"hp_cutoff": 0.1}
-    (step,) = settings["joint"]["fixed_steps"]
-    assert step == pytest.approx(240.0, abs=1.0)
-    assert view.marks("Steps").tolist() == [step]
+    assert w.selected is None and view.selection() is None
+    press(QtCore.Qt.Key.Key_I)
+    press(QtCore.Qt.Key.Key_Delete)
+    assert dataset.load_rejections(REC) == IntervalTree.from_tuples([(50.0, 53.0)])
+    # a double click removes the interval under it
+    double_click(view, 52.0)
+    assert len(dataset.load_rejections(REC)) == 0
+    assert w.selected is None
+    w.undo_action.trigger()
+    assert dataset.load_rejections(REC) == IntervalTree.from_tuples([(50.0, 53.0)])
     # Reference window
     w.mode_actions[Mode.REFERENCE_WINDOW].trigger()
     drag(view, 100.0, 160.0)
@@ -299,19 +375,17 @@ def test_the_gestures_in_three_modes_with_undo(window, tmp_path):
     # undo and redo, by the shortcuts' actions
     assert w.undo_action.isEnabled()
     w.undo_action.trigger()
-    assert "reference_window" not in dataset.load_overrides(REC)["joint"]
+    assert dataset.load_overrides(REC) == {"detrend": {"hp_cutoff": 0.1}}
     assert _spans(view, "Window") == []
     w.redo_action.trigger()
     assert dataset.load_overrides(REC)["joint"]["reference_window"] == window_set
-    # Fixed step: a double click removes the nearest step; with the last one gone the
-    # recording has none ([]), not those of the project
-    w.mode_actions[Mode.FIXED_STEP].trigger()
-    double_click(view, step + 10.0)
-    assert dataset.load_overrides(REC) == {
-        "detrend": {"hp_cutoff": 0.1},
-        "joint": {"reference_window": window_set, "fixed_steps": []},
-    }
-    assert view.marks("Steps").tolist() == []
+    # in this mode a click still selects, and the keys still mark
+    click(view, 51.0)
+    press(QtCore.Qt.Key.Key_I)
+    assert dataset.load_rejections(REC) == IntervalTree([Interval(50.0, 53.0, "instrument")])
+    # another recording opens with nothing selected
+    w.open_recording(REC)
+    assert w.selected is None and view.selection() is None
 
 
 def test_the_settings_of_the_recording(window, tmp_path):
@@ -330,45 +404,30 @@ def test_the_settings_of_the_recording(window, tmp_path):
         "downsample_factor": 1, "joint": {"n_starts": 2, "reference_window": [10.0, 30.0]}
     }
     assert form.message.isHidden()
-    _type(form.steps, "200, 100.5")
-    assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == [100.5, 200.0]
-    assert w.trace.marks("Steps").tolist() == [100.5, 200.0]
-    # 'none': no fixed steps for this recording
-    _type(form.steps, "none")
-    assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == []
-    assert w.trace.marks("Steps").tolist() == []
-    assert form.steps.text() == "none"
-    # emptied: the settings of the project again, the other keys stay
+    # no field for steps: they are marks of the rejected intervals
+    assert not hasattr(form, "steps")
+    # emptied: the setting of the project again, the other keys stay
     form.clear_window.click()
-    _type(form.steps, "")
     assert dataset.load_overrides(REC) == {"downsample_factor": 1, "joint": {"n_starts": 2}}
     # the tree shows the file and the config the recording gets
     assert form.tree.find("Settings file of the recording", "joint", "n_starts").text(1) == "2"
     assert form.tree.find("Config the recording gets", "joint", "n_starts").text(1) == "2"
     # the typed edits are edits of the marks: they undo
     w.undo_action.trigger()
-    assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == []
-    w.undo_action.trigger()   # the window again
-    w.undo_action.trigger()
-    assert dataset.load_overrides(REC)["joint"]["fixed_steps"] == [100.5, 200.0]
+    assert dataset.load_overrides(REC)["joint"]["reference_window"] == [10.0, 30.0]
 
 
-def test_the_fixed_steps_of_the_project(window, tmp_path):
-    _project(tmp_path, (REC,), config={**JOINT, "joint": {**JOINT["joint"], "fixed_steps": [250.0]}})
+def test_the_kind_of_step_of_the_project(window, tmp_path):
+    dataset = _project(tmp_path, (REC,))
     w = window(tmp_path)
     _open(w)
-    form = w.settings_form
-    assert form.steps.text() == ""
-    assert form.steps.placeholderText() == "those of the project: 250.0"
-    assert w.trace.marks("Steps").tolist() == [250.0]
-    _type(form.steps, "none")
-    assert Dataset(tmp_path).load_overrides(REC) == {"joint": {"fixed_steps": []}}
-    assert w.trace.marks("Steps").tolist() == []
-    _type(form.steps, "1, x")
-    assert "'none'" in form.message.text()
-    _type(form.steps, "")
-    assert not Dataset(tmp_path).overrides_path(REC).exists()
-    assert w.trace.marks("Steps").tolist() == [250.0]
+    combo = w.config_form.field("joint", "gap_step_kind")
+    assert isinstance(combo, QtWidgets.QComboBox)
+    assert [combo.itemText(i) for i in range(combo.count())] == ["instrument", "keep"]
+    assert combo.currentText() == "instrument"
+    combo.setCurrentText("keep")
+    assert dataset.load_config().joint.gap_step_kind == "keep"
+    assert w.editor.step_kind() == "keep"
 
 
 def test_the_start_rejected_by_the_settings(window, tmp_path):
@@ -418,7 +477,7 @@ def test_a_settings_file_that_does_not_load(window, tmp_path):
     _open(w)
     form = w.settings_form
     assert form.message.text() != ""
-    w.mode_actions[Mode.FIXED_STEP].trigger()
+    w.mode_actions[Mode.REFERENCE_WINDOW].trigger()
     w.box_select(100.0, 101.0)
     assert "Nothing was written" in form.message.text()
     assert dataset.overrides_path(REC).read_text() == "{not json"
@@ -467,8 +526,8 @@ def test_the_preview_is_what_preprocess_stores(window, tmp_path):
     dataset = _project(tmp_path, (REC,), config=JOINT, drop=(100.0, 130.0))
     w = window(tmp_path)
     _open(w)
-    w.mode_actions[Mode.FIXED_STEP].trigger()
-    w.box_select(250.0, 251.0)
+    w.box_select(249.5, 250.5)
+    assert w.mark_selected("instrument")
     assert "Update the preview" in w.preview_state.text()
     w.update_preview()
     job = w.preview_job[0]
@@ -488,7 +547,7 @@ def test_the_preview_is_what_preprocess_stores(window, tmp_path):
     )
     # the marks of the joint fit are those of the stored fit record
     marks = joint_marks(stored.fits["sig"])
-    assert marks["instrument_steps"] == [250.0]
+    assert marks["instrument_steps"] == [pytest.approx(250.0, abs=0.1)]
     for row in (0, 2):
         assert _spans(w.preview, "Reference", row) == [tuple(marks["reference"])]
         assert w.preview.marks("Instrument_steps", row).tolist() == marks["instrument_steps"]
@@ -537,8 +596,8 @@ def test_the_stored_result_in_the_preview(window, tmp_path):
     w.undo()
     assert not w.preview_stale and not any(greyed())
     # a setting of the recording
-    w.mode_actions[Mode.FIXED_STEP].trigger()
-    w.box_select(250.0, 251.0)
+    w.mode_actions[Mode.REFERENCE_WINDOW].trigger()
+    w.box_select(150.0, 200.0)
     assert w.preview_stale and all(greyed())
     assert "settings changed" in w.preview_state.text()
     # another derivative that does not store it: nothing to show

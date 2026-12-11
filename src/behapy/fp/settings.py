@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 from .control import CONTROL_MAX_COEFFICIENT, CONTROL_MIN_SAMPLES, CONTROL_RANGES
-from .steps import GAP_STEP_S, MIN_STEP, N_STARTS
+from .steps import GAP_STEP_KINDS, GAP_STEP_S, MIN_STEP, N_STARTS
 
 
 def _as_dict(settings) -> dict:
@@ -76,9 +76,14 @@ class JointSettings:
         reference_window: ``(start, end)`` in s of the period that
             defines the zero of dF/F; None: the first segment with at
             least 120 s of kept data.
-        fixed_steps: Times in s of known instrument changes.
         gap_step_s: Rejected intervals of at least this many seconds get
-            a free step; None: none do.
+            a free step; None: none do but those marked ``"instrument"``
+            in the rejections file.
+        gap_step_kind: What the step of a rejected interval that the
+            rejections file does not mark is: ``"instrument"`` (a change
+            of the instrument: both baselines step, so dF/F does not) or
+            ``"keep"`` (the step of the sensor relative to the control
+            stays in dF/F, as a real change of level would).
         min_step: Detected steps smaller than this fraction of the level
             are pruned; None or 0: none are.
         n_starts: Starts of each stage of the fit; 1: the usual start
@@ -91,8 +96,8 @@ class JointSettings:
     control_min_samples: float = CONTROL_MIN_SAMPLES
     control_max_coefficient: float | None = CONTROL_MAX_COEFFICIENT
     reference_window: tuple[float, float] | None = None
-    fixed_steps: tuple[float, ...] = ()
     gap_step_s: float | None = GAP_STEP_S
+    gap_step_kind: str = GAP_STEP_KINDS[0]
     min_step: float | None = MIN_STEP
     n_starts: int = N_STARTS
     seed: int = 0

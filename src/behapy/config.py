@@ -21,8 +21,8 @@ what ``to_dict`` returns and what ``from_dict`` reads::
                   "control_ranges": [0.02, 0.23, 0.64, 1.8],
                   "control_min_samples": 50,
                   "control_max_coefficient": 3.0,
-                  "reference_window": null, "fixed_steps": [],
-                  "gap_step_s": 10.0, "min_step": 0.015,
+                  "reference_window": null, "gap_step_s": 10.0,
+                  "gap_step_kind": "instrument", "min_step": 0.015,
                   "n_starts": 32, "seed": 0}
     }
 
@@ -31,7 +31,8 @@ A key that the dict form does not have, a method name that is not a
 method, and a value of the wrong kind raise ValueError; nothing is
 dropped or replaced with a warning. A config file written for an
 earlier version of behapy is rewritten by ``behapy convert <project
-root> --apply``.
+root> --apply``, which also turns the ``joint.fixed_steps`` of earlier
+versions into rejected intervals marked ``"instrument"``.
 
 The settings of one recording are a partial config in the same form
 (``Dataset.load_overrides``), applied with ``with_overrides``.
@@ -49,6 +50,7 @@ from pathlib import Path
 
 from .fp.methods import METHODS
 from .fp.settings import DetrendSettings, JointSettings
+from .fp.steps import GAP_STEP_KINDS
 
 __all__ = [
     "CONFIG_FIELDS",
@@ -83,7 +85,7 @@ class ConfigField:
             ``"number or null"``, ``"numbers or null"`` (a list of
             numbers, or null),
             ``"window"`` (null, or ``[start, end]`` in seconds with start
-            before end) or ``"times"`` (a list of times in seconds, each once).
+            before end) or ``"choice"`` (one of ``choices``).
         default: The value of ``PreprocessConfig()``: a tuple where the
             dict form has a list.
         label: A short name for the key, with its unit.
@@ -91,7 +93,8 @@ class ConfigField:
         choices: For a method, the names it can take, in the order of
             ``behapy.fp.METHODS``: for ``normalisation.raw`` only the
             methods that need no control channel
-            (``METHODS[name].needs_control``). None for other kinds.
+            (``METHODS[name].needs_control``). For a choice, the values
+            it can take. None for other kinds.
     """
 
     section: str | None
@@ -158,12 +161,17 @@ _FIELDS = (
      "[start, end] of the period that sets the zero of dF/F, for every "
      "recording; empty: chosen for each recording. A recording can have "
      "a window of its own (the settings of the recording)."),
-    ("joint", "fixed_steps", "times", "Fixed steps (s)",
-     "Times of known instrument changes, for every recording. A recording "
-     "can have steps of its own (the settings of the recording)."),
     ("joint", "gap_step_s", "number or null",
      "Free step at rejected intervals of at least (s)",
-     "Rejected intervals at least this long get a free step; empty: none do."),
+     "Rejected intervals at least this long get a free step; empty: none do "
+     "but those marked 'instrument'."),
+    ("joint", "gap_step_kind", "choice", "Step at a rejected interval",
+     "What the step across a rejected interval is, unless the interval is "
+     "marked otherwise. instrument: a change of the instrument, such as "
+     "fibre movement or a change of power; both baselines step, so dF/F "
+     "does not. keep: a change that may be real, such as a response to an "
+     "injection; the step of the sensor relative to the control stays in "
+     "dF/F."),
     ("joint", "min_step", "number or null", "Minimum step (fraction of the level)",
      "Detected steps smaller than this fraction of the level are pruned; "
      "empty or 0: none are."),
@@ -179,6 +187,19 @@ _KINDS = {
     for section in ("detrend", "joint")
 }
 _SETTINGS = {"detrend": DetrendSettings, "joint": JointSettings}
+# The values that a key of the kind "choice" can take, by its name.
+_CHOICES = {"joint.gap_step_kind": GAP_STEP_KINDS}
+# Keys of earlier versions that this one does not have, by their name,
+# and what took their place.
+_REMOVED = {
+    "joint.fixed_steps": (
+        "'joint.fixed_steps' is no longer a setting: a known change of the "
+        "instrument is a rejected interval marked 'instrument' (the column "
+        "'step' of the rejections file; the dashboard and the desktop app "
+        "mark it). `behapy convert <project root> --apply` turns fixed steps "
+        "into such intervals."
+    ),
+}
 assert all(
     tuple(_KINDS[name]) == tuple(f.name for f in fields(cls))
     for name, cls in _SETTINGS.items()
@@ -216,13 +237,13 @@ def _value(name: str, kind: str, value):
             finite number), ``"seconds"`` (a finite number that is not
             negative), ``"number or null"``, ``"numbers or null"``
             (a list of numbers), ``"window"`` (null, or two times with
-            the first before the second) or ``"times"`` (a list of
-            times, each once). A boolean is not a number.
+            the first before the second) or ``"choice"`` (one of
+            ``_CHOICES[name]``). A boolean is not a number.
         value: The value given.
 
     Returns:
         The value: a number as it is given, a list of numbers as a list,
-        the times of a window or of a list of times as floats.
+        the times of a window as floats.
     """
     if kind == "bool":
         if isinstance(value, bool):
@@ -261,17 +282,11 @@ def _value(name: str, kind: str, value):
         ):
             return [float(value[0]), float(value[1])]
         expected = "null or [start, end] in seconds with start < end"
-    elif kind == "times":
-        if isinstance(value, (list, tuple)) and all(_is_number(v) for v in value):
-            times = [float(v) for v in value]
-            twice = sorted({v for v in times if times.count(v) > 1})
-            if twice:
-                raise ValueError(
-                    f"'{name}' holds {', '.join(f'{v:g}' for v in twice)} more than "
-                    "once; give each time once."
-                )
-            return times
-        expected = "a list of times in seconds"
+    elif kind == "choice":
+        choices = _CHOICES[name]
+        if isinstance(value, str) and value in choices:
+            return value
+        expected = f"one of {', '.join(map(repr, choices))}"
     else:  # pragma: no cover
         raise AssertionError(kind)
     raise ValueError(f"'{name}' must be {expected}, not {value!r}.")
@@ -291,6 +306,8 @@ def _section(name: str, values, known) -> dict:
             f"{', '.join(known)}), not {values!r}."
         )
     for key in values:
+        if f"{name}.{key}" in _REMOVED:
+            raise ValueError(_REMOVED[f"{name}.{key}"])
         if key not in known:
             raise _unknown(f"{name}.{key}", f"the section '{name}'", known)
     return values
@@ -420,7 +437,7 @@ class PreprocessConfig:
             The config. A number is kept as it is given (the integer 50
             stays an integer), so ``from_dict(d).to_dict()`` returns the
             values of a whole ``d``; the times of ``reference_window``
-            and ``fixed_steps`` are kept as floats.
+            are kept as floats.
 
         Raises:
             ValueError: As check_config_dict.
@@ -498,6 +515,8 @@ def _config_fields() -> tuple[ConfigField, ...]:
         choices = None
         if kind == "method":
             choices = without_control if key == "raw" else tuple(METHODS)
+        elif kind == "choice":
+            choices = _CHOICES[f"{section}.{key}"]
         out.append(ConfigField(section, key, kind, default, label, help_, choices))
     return tuple(out)
 
