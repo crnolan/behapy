@@ -221,13 +221,15 @@ the import and event extraction.
 
 - **Import** makes and runs an import profile (see Importing) in four
   steps. *Source*: the format and the folder of the sources, and a
-  scan of their headers. *Stores*: a table of the stores it found, in
-  which each is given a role in place (a channel of a recording, with
-  its box, channel, label and reference, or an events file). *Names*:
+  scan of their headers. *Stores*: a table of the stores it found,
+  whose cells are edited in place: the role of each (a channel of a
+  recording, with its box, channel, label and reference, or an events
+  file) chosen in a list, the rest typed and taken when the cell is
+  left. *Names*:
   a table of what the scan found in each source, one column per value;
   a click on a value shows its parts, and a click on a part puts it in
   the template of the name being edited. Below it, the names each
-  source (and box) gets, which a double click types in by hand, for
+  source (and box) gets, which a click types in by hand, for
   names that the files and paths do not hold. *Plan and import*: the
   status of each row, its problems, and the channels of the selected
   recording as they were recorded. A double click changes a name,

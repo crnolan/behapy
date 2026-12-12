@@ -122,6 +122,12 @@ def _cell(model, row, column, role=QtCore.Qt.ItemDataRole.DisplayRole):
     return model.data(model.index(row, model.column_of(column)), role)
 
 
+def _editor(w, row, column):
+    """The editor that stays open on a cell of the stores."""
+    model = w.stores_model
+    return w.stores_view.indexWidget(model.index(row, model.column_of(column)))
+
+
 def _store_row(w, store, box=""):
     frame = w.stores_model.frame()
     return int(np.flatnonzero((frame["store"] == store) & (frame["box"] == box))[0])
@@ -156,19 +162,42 @@ def test_the_stores_given_roles_in_the_table(importing, project):
     assert list(model.frame()["store"]) == ["A405", "A465", "B405", "B465", "Cam1", "PrtA",
                                             "PrtB"]
     row = _store_row(w, "A465")
-    assert _cell(model, row, "role") == "leave out"
+    # the cells that can be edited have their editors open, with no text
+    # of their own under them
+    role = _editor(w, row, "role")
+    assert isinstance(role, QtWidgets.QComboBox)
+    assert role.currentText() == "leave out"
+    assert _cell(model, row, "role") == ""
     assert model.flags(model.index(row, model.column_of("role"))) & EDITABLE
     # a store without a role has nothing else to edit
     assert not model.flags(model.index(row, model.column_of("channel"))) & EDITABLE
-    assert [v for _, v in w._store_choices(row, "role")] == [
+    assert _editor(w, row, "channel") is None
+    assert [role.itemData(i) for i in range(role.count())] == [
         "", "signal", "isosbestic", "control", "ratiometric", "events"]
+    # the columns fit their text, and keep the widths they are given
+    view = w.stores_view
+    assert view.columnWidth(model.column_of("role")) > view.fontMetrics().horizontalAdvance(
+        "ratiometric")
+    view.setColumnWidth(model.column_of("label"), 150)
 
-    # a role given cell by cell, written at once
-    assert _set(model, row, "role", "signal")
-    assert _set(model, _store_row(w, "A465"), "box", "A")
+    # a role chosen in its list, written at once; the other cells of the
+    # row open
+    role.setCurrentIndex(role.findData("signal"))
+    role.activated.emit(role.currentIndex())
+    _settle()
+    assert w.session.profile.streams == [StreamStore("A465", type="signal")]
+    assert isinstance(_editor(w, row, "channel"), QtWidgets.QLineEdit)
+    assert _editor(w, row, "events") is None
+    # a text typed, taken when the cell is left
+    box = _editor(w, row, "box")
+    box.setText("A")
+    view.itemDelegate().commitData.emit(box)
+    _settle()
     row = _store_row(w, "A465", "A")
+    assert w.session.profile.streams[0].box == "A"
     for column, value in (("channel", "GCaMP"), ("label", "DLS"), ("reference", "iso")):
         assert _set(model, row, column, value)
+    assert view.columnWidth(model.column_of("label")) == 150
     assert w.session.profile.streams == [
         StreamStore("A465", type="signal", channel="GCaMP", reference="iso", label="DLS", box="A")]
     assert Dataset(project).load_import_profile("rig1")["streams"][0]["store"] == "A465"
@@ -212,7 +241,8 @@ def test_the_stores_given_roles_in_the_table(importing, project):
     # a role taken away
     _set(model, _store_row(w, "A405", "A"), "role", "")
     assert [r.store for r in w.session.profile.streams] == ["A465"]
-    assert _cell(model, _store_row(w, "A405"), "role") == "leave out"
+    assert _editor(w, _store_row(w, "A405"), "role").currentText() == "leave out"
+    assert _editor(w, _store_row(w, "A405"), "channel") is None
 
 
 def test_names_from_the_parts_of_the_metadata(importing, project):
@@ -266,6 +296,7 @@ def test_names_from_the_parts_of_the_metadata(importing, project):
     assert edit.text() == "{path.-1}"
     # a name the files do not hold, typed in the table of the names
     assert model.flags(model.index(1, model.column_of("subject"))) & EDITABLE
+    assert w.names_view.editTriggers() & QtWidgets.QAbstractItemView.EditTrigger.CurrentChanged
     assert not model.flags(model.index(1, model.column_of("source"))) & EDITABLE
     assert _set(model, 1, "subject", "S07")
     assert _cell(model, 1, "subject") == "S07"

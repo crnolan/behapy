@@ -35,7 +35,7 @@ from .theme import colors, error_style, theme
 from .trace import TraceView, channel_color
 from .widgets import FrameModel, LogPane, QtLogHandler, cell_text
 
-__all__ = ["ChoiceDelegate", "EditableModel", "ImportWindow"]
+__all__ = ["ChoiceDelegate", "EditableModel", "ImportWindow", "fit_columns"]
 
 logger = logging.getLogger(__name__)
 
@@ -58,16 +58,20 @@ STORE_HEADERS = {"store_channel": "store channel", "fs": "rate (Hz)"}
 NO_ROLE = "leave out"
 # The most files the question before an overwrite lists
 _LISTED = 15
+# The widest a column is made to fit its text, in px
+_WIDEST = 320
+# The rows whose text the width of a column is fitted to
+_FITTED_ROWS = 200
 
 _HINTS = {
     "Source": "Choose the format and the folder of the sources (the instrument storage, or a "
               "folder of the project), then scan them: only their headers are read.",
     "Stores": "Give each store a role: a type of channel (with the channel, the label of the "
               "recording site, and its reference), or events. A store of one box of a rig "
-              "gets its box (A, B, ...). Double-click a cell to change it.",
+              "gets its box (A, B, ...). A change is taken when you leave the cell.",
     "Names": "Click a value to see its parts, then click a part to put it in the name you are "
-             "editing. Below are the names each source gets; double-click one to type it in "
-             "by hand (empty takes it back).",
+             "editing. Below are the names each source gets; click one to type it in by hand "
+             "(empty takes it back).",
     "Plan and import": "One row per channel and events file. Double-click a name, a label, a "
                        "channel, a type, a reference or an events file to change it; "
                        "right-click to leave rows or sources out. * marks a change by hand.",
@@ -82,6 +86,9 @@ class EditableModel(QtCore.QAbstractTableModel):
     Args:
         commit: The function that takes an edit.
         headers: Column name to the header shown, for those to rename.
+        editors: Whether the view keeps an editor open on each cell that
+            can be edited; the cell then shows no text of its own, which
+            the editor shows.
 
     Signals:
         refused(str): An edit was not taken; why.
@@ -89,28 +96,47 @@ class EditableModel(QtCore.QAbstractTableModel):
 
     refused = QtCore.Signal(str)
 
-    def __init__(self, commit=None, headers: dict | None = None, parent=None):
+    def __init__(self, commit=None, headers: dict | None = None, editors: bool = False,
+                 parent=None):
         super().__init__(parent)
         self.commit = commit
+        self.editors = editors
         self._headers = dict(headers or {})
         self._frame = pd.DataFrame()
         self._editable = lambda row, column: False
         self._marks: dict = {}
 
-    def set_frame(self, frame: pd.DataFrame | None, editable=None, marks: dict | None = None):
-        """Show a frame (with a plain index).
+    def set_frame(self, frame: pd.DataFrame | None, editable=None,
+                  marks: dict | None = None) -> bool:
+        """Show a frame (with a plain index). A frame of the same rows
+        and columns changes the cells in place, so that the selection,
+        the open editors and the widths of the columns stay.
 
         Args:
             editable: ``(row, column) -> bool``, or None for none.
             marks: ``(row, column)`` to ``("error" | "edited" | "off",
                 tooltip)``: an error is red, a cell edited by hand
                 italic, a cell that does not apply grey.
+
+        Returns:
+            Whether the rows or the columns changed (the model was reset).
         """
+        frame = pd.DataFrame() if frame is None else frame.reset_index(drop=True)
+        same = (len(frame) == len(self._frame) and len(frame) > 0
+                and list(frame.columns) == list(self._frame.columns))
+        if same:
+            self._frame = frame
+            self._editable = editable or (lambda row, column: False)
+            self._marks = dict(marks or {})
+            self.dataChanged.emit(self.index(0, 0),
+                                  self.index(len(frame) - 1, len(frame.columns) - 1))
+            return False
         self.beginResetModel()
-        self._frame = pd.DataFrame() if frame is None else frame.reset_index(drop=True)
+        self._frame = frame
         self._editable = editable or (lambda row, column: False)
         self._marks = dict(marks or {})
         self.endResetModel()
+        return True
 
     def frame(self) -> pd.DataFrame:
         return self._frame
@@ -142,6 +168,9 @@ class EditableModel(QtCore.QAbstractTableModel):
             return None
         if role in (QtCore.Qt.ItemDataRole.DisplayRole, QtCore.Qt.ItemDataRole.EditRole):
             if value is None or (isinstance(value, float) and np.isnan(value)):
+                return ""
+            if (role == QtCore.Qt.ItemDataRole.DisplayRole and self.editors
+                    and self._editable(index.row(), column)):
                 return ""
             text = cell_text(value)
             if role == QtCore.Qt.ItemDataRole.DisplayRole and column == "role" and not text:
@@ -197,11 +226,14 @@ class EditableModel(QtCore.QAbstractTableModel):
 
 
 class ChoiceDelegate(QtWidgets.QStyledItemDelegate):
-    """Edits the cells of some columns with a list to choose from.
+    """Edits the cells of some columns with a list to choose from, and
+    the others with a text field without a frame. An edit is taken when
+    a choice is made, or when the text field is left (Enter, Tab or a
+    click elsewhere), so that the editors can stay open.
 
     Args:
         choices: ``(row, column) -> [(text, value), ...]``, or None for
-            the usual text field.
+            the usual text field; a value None makes the list editable.
     """
 
     def __init__(self, choices, parent=None):
@@ -215,15 +247,23 @@ class ChoiceDelegate(QtWidgets.QStyledItemDelegate):
     def createEditor(self, parent, option, index):
         choices = self._choices(index)
         if choices is None:
-            return super().createEditor(parent, option, index)
+            editor = super().createEditor(parent, option, index)
+            if isinstance(editor, QtWidgets.QLineEdit):
+                editor.setFrame(False)
+            return editor
         combo = QtWidgets.QComboBox(parent)
         combo.setEditable(any(value is None for _, value in choices))
         for text, value in choices:
             if value is not None:
                 combo.addItem(text, value)
+        combo.activated.connect(lambda _: self.commitData.emit(combo))
+        if combo.isEditable():
+            combo.lineEdit().editingFinished.connect(lambda: self.commitData.emit(combo))
         return combo
 
     def setEditorData(self, editor, index):
+        if isinstance(editor, QtWidgets.QLineEdit) and editor.hasFocus() and editor.isModified():
+            return  # being typed in
         if not isinstance(editor, QtWidgets.QComboBox):
             return super().setEditorData(editor, index)
         current = index.model().data(index, QtCore.Qt.ItemDataRole.EditRole)
@@ -239,6 +279,42 @@ class ChoiceDelegate(QtWidgets.QStyledItemDelegate):
         found = editor.findText(editor.currentText())
         value = editor.itemData(found) if found >= 0 else editor.currentText()
         model.setData(index, value)
+
+
+def fit_columns(view: QtWidgets.QTableView, lists: dict | None = None) -> None:
+    """Make each column of a table as wide as its header and its text,
+    up to a limit.
+
+    Args:
+        lists: Column to the texts of the list its cells are edited
+            with: the column fits them too, and the arrow of the list.
+    """
+    lists = lists or {}
+    model = view.model()
+    columns = model.columnCount()
+    if not columns:
+        return
+    cells = view.fontMetrics()
+    heads = view.horizontalHeader().fontMetrics()
+    arrow = view.style().pixelMetric(QtWidgets.QStyle.PixelMetric.PM_ScrollBarExtent) + 8
+    rows = min(model.rowCount(), _FITTED_ROWS)
+    for c in range(columns):
+        head = str(model.headerData(c, QtCore.Qt.Orientation.Horizontal))
+        width = heads.horizontalAdvance(head) + 16
+        for r in range(rows):
+            index = model.index(r, c)
+            text = model.data(index, QtCore.Qt.ItemDataRole.EditRole)
+            if text is None:
+                text = model.data(index, QtCore.Qt.ItemDataRole.DisplayRole)
+            if model.data(index, QtCore.Qt.ItemDataRole.CheckStateRole) is not None:
+                width = max(width, 28)
+            if text:
+                width = max(width, cells.horizontalAdvance(str(text)) + 14)
+        name = model.frame().columns[c] if hasattr(model, "frame") else head
+        if name in lists:
+            width = max([width] + [cells.horizontalAdvance(t) + 14 for t in lists[name]])
+            width += arrow
+        view.setColumnWidth(c, min(width, _WIDEST))
 
 
 class TemplateEdit(QtWidgets.QLineEdit):
@@ -287,6 +363,8 @@ class ImportWindow(QtWidgets.QMainWindow):
         self._target = None
         self._template_shape = None
         self.template_edits: dict = {}
+        # the rows and columns each table was fitted to
+        self._fitted: dict = {}
         self._build()
         self.log_handler = QtLogHandler(logging.INFO)
         self.log_handler.emitter.record.connect(self.log.add)
@@ -450,14 +528,16 @@ class ImportWindow(QtWidgets.QMainWindow):
     def _stores_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
-        self.stores_model = EditableModel(self._commit_store, STORE_HEADERS)
+        self.stores_model = EditableModel(self._commit_store, STORE_HEADERS, editors=True)
         self.stores_model.refused.connect(lambda why: self._set_state(why, error=True))
         self.stores_view = self._table(self.stores_model)
         self.stores_view.setItemDelegate(ChoiceDelegate(self._store_choices, self.stores_view))
-        self.stores_view.setEditTriggers(
-            QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
-            | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
-            | QtWidgets.QAbstractItemView.EditTrigger.AnyKeyPressed)
+        # each cell that can be edited has its editor open: rows as tall
+        # as a list
+        self.stores_view.verticalHeader().setDefaultSectionSize(
+            QtWidgets.QComboBox().sizeHint().height() + 2)
+        self.stores_view.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
         layout.addWidget(self.stores_view, 1)
         return page
 
@@ -508,14 +588,19 @@ class ImportWindow(QtWidgets.QMainWindow):
         bottom = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(bottom)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(QtWidgets.QLabel("<b>What each source gets</b> (double-click a name "
-                                          "to type it in)"))
+        layout.addWidget(QtWidgets.QLabel("<b>What each source gets</b> (click a name to type "
+                                          "it in)"))
         self.names_model = EditableModel(self._commit_names)
         self.names_model.refused.connect(lambda why: self._set_state(why, error=True))
         self.names_view = self._table(self.names_model)
+        self.names_view.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectItems)
         self.names_view.setEditTriggers(
-            QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
-            | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed)
+            QtWidgets.QAbstractItemView.EditTrigger.CurrentChanged
+            | QtWidgets.QAbstractItemView.EditTrigger.SelectedClicked
+            | QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
+            | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
+            | QtWidgets.QAbstractItemView.EditTrigger.AnyKeyPressed)
         layout.addWidget(self.names_view, 1)
         page.addWidget(bottom)
         page.setSizes([300, 200, 300])
@@ -788,6 +873,7 @@ class ImportWindow(QtWidgets.QMainWindow):
         # what the scan found in each source is the table of the Names step
         table = table.loc[:, [c for c in table.columns if not c.startswith("notes.")]]
         self.sources_model.set_frame(table if len(table) else None)
+        self._fit(self.sources_view)
         if session.sources:
             problems = sum(1 for s in session.sources if s.problem)
             self.sources_label.setText(
@@ -796,7 +882,6 @@ class ImportWindow(QtWidgets.QMainWindow):
         else:
             self.sources_label.setText(f"Not scanned yet: the scan reads "
                                        f"{session.source_root()}.")
-        self.sources_view.resizeColumnsToContents()
 
     def _selected_source(self):
         rows = self.sources_view.selectionModel().selectedRows()
@@ -821,7 +906,34 @@ class ImportWindow(QtWidgets.QMainWindow):
                                           if not role else "Not for this role")
         self.stores_model.set_frame(frame if len(frame) else None,
                                     editable=self._store_editable, marks=marks)
-        self.stores_view.resizeColumnsToContents()
+        self._sync_editors()
+        decodes = list(importer(self.session.profile.format).decodes)
+        self._fit(self.stores_view, {"role": [r or NO_ROLE for r in ROLES], "decode": decodes,
+                                     "reference": []})
+
+    def _sync_editors(self) -> None:
+        """Open an editor on each cell of the stores that can be edited,
+        and close those on cells that no longer can."""
+        model, view = self.stores_model, self.stores_view
+        for r in range(model.rowCount()):
+            for c in range(model.columnCount()):
+                index = model.index(r, c)
+                wanted = bool(model.flags(index) & QtCore.Qt.ItemFlag.ItemIsEditable)
+                if wanted and not view.isPersistentEditorOpen(index):
+                    view.openPersistentEditor(index)
+                elif not wanted and view.isPersistentEditorOpen(index):
+                    view.closePersistentEditor(index)
+
+    def _fit(self, view, lists=None) -> None:
+        """Fit the columns of a table to their text when its rows or
+        columns changed; otherwise they keep their widths."""
+        model = view.model()
+        shape = (model.rowCount(), tuple(
+            model.headerData(c, QtCore.Qt.Orientation.Horizontal)
+            for c in range(model.columnCount())))
+        if self._fitted.get(id(view)) != shape:
+            self._fitted[id(view)] = shape
+            fit_columns(view, lists)
 
     def _store_editable(self, row: int, column: str) -> bool:
         role = self.stores_model.frame().at[row, "role"]
@@ -870,7 +982,7 @@ class ImportWindow(QtWidgets.QMainWindow):
         metadata = self.session.metadata()
         current = self.metadata_view.currentIndex()
         self.metadata_model.set_frame(metadata if len(metadata) else None)
-        self.metadata_view.resizeColumnsToContents()
+        self._fit(self.metadata_view)
         if current.isValid() and current.row() < self.metadata_model.rowCount() \
                 and current.column() < self.metadata_model.columnCount():
             self.metadata_view.setCurrentIndex(
@@ -1009,7 +1121,7 @@ class ImportWindow(QtWidgets.QMainWindow):
                     marks[(i, name)] = ("error", problem)
         self.names_model.set_frame(frame if len(frame) else None,
                                    editable=lambda r, c: c in NAME_FIELDS, marks=marks)
-        self.names_view.resizeColumnsToContents()
+        self._fit(self.names_view)
 
     def _commit_names(self, row: int, column: str, value) -> str:
         frame = self.names_model.frame()
@@ -1042,7 +1154,7 @@ class ImportWindow(QtWidgets.QMainWindow):
         self._plan_keys = list(shown.index)
         shown = shown.loc[:, list(PLAN_SHOWN)].reset_index(drop=True)
         self.plan_model.set_frame(shown if len(shown) else None)
-        self.plan_view.resizeColumnsToContents()
+        self._fit(self.plan_view)
         self._select_rows(selected)
         counts = self.session.counts()
         sources = plan["source"].nunique() if len(plan) else 0
