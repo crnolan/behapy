@@ -41,6 +41,7 @@ from behapy.desktop import main  # noqa: E402
 from behapy.desktop import analysis as analysis_module  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
+from behapy.desktop.icon import ICON_SIZES, app_icon, set_app_id  # noqa: E402
 from behapy.desktop.recipe_forms import (  # noqa: E402
     STEP_FORMS,
     StepDialog,
@@ -1690,6 +1691,32 @@ def test_the_main_window_keeps_the_tabs_on_one_project(qtbot, pools, analysis_po
     w.close()
 
 
+def _sizes(icon):
+    return {(size.width(), size.height()) for size in icon.availableSizes()}
+
+
+def test_the_icon_is_the_logo_at_every_size(qtbot):
+    icon = app_icon()
+    assert not icon.isNull()
+    assert {(n, n) for n in (16, 32, 256, 512)} <= _sizes(icon)
+    # every PNG of the resources of the package, and only those
+    pngs = sorted((DESKTOP / "resources").glob("behapy-icon-*.png"))
+    assert [fn.name for fn in pngs] == sorted(f"behapy-icon-{n}.png" for n in ICON_SIZES)
+    assert _sizes(icon) == {(n, n) for n in ICON_SIZES}
+
+
+def test_the_main_window_has_the_icon(qtbot, pools, analysis_pool):
+    w = MainWindow(preview_pool=pools[0], batch_pool=pools[1], analysis_pool=analysis_pool)
+    qtbot.addWidget(w)
+    assert not w.windowIcon().isNull()
+    assert _sizes(w.windowIcon()) == {(n, n) for n in ICON_SIZES}
+    w.close()
+
+
+def test_set_app_id_does_not_raise():
+    set_app_id()
+
+
 # ----------------------------------------------------------------------
 # The rules of the layer
 
@@ -1707,7 +1734,8 @@ def test_only_public_names_of_the_core_and_the_workbench():
     }
     assert set(found) == {
         "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
-        "recipe_forms.py", "theme.py", "trace.py", "views.py", "widgets.py", "window.py",
+        "icon.py", "recipe_forms.py", "theme.py", "trace.py", "views.py", "widgets.py",
+        "window.py",
     }
     assert {k: v for k, v in found.items() if v} == {}
 
