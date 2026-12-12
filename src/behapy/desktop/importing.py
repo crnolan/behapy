@@ -253,19 +253,34 @@ class ChoiceDelegate(QtWidgets.QStyledItemDelegate):
             return editor
         combo = QtWidgets.QComboBox(parent)
         combo.setEditable(any(value is None for _, value in choices))
-        for text, value in choices:
-            if value is not None:
-                combo.addItem(text, value)
+        self._fill(combo, choices)
         combo.activated.connect(lambda _: self.commitData.emit(combo))
         if combo.isEditable():
             combo.lineEdit().editingFinished.connect(lambda: self.commitData.emit(combo))
         return combo
+
+    @staticmethod
+    def _fill(combo, choices) -> None:
+        """Put the choices in a list, when they changed."""
+        items = [(text, value) for text, value in choices if value is not None]
+        if items == [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        for text, value in items:
+            combo.addItem(text, value)
+        combo.blockSignals(False)
 
     def setEditorData(self, editor, index):
         if isinstance(editor, QtWidgets.QLineEdit) and editor.hasFocus() and editor.isModified():
             return  # being typed in
         if not isinstance(editor, QtWidgets.QComboBox):
             return super().setEditorData(editor, index)
+        # an editor stays open: its choices follow the other cells (the
+        # channels that a reference can be)
+        choices = self._choices(index)
+        if choices is not None:
+            self._fill(editor, choices)
         current = index.model().data(index, QtCore.Qt.ItemDataRole.EditRole)
         found = editor.findData(current)
         if found >= 0:
@@ -365,6 +380,10 @@ class ImportWindow(QtWidgets.QMainWindow):
         self.template_edits: dict = {}
         # the rows and columns each table was fitted to
         self._fitted: dict = {}
+        # whether the plan shown is older than the profile: the plan is
+        # made (which checks every row and looks for its file) only when
+        # its step is shown, so that the other steps stay quick
+        self._plan_stale = True
         self._build()
         self.log_handler = QtLogHandler(logging.INFO)
         self.log_handler.emitter.record.connect(self.log.add)
@@ -680,6 +699,8 @@ class ImportWindow(QtWidgets.QMainWindow):
         self.next_button.setVisible(step < len(STEPS) - 1)
         if step < len(STEPS) - 1:
             self.next_button.setText(f"Next: {STEPS[step + 1]}")
+        if step == len(STEPS) - 1 and self._plan_stale:
+            self.show_plan()
 
     # ------------------------------------------------------------------
     # The project and the profile
@@ -864,7 +885,11 @@ class ImportWindow(QtWidgets.QMainWindow):
         self._show_metadata()
         self._show_templates()
         self._show_names()
-        self.show_plan()
+        if self.step() == len(STEPS) - 1:
+            self.show_plan()
+        else:
+            self._plan_stale = True
+            self.step_buttons[3].setText("4  Plan and import")
         self._update_actions()
 
     def _show_sources(self) -> None:
@@ -953,11 +978,13 @@ class ImportWindow(QtWidgets.QMainWindow):
         if column == "decode":
             return [(d, d) for d in importer(self.session.profile.format).decodes]
         if column == "reference":
+            # the channels of the box (every box, for a store of none)
             frame = self.stores_model.frame()
             box, own = frame.at[row, "box"], frame.at[row, "channel"]
             channels = sorted({c for c, b, r in zip(frame["channel"], frame["box"], frame["role"])
-                               if c and c != own and r in STREAM_TYPES and b in (box, "")})
-            return [("", "")] + [(c, c) for c in channels] + [("", None)]
+                               if c and c != own and r in STREAM_TYPES
+                               and (not box or b in (box, ""))})
+            return [("none", "")] + [(c, c) for c in channels] + [("", None)]
         return None
 
     def _commit_store(self, row: int, column: str, value) -> str:
@@ -1141,12 +1168,14 @@ class ImportWindow(QtWidgets.QMainWindow):
         """Show the plan, its summary and its problems."""
         if self.session is None:
             return
+        self._plan_stale = False
         plan, status = self.session.plan
         shown = plan.assign(status=status)
-        for i, edited in plan["edited"].items():
-            for column in filter(None, edited.split(",")):
-                if column in EDITABLE:
-                    shown.loc[i, column] = f"{shown.loc[i, column]} *"
+        edited = plan["edited"].str.split(",")
+        for column in EDITABLE:
+            marked = edited.map(lambda columns, c=column: c in columns).astype(bool)
+            if marked.any():
+                shown.loc[marked, column] = shown.loc[marked, column].astype(str) + " *"
         wanted = self.filter_box.currentData()
         if wanted:
             shown = shown[status == wanted]

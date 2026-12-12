@@ -9,6 +9,8 @@ records of what is imported (``Dataset.raw_sources``,
 
 from __future__ import annotations
 
+import os
+
 import pandas as pd
 
 from ..dataset import Dataset, RecordingId, name_problem
@@ -239,6 +241,10 @@ def output_path(dataset: Dataset, row):
     return dataset.events_path(rec, row["events"])
 
 
+# The names that make a recording of a channel
+RECORDING_KEYS = ("subject", "session", "task", "run", "label")
+
+
 def _add(problems: dict, index, text: str) -> None:
     problems.setdefault(index, [])
     if text not in problems[index]:
@@ -265,71 +271,88 @@ def check_plan(plan: pd.DataFrame, sources=None, decodes=None) -> pd.DataFrame:
     """
     plan = plan.copy()
     problems = {i: [p] for i, p in plan["problem"].items() if p}
-    active = plan[~plan["skip"] & (plan["kind"] != "")]
-    for i, row in active.iterrows():
-        if sources is not None and row["source"] in sources:
-            info = sources[row["source"]]
+    # rows as dicts: much faster to walk than iterrows
+    records = plan.to_dict("index")
+    active = [i for i, r in records.items() if not r["skip"] and r["kind"] != ""]
+    checked: dict = {}
+
+    def named(value, what):
+        key = (value, what)
+        if key not in checked:
+            checked[key] = name_problem(value, what)
+        return checked[key]
+
+    recordings: dict = {}
+    run_files: dict = {}
+    for i in active:
+        row = records[i]
+        info = sources.get(row["source"]) if sources is not None else None
+        if info is not None:
             if info.problem:
                 _add(problems, i, f"the source {info.problem}")
             elif row["store"] not in info.stores:
                 _add(problems, i, f"the source has no store {row['store']}")
         for name in NAME_FIELDS:
-            problem = name_problem(row[name], name)
+            problem = named(row[name], name)
             if problem:
                 _add(problems, i, problem)
         if row["kind"] == STREAM:
-            problem = name_problem(row["label"], "label") or name_problem(row["channel"], "channel")
+            recordings.setdefault(tuple(row[k] for k in RECORDING_KEYS), []).append(i)
+            problem = named(row["label"], "label") or named(row["channel"], "channel")
             if problem:
                 _add(problems, i, problem)
             if row["type"] not in STREAM_TYPES:
                 _add(problems, i, f"the type {row['type']!r} is not one of "
                                   f"{', '.join(STREAM_TYPES)}")
-            if sources is not None and row["source"] in sources:
-                info = sources[row["source"]].stores.get(row["store"])
+            if info is not None:
+                store = info.stores.get(row["store"])
                 chosen = row["store_channel"]
                 chosen = None if chosen is None or pd.isna(chosen) else int(chosen)
-                if info is not None and info.channels > 1 and chosen is None:
-                    _add(problems, i, f"the store {row['store']} has {info.channels} "
+                if store is not None and store.channels > 1 and chosen is None:
+                    _add(problems, i, f"the store {row['store']} has {store.channels} "
                                       "channels: choose one")
-                elif info is not None and chosen is not None and not 1 <= chosen <= info.channels:
+                elif store is not None and chosen is not None and not 1 <= chosen <= store.channels:
                     _add(problems, i, f"the store {row['store']} has no channel {chosen}")
         else:
-            problem = name_problem(row["events"], "name of the events file")
+            run_files.setdefault((row["subject"], row["session"], row["task"], row["run"],
+                                  row["events"]), []).append(i)
+            problem = named(row["events"], "name of the events file")
             if problem:
                 _add(problems, i, problem)
             if decodes is not None and row["type"] not in decodes:
                 _add(problems, i, f"an event store is decoded as one of {', '.join(decodes)}, "
                                   f"not {row['type']!r}")
-    streams = active[active["kind"] == STREAM]
-    keys = ["subject", "session", "task", "run", "label"]
-    for _, group in streams.groupby(keys, sort=False):
-        types = dict(zip(group["channel"], group["type"]))
+    for rows in recordings.values():
+        types = {records[i]["channel"]: records[i]["type"] for i in rows}
         if "signal" not in types.values():
-            for i in group.index:
+            for i in rows:
                 _add(problems, i, "the recording has no signal")
-        for i, row in group.iterrows():
-            if row["reference"]:
-                if row["reference"] not in types:
-                    _add(problems, i, f"the reference {row['reference']!r} is not a channel "
+        for i in rows:
+            reference = records[i]["reference"]
+            if reference:
+                if reference not in types:
+                    _add(problems, i, f"the reference {reference!r} is not a channel "
                                       "of the recording")
-                elif types[row["reference"]] == "signal":
-                    _add(problems, i, f"the reference {row['reference']!r} is a signal")
-        rates = {float(f) for f in group["fs"] if pd.notna(f)}
+                elif types[reference] == "signal":
+                    _add(problems, i, f"the reference {reference!r} is a signal")
+        rates = {float(records[i]["fs"]) for i in rows if pd.notna(records[i]["fs"])}
         if len(rates) > 1:
-            for i in group.index:
+            for i in rows:
                 _add(problems, i, "the channels of the recording differ in sampling rate ("
                                   + ", ".join(f"{f:g}" for f in sorted(rates)) + " Hz)")
-        for _, same in group.groupby("channel"):
+        channels: dict = {}
+        for i in rows:
+            channels.setdefault(records[i]["channel"], []).append(i)
+        for channel, same in channels.items():
             if len(same) > 1:
-                for i in same.index:
-                    _add(problems, i, f"{len(same)} rows write channel {same['channel'].iloc[0]!r} "
+                for i in same:
+                    _add(problems, i, f"{len(same)} rows write channel {channel!r} "
                                       "of the recording")
-    events = active[active["kind"] == EVENTS]
-    for _, same in events.groupby(["subject", "session", "task", "run", "events"], sort=False):
+    for same in run_files.values():
         if len(same) > 1:
-            for i in same.index:
+            for i in same:
                 _add(problems, i, f"{len(same)} rows write the events file "
-                                  f"{same['events'].iloc[0]!r} of the run")
+                                  f"{records[same[0]]['events']!r} of the run")
     plan["problem"] = [("; ".join(problems[i]) if i in problems else "") for i in plan.index]
     return plan
 
@@ -359,9 +382,22 @@ def plan_status(plan: pd.DataFrame, dataset: Dataset, fmt: str | None = None) ->
     (the source was written again), and ``"exists"`` for a file without
     a record or from another source.
     """
-    status = pd.Series("", index=plan.index, dtype=object)
+    status = {}
     sources_of = {}
-    for i, row in plan.iterrows():
+    # the names of the files in each folder, read once: one listing of a
+    # folder instead of a look for each file
+    listed: dict = {}
+
+    def exists(fn) -> bool:
+        folder = fn.parent
+        if folder not in listed:
+            try:
+                listed[folder] = {os.path.normcase(e.name) for e in os.scandir(folder)}
+            except OSError:
+                listed[folder] = set()
+        return os.path.normcase(fn.name) in listed[folder]
+
+    for i, row in plan.to_dict("index").items():
         if row["problem"]:
             status[i] = "problem"
             continue
@@ -369,7 +405,7 @@ def plan_status(plan: pd.DataFrame, dataset: Dataset, fmt: str | None = None) ->
             status[i] = "skipped"
             continue
         fn = output_path(dataset, row)
-        if not fn.exists():
+        if not exists(fn):
             status[i] = "new"
             continue
         rec = row_recording(row)
@@ -382,7 +418,7 @@ def plan_status(plan: pd.DataFrame, dataset: Dataset, fmt: str | None = None) ->
         if isinstance(record, dict) and fmt is not None and record.get("format") != fmt:
             record = None
         status[i] = _record_matches(record, row, row["fingerprint"]) or "exists"
-    return status
+    return pd.Series([status[i] for i in plan.index], index=plan.index, dtype=object)
 
 
 def select(plan: pd.DataFrame, status: pd.Series, *, reimport_changed: bool = False,

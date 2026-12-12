@@ -204,20 +204,30 @@ def test_the_stores_given_roles_in_the_table(importing, project):
     # the events columns do not apply to a channel
     assert not model.flags(model.index(row, model.column_of("events"))) & EDITABLE
     assert _cell(model, row, "events", QtCore.Qt.ItemDataRole.ToolTipRole) == "Not for this role"
-    # the reference is not there yet: a problem of each row
-    assert w.session.counts() == {"problem": 2}
+    # the reference is not there yet: a problem of each row, which the
+    # plan shows; it is made when its step is shown
+    assert w.step_buttons[3].text() == "4  Plan and import"
+    assert w.problems.count() == 0
+    w.show_step(3)
     assert w.problems.count() == 2
+    assert w.step_buttons[3].text() == "4  Plan and import (0 new, 2 problems)"
+    w.show_step(1)
     assert not _set(model, row, "store_channel", "two")
     assert "a number" in w.state.text()
     row = _store_row(w, "A405")
     _set(model, row, "role", "isosbestic")
     _set(model, row, "box", "A")
     row = _store_row(w, "A405", "A")
+    reference = _editor(w, _store_row(w, "A465", "A"), "reference")
+    assert [reference.itemText(i) for i in range(reference.count())] == ["none"]
     _set(model, row, "channel", "iso")
     _set(model, row, "label", "DLS")
     assert w.session.counts() == {"new": 4}
     assert [v for _, v in w._store_choices(_store_row(w, "A465", "A"), "reference")] == [
         "", "iso", None]
+    # the list of the open editor follows the channels given
+    assert [reference.itemText(i) for i in range(reference.count())] == ["none", "iso"]
+    assert reference.currentText() == "iso"
 
     # events, with names; names that cannot be read are not taken
     row = _store_row(w, "PrtA")
@@ -317,6 +327,7 @@ def test_the_plan_edited_and_imported(importing, project, qtbot, monkeypatch):
     _with_profile(project)
     w = importing(project)
     _scanned(w)
+    w.show_step(3)
     assert w.plan_model.rowCount() == 16
     assert w.summary.text() == "16 rows from 2 sources: 16 new."
     key = _key(w, "Rig1/Mag-01", "B465")
@@ -382,6 +393,7 @@ def test_a_preview_of_a_recording(importing, project):
     _with_profile(project)
     w = importing(project)
     _scanned(w)
+    w.show_step(3)
     w.select_row(_key(w, "Rig1/Mag-01", "A465"))
     w.wait_for(w.preview_job[0])
     assert sorted(w.trace.curves) == ["GCaMP", "iso"]
@@ -408,6 +420,7 @@ def test_a_profile_from_a_session_map(importing, project):
     ours = plan[plan["source"] == "Rig1/Mag-01"]
     assert set(ours["subject"]) == {"S1"}
     assert set(status[ours.index]) == {"new"}
+    w.show_step(3)
     assert set(w.plan_model.frame()["subject"]) == {"S1 *", "046141.42"}
 
 
