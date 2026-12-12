@@ -9,12 +9,11 @@ records of what is imported (``Dataset.raw_sources``,
 
 from __future__ import annotations
 
-import re
-
 import pandas as pd
 
 from ..dataset import Dataset, RecordingId, name_problem
 from .base import EVENTS, STREAM, SourceInfo
+from .names import render, source_fields
 from .profile import NAME_FIELDS, ROW_FIELDS, STREAM_TYPES, Edit, EventStore, Profile, StreamStore
 
 __all__ = [
@@ -60,99 +59,50 @@ def _clean(text: str, dots: bool) -> str:
     return text.replace("_", ".").replace("-", ".") if dots else text
 
 
-def _search(pattern: str, text: str, name: str, boxes) -> tuple:
-    """(name, {box: name}) from a regular expression, or raises ValueError."""
-    try:
-        match = re.search(pattern, text)
-    except re.error as e:
-        raise ValueError(f"the pattern {pattern!r} is not a regular expression: {e}") from None
-    if match is None:
-        raise ValueError(f"the pattern {pattern!r} does not match {text!r}")
-    groups = match.groupdict()
-    per_box = {
-        box: groups[f"{name}_{box}"] for box in boxes
-        if groups.get(f"{name}_{box}") is not None
-    }
-    if groups.get(name) is not None:
-        return groups[name], per_box
-    if per_box:
-        return None, per_box
-    if match.groups():
-        first = next((g for g in match.groups() if g is not None), None)
-        if first is not None:
-            return first, per_box
-    return match.group(0), per_box
-
-
-def _split(text: str, rule, boxes) -> dict:
-    parts = [p for p in text.split(rule.split) if p != ""]
-    if rule.short_ids and parts:
-        first = parts[0]
-        parts = [first] + [
-            first[: len(first) - len(p)] + p if len(p) < len(first) else p for p in parts[1:]
-        ]
-    order = rule.boxes or boxes
-    return {box: part for box, part in zip(order, parts)}
+def _complete(values: dict) -> dict:
+    """Short IDs completed by the start of the ID of the first box."""
+    order = sorted(values)
+    if not order:
+        return values
+    first = values[order[0]]
+    done = {}
+    for box in order:
+        part = values[box]
+        done[box] = first[: len(first) - len(part)] + part if len(part) < len(first) else part
+    return done
 
 
 def source_names(info: SourceInfo, profile: Profile) -> tuple:
-    """The names of the recordings of one source.
+    """The names of the recordings of one source, from the templates of
+    the profile (``behapy.importers.names``).
 
     Returns:
         ``(names, problems)``: ``names`` maps each of ``NAME_FIELDS`` to a
         dict from box to name (the box ``""`` holds the name of every box
-        that has none of its own), cleaned as the profile says;
-        ``problems`` maps a name to why it could not be found.
+        when the template is one for all), cleaned as the profile says;
+        ``problems`` maps a name to a dict from box to why the template
+        gives no name.
     """
-    boxes = profile.boxes()
+    fields = source_fields(info)
     names, problems = {}, {}
-    rules = profile.names
-    # names from the source first, then the names made from them
-    order = [f for f in NAME_FIELDS if rules[f].source not in NAME_FIELDS]
-    order += [f for f in NAME_FIELDS if rules[f].source in NAME_FIELDS]
-    for name in order:
-        rule = rules[name]
-        try:
-            if rule.source in NAME_FIELDS:
-                if not names.get(rule.source):
-                    raise ValueError(f"it comes from the {rule.source}, which has none")
-                values = {}
-                for box, text in names[rule.source].items():
-                    if rule.pattern:
-                        value, _ = _search(rule.pattern, text, name, [])
-                    else:
-                        value = text
-                    values[box] = _clean(value, profile.dots)
-                names[name] = values
-                continue
-            if rule.source == "value":
-                text, per_box = rule.value, {}
-            elif rule.source == "path":
-                text, per_box = _search(rule.pattern or r"([^/]+)$", info.path, name, boxes)
-            elif rule.source == "notes":
-                if rule.field not in info.notes or info.notes[rule.field] in (None, ""):
-                    raise ValueError(f"the source has no field {rule.field!r}")
-                text = str(info.notes[rule.field])
-                per_box = {}
-                if rule.pattern:
-                    text, per_box = _search(rule.pattern, text, name, boxes)
-            elif rule.source == "start":
-                if info.start is None:
-                    raise ValueError("the source has no start time")
-                text, per_box = info.start.strftime(rule.format or "%Y%m%d"), {}
-            else:
-                raise ValueError(f"unknown source {rule.source!r}")
-            values = {}
-            if text is not None:
-                if rule.split:
-                    values.update(_split(text, rule, boxes))
-                else:
-                    values[""] = text
-            values.update(per_box)
-            names[name] = {box: _clean(v, profile.dots) for box, v in values.items()}
-        except ValueError as e:
-            problems[name] = f"no {name}: {e}"
-            names[name] = {}
+    for name in NAME_FIELDS:
+        template = profile.names.get(name, "")
+        per_box = template if isinstance(template, dict) else {"": template}
+        values = {}
+        for box, text in per_box.items():
+            where = f" for box {box}" if box else ""
+            try:
+                if not str(text).strip():
+                    raise ValueError("its template is empty")
+                value = render(text, fields).strip()
+                if not value:
+                    raise ValueError(f"{text!r} gives nothing")
+                values[box] = value
+            except ValueError as e:
+                problems.setdefault(name, {})[box] = f"no {name}{where}: {e}"
+        if name == "subject" and profile.short_ids and isinstance(template, dict):
+            values = _complete(values)
+        names[name] = {box: _clean(v, profile.dots) for box, v in values.items()}
     return names, problems
 
 
@@ -256,7 +206,13 @@ def make_plan(sources, profile: Profile) -> pd.DataFrame:
                 for box in ([role.box] if role.box else boxes):
                     row = _row(info, role, kind, box, names)
                     _apply_edits(row, profile)
-                    missing = [problems[n] for n in NAME_FIELDS if n in problems and not row[n]]
+                    missing = []
+                    for n in NAME_FIELDS:
+                        if not row[n]:
+                            why = problems.get(n, {})
+                            missing.append(why.get(box) or why.get("") or (
+                                f"no {n} for box {box or 'without a name'}: the {n} has a "
+                                "template per box"))
                     row["problem"] = "; ".join(missing)
                     rows.append(row)
     plan = pd.DataFrame(rows, columns=list(PLAN_COLUMNS))
@@ -529,13 +485,13 @@ def profile_from_map(table: pd.DataFrame, experiment: dict | None = None,
     Each store gets the role that most of its rows give it (type,
     channel, reference and label of a stream; events file and decoding
     of an epoc), and each event store its names and ``invert_events``
-    from the experiment. The name rules are the defaults.
+    from the experiment. The name templates are the defaults.
 
     Args:
         keep_names: Whether the names of each block, and the fields of a
             row that differ from the role of its store, are kept as
             edits, so that the plan of the profile gives the rows of the
-            map; the rules then name the blocks that the map does not
+            map; the templates then name the blocks that the map does not
             have.
     """
     plan = plan_from_map(table)

@@ -1,12 +1,21 @@
 """The Import tab of the desktop app: instrument data into ``rawdata/``
-of a project, with an import profile.
+of a project, with an import profile, in four steps.
 
-The window is a client of ``behapy.workbench.ImportSession``: the left
-side edits the profile (the source, the roles of the stores, the rules
-of the names), the right side shows the plan with the status of each
-row, a preview of the channels of the selected recording, and runs the
-import. Every change of the profile is written at once, with undo and
-redo; the scan, the preview and the import run in a ``JobPool``.
+1. **Source**: the format, the folder of the sources and a scan of their
+   headers.
+2. **Stores**: a table of the stores the scan found, each given a role
+   in place (a channel of a recording, an events file, or none).
+3. **Names**: everything the scan found in each source, one column per
+   value; a click on a value shows its parts, and a click on a part puts
+   it in the template of a name (``{path.2}``, ``{Subject.1}``). The
+   names each source gets are listed below, and can be typed in by hand
+   for what the files and paths do not hold.
+4. **Plan and import**: each row with its status and problems, a preview
+   of the channels of a recording, and the import.
+
+The window is a client of ``behapy.workbench.ImportSession``. Every
+change of the profile is written at once, with undo and redo; the scan,
+the preview and the import run in a ``JobPool``.
 """
 
 from __future__ import annotations
@@ -20,331 +29,232 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from behapy.dataset import Dataset
 from behapy.importers import NAME_FIELDS, STATUSES, STREAM_TYPES, importer, relative_root
 from behapy.workbench import ImportSession, JobPool, JobState
-from behapy.workbench.imports import formats
+from behapy.workbench.imports import ROLES, formats
 
-from .theme import error_style, theme
+from .theme import colors, error_style, theme
 from .trace import TraceView, channel_color
-from .widgets import FrameModel, LogPane, QtLogHandler
+from .widgets import FrameModel, LogPane, QtLogHandler, cell_text
 
-__all__ = ["ImportWindow", "NamesForm", "StoreForm"]
+__all__ = ["ChoiceDelegate", "EditableModel", "ImportWindow"]
 
 logger = logging.getLogger(__name__)
 
 # How often the window reads what the workers sent, in ms
 POLL_MS = 100
+# The steps, in order
+STEPS = ("Source", "Stores", "Names", "Plan and import")
 # The columns of the plan that the table shows, in order
 PLAN_SHOWN = ("source", "box", "store", "subject", "session", "task", "run", "label",
               "channel", "type", "reference", "events", "status", "problem")
 # The columns of the plan that can be edited by hand
 EDITABLE = NAME_FIELDS + ("label", "channel", "type", "reference", "events")
-# The roles a store can be given in the form; "" leaves it out
-ROLES = ("",) + STREAM_TYPES + ("events",)
-# Where a name can come from, as the form names it
-RULE_TITLES = {
-    "value": "fixed value",
-    "path": "pattern on the path",
-    "notes": "field of the source",
-    "start": "start date",
-    "subject": "from the subject",
-    "session": "from the session",
-    "task": "from the task",
-}
-# What the text field of a rule holds, by where the name comes from
-RULE_TEXT = {"value": "value", "path": "pattern", "notes": "pattern (optional)",
-             "start": "format, as %Y%m%d"}
+# The columns of the table of the stores, and those a role edits
+STORE_SHOWN = ("store", "kind", "fs", "channels", "sources", "role", "box", "channel", "label",
+               "reference", "store_channel", "events", "decode", "names", "invert")
+STREAM_COLUMNS = ("box", "channel", "label", "reference", "store_channel")
+EVENT_COLUMNS = ("box", "events", "decode", "names", "invert")
+STORE_HEADERS = {"store_channel": "store channel", "fs": "rate (Hz)"}
+# What the role column shows for no role
+NO_ROLE = "leave out"
 # The most files the question before an overwrite lists
 _LISTED = 15
 
-
-def _parse_names(text: str) -> dict:
-    """``"0: lp, 1: mag"`` as ``{"0": "lp", "1": "mag"}``."""
-    names = {}
-    for part in text.replace("\n", ",").split(","):
-        if not part.strip():
-            continue
-        if ":" not in part:
-            raise ValueError(f"{part.strip()!r} is not '<value>: <name>'")
-        key, name = part.split(":", 1)
-        if key.strip() and name.strip():
-            names[key.strip()] = name.strip()
-    return names
-
-
-def _names_text(names: dict) -> str:
-    return ", ".join(f"{k}: {v}" for k, v in names.items())
+_HINTS = {
+    "Source": "Choose the format and the folder of the sources (the instrument storage, or a "
+              "folder of the project), then scan them: only their headers are read.",
+    "Stores": "Give each store a role: a type of channel (with the channel, the label of the "
+              "recording site, and its reference), or events. A store of one box of a rig "
+              "gets its box (A, B, ...). Double-click a cell to change it.",
+    "Names": "Click a value to see its parts, then click a part to put it in the name you are "
+             "editing. Below are the names each source gets; double-click one to type it in "
+             "by hand (empty takes it back).",
+    "Plan and import": "One row per channel and events file. Double-click a name, a label, a "
+                       "channel, a type, a reference or an events file to change it; "
+                       "right-click to leave rows or sources out. * marks a change by hand.",
+}
 
 
-class StoreForm(QtWidgets.QWidget):
-    """The role of one store: a channel of a recording, an events file of
-    a run, or nothing.
+class EditableModel(QtCore.QAbstractTableModel):
+    """A DataFrame as a table whose cells can be edited where ``editable``
+    says so. An edit calls ``commit(row, column, value)``, which returns
+    ``""`` or why the value was not taken.
 
-    Signals:
-        applied(store, role, previous_box, values): ``Set`` was pressed;
-            ``role`` is ``"stream"``, ``"events"`` or ``""``, and
-            ``values`` those of a ``StreamStore`` or an ``EventStore``.
-    """
-
-    applied = QtCore.Signal(str, str, str, dict)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.store = ""
-        self.previous_box = ""
-        self.title = QtWidgets.QLabel("Select a store.")
-        self.role = QtWidgets.QComboBox()
-        for role in ROLES:
-            self.role.addItem(role or "leave out", role)
-        self.role.currentIndexChanged.connect(self._show_fields)
-        self.box = QtWidgets.QLineEdit()
-        self.box.setPlaceholderText("every box")
-        self.box.setToolTip("The box of the rig that the store belongs to, such as A; "
-                            "empty for a store that every box shares")
-        self.channel = QtWidgets.QLineEdit()
-        self.reference = QtWidgets.QComboBox()
-        self.reference.setEditable(True)
-        self.label = QtWidgets.QLineEdit()
-        self.label.setToolTip("The recording site, the label of the recording")
-        self.store_channel = QtWidgets.QSpinBox()
-        self.store_channel.setRange(0, 64)
-        self.store_channel.setSpecialValueText("the only one")
-        self.store_channel.setToolTip("The channel to take of a store of several")
-        self.events = QtWidgets.QLineEdit("events")
-        self.events.setToolTip("The name of the events file: 'events' is the file that "
-                               "event extraction reads; another, such as 'sync', is kept apart")
-        self.decode = QtWidgets.QComboBox()
-        self.invert = QtWidgets.QCheckBox("A bit is on when it is 0")
-        self.names = QtWidgets.QLineEdit()
-        self.names.setPlaceholderText("0: lp, 1: mag")
-        self.names.setToolTip("The name of each bit (from 0) or value; one without a name "
-                              "keeps its number")
-        self.set_button = QtWidgets.QPushButton("Set")
-        self.set_button.clicked.connect(self._apply)
-        self.message = QtWidgets.QLabel("")
-        self.message.setWordWrap(True)
-        layout = QtWidgets.QFormLayout(self)
-        layout.addRow(self.title)
-        layout.addRow("Role", self.role)
-        layout.addRow("Box", self.box)
-        self._stream_rows = [("Channel", self.channel), ("Reference", self.reference),
-                             ("Label", self.label), ("Store channel", self.store_channel)]
-        self._event_rows = [("Events file", self.events), ("Decode", self.decode),
-                            ("Names", self.names), ("", self.invert)]
-        for title, widget in self._stream_rows + self._event_rows:
-            layout.addRow(title, widget)
-        layout.addRow(self.set_button)
-        layout.addRow(self.message)
-        self._layout = layout
-        self.setEnabled(False)
-
-    def _show_fields(self) -> None:
-        role = self.role.currentData() or ""
-        for _, widget in self._stream_rows:
-            self._layout.setRowVisible(widget, role in STREAM_TYPES)
-        for _, widget in self._event_rows:
-            self._layout.setRowVisible(widget, role == "events")
-
-    def show_store(self, store: str, role, decodes, channels=()) -> None:
-        """Show a store and its role (a ``StreamStore``, an
-        ``EventStore`` or None), with the decodings of the format and
-        the channels a reference can name."""
-        self.setEnabled(bool(store))
-        self.store = store
-        self.title.setText(f"<b>{store}</b>" if store else "Select a store.")
-        self.message.setText("")
-        self.decode.clear()
-        self.decode.addItems(list(decodes))
-        self.reference.clear()
-        self.reference.addItems([""] + sorted(set(channels)))
-        self.previous_box = getattr(role, "box", "")
-        self.box.setText(self.previous_box)
-        if role is None:
-            kind = ""
-        elif hasattr(role, "decode"):
-            kind = "events"
-            self.events.setText(role.events)
-            self.decode.setCurrentText(role.decode)
-            self.invert.setChecked(role.invert)
-            self.names.setText(_names_text(role.names))
-        else:
-            kind = role.type
-            self.channel.setText(role.channel)
-            self.reference.setCurrentText(role.reference)
-            self.label.setText(role.label)
-            self.store_channel.setValue(role.store_channel or 0)
-        self.role.setCurrentIndex(max(self.role.findData(kind), 0))
-        self._show_fields()
-
-    def values(self) -> tuple:
-        """``(role, values)`` of the form."""
-        role = self.role.currentData() or ""
-        box = self.box.text().strip()
-        if role in STREAM_TYPES:
-            return "stream", {
-                "type": role, "box": box, "channel": self.channel.text().strip(),
-                "reference": self.reference.currentText().strip(),
-                "label": self.label.text().strip(),
-                "store_channel": self.store_channel.value() or None,
-            }
-        if role == "events":
-            return "events", {
-                "box": box, "events": self.events.text().strip() or "events",
-                "decode": self.decode.currentText(), "invert": self.invert.isChecked(),
-                "names": _parse_names(self.names.text()),
-            }
-        return "", {"box": box}
-
-    def _apply(self) -> None:
-        try:
-            role, values = self.values()
-        except ValueError as e:
-            self.message.setStyleSheet(error_style())
-            self.message.setText(f"Names: {e}.")
-            return
-        self.message.setText("")
-        self.applied.emit(self.store, role, self.previous_box, values)
-        self.previous_box = values["box"]
-
-
-class NamesForm(QtWidgets.QWidget):
-    """The rules of the names: where each of subject, session, task and
-    run comes from, with what they give for the selected source.
+    Args:
+        commit: The function that takes an edit.
+        headers: Column name to the header shown, for those to rename.
 
     Signals:
-        ruleChanged(name, rule): A rule was changed; ``rule`` as
-            ``NameRule.from_dict`` reads it.
-        dotsChanged(bool): The clean-up of ``_`` and ``-`` was turned on
-            or off.
+        refused(str): An edit was not taken; why.
     """
 
-    ruleChanged = QtCore.Signal(str, dict)
-    dotsChanged = QtCore.Signal(bool)
+    refused = QtCore.Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, commit=None, headers: dict | None = None, parent=None):
         super().__init__(parent)
-        self.rows = {}
-        layout = QtWidgets.QGridLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        line = 0
-        for name in NAME_FIELDS:
-            source = QtWidgets.QComboBox()
-            for key in ("value", "path", "notes", "start") + tuple(
-                    n for n in NAME_FIELDS if n != name and n in RULE_TITLES):
-                source.addItem(RULE_TITLES[key], key)
-            text = QtWidgets.QLineEdit()
-            field = QtWidgets.QLineEdit()
-            field.setPlaceholderText("field, as Subject")
-            result = QtWidgets.QLabel("")
-            result.setWordWrap(True)
-            row = {"source": source, "text": text, "field": field, "result": result}
-            layout.addWidget(QtWidgets.QLabel(name.capitalize()), line, 0)
-            layout.addWidget(source, line, 1)
-            layout.addWidget(text, line, 2)
-            layout.addWidget(field, line, 3)
-            line += 1
-            if name == "subject":
-                row["split"] = QtWidgets.QLineEdit()
-                row["split"].setPlaceholderText("split by, as _")
-                row["boxes"] = QtWidgets.QLineEdit()
-                row["boxes"].setPlaceholderText("boxes, as A, B, C, D")
-                row["short_ids"] = QtWidgets.QCheckBox("Complete short IDs")
-                row["short_ids"].setToolTip("046139_40 gives 046139 and 046140")
-                layout.addWidget(row["split"], line, 1)
-                layout.addWidget(row["boxes"], line, 2)
-                layout.addWidget(row["short_ids"], line, 3)
-                row["split"].editingFinished.connect(lambda name=name: self._emit(name))
-                row["boxes"].editingFinished.connect(lambda name=name: self._emit(name))
-                row["short_ids"].toggled.connect(lambda _, name=name: self._emit(name))
-                line += 1
-            layout.addWidget(result, line, 1, 1, 3)
-            line += 1
-            source.currentIndexChanged.connect(lambda _, name=name: self._source_changed(name))
-            text.editingFinished.connect(lambda name=name: self._emit(name))
-            field.editingFinished.connect(lambda name=name: self._emit(name))
-            self.rows[name] = row
-        self.dots = QtWidgets.QCheckBox("Turn _ and - into . (a name cannot hold _)")
-        self.dots.toggled.connect(self.dotsChanged)
-        layout.addWidget(self.dots, line, 0, 1, 4)
-        layout.setColumnStretch(2, 1)
+        self.commit = commit
+        self._headers = dict(headers or {})
+        self._frame = pd.DataFrame()
+        self._editable = lambda row, column: False
+        self._marks: dict = {}
 
-    def _source_changed(self, name: str) -> None:
-        self._show_fields(name)
-        self._emit(name)
+    def set_frame(self, frame: pd.DataFrame | None, editable=None, marks: dict | None = None):
+        """Show a frame (with a plain index).
 
-    def _show_fields(self, name: str) -> None:
-        row = self.rows[name]
-        source = row["source"].currentData()
-        row["text"].setPlaceholderText(RULE_TEXT.get(source, "pattern (optional)"))
-        row["field"].setVisible(source == "notes")
+        Args:
+            editable: ``(row, column) -> bool``, or None for none.
+            marks: ``(row, column)`` to ``("error" | "edited" | "off",
+                tooltip)``: an error is red, a cell edited by hand
+                italic, a cell that does not apply grey.
+        """
+        self.beginResetModel()
+        self._frame = pd.DataFrame() if frame is None else frame.reset_index(drop=True)
+        self._editable = editable or (lambda row, column: False)
+        self._marks = dict(marks or {})
+        self.endResetModel()
 
-    def rule(self, name: str) -> dict:
-        """The rule of a name, as the form holds it."""
-        row = self.rows[name]
-        source = row["source"].currentData()
-        text = row["text"].text().strip()
-        rule = {"from": source}
-        if source == "value":
-            rule["value"] = text
-        elif source == "start":
-            rule["format"] = text
-        elif text:
-            rule["pattern"] = text
-        if source == "notes":
-            rule["field"] = row["field"].text().strip()
-        if "split" in row:
-            if row["split"].text():
-                rule["split"] = row["split"].text()
-            boxes = [b.strip() for b in row["boxes"].text().split(",") if b.strip()]
-            if boxes:
-                rule["boxes"] = boxes
-            if row["short_ids"].isChecked():
-                rule["short_ids"] = True
-        return rule
+    def frame(self) -> pd.DataFrame:
+        return self._frame
 
-    def _emit(self, name: str) -> None:
-        self.ruleChanged.emit(name, self.rule(name))
+    def column_of(self, name: str) -> int:
+        return list(self._frame.columns).index(name)
 
-    def show_rules(self, rules: dict, dots: bool) -> None:
-        """Show the rules of a profile, without emitting a change."""
-        for name, row in self.rows.items():
-            rule = rules[name]
-            widgets = [w for w in row.values() if isinstance(w, QtWidgets.QWidget)]
-            for widget in widgets:
-                widget.blockSignals(True)
-            row["source"].setCurrentIndex(max(row["source"].findData(rule.source), 0))
-            row["text"].setText(rule.value if rule.source == "value"
-                                else rule.format if rule.source == "start" else rule.pattern)
-            row["field"].setText(rule.field)
-            if "split" in row:
-                row["split"].setText(rule.split)
-                row["boxes"].setText(", ".join(rule.boxes))
-                row["short_ids"].setChecked(rule.short_ids)
-            for widget in widgets:
-                widget.blockSignals(False)
-            self._show_fields(name)
-        self.dots.blockSignals(True)
-        self.dots.setChecked(dots)
-        self.dots.blockSignals(False)
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self._frame)
 
-    def show_results(self, names: dict | None, problems: dict | None) -> None:
-        """Show what the rules give for a source (``ImportSession.names_of``),
-        or nothing."""
-        for name, row in self.rows.items():
-            if names is None:
-                row["result"].setText("")
-                continue
-            if problems and name in problems:
-                row["result"].setStyleSheet(error_style())
-                row["result"].setText(problems[name])
-                continue
-            row["result"].setStyleSheet("")
-            values = names.get(name, {})
-            text = ", ".join(f"{box}: {v}" if box else v for box, v in values.items())
-            row["result"].setText(f"→ {text}" if text else "")
+    def columnCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self._frame.columns)
+
+    def _value(self, index):
+        return self._frame.iat[index.row(), index.column()]
+
+    def data(self, index, role=QtCore.Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        value = self._value(index)
+        column = self._frame.columns[index.column()]
+        mark = self._marks.get((index.row(), column))
+        if isinstance(value, (bool, np.bool_)):
+            if role == QtCore.Qt.ItemDataRole.CheckStateRole and self._editable(index.row(), column):
+                return (QtCore.Qt.CheckState.Checked if value
+                        else QtCore.Qt.CheckState.Unchecked)
+            if role == QtCore.Qt.ItemDataRole.DisplayRole:
+                return "" if self._editable(index.row(), column) else cell_text(value)
+            return None
+        if role in (QtCore.Qt.ItemDataRole.DisplayRole, QtCore.Qt.ItemDataRole.EditRole):
+            if value is None or (isinstance(value, float) and np.isnan(value)):
+                return ""
+            text = cell_text(value)
+            if role == QtCore.Qt.ItemDataRole.DisplayRole and column == "role" and not text:
+                return NO_ROLE
+            return text
+        if role == QtCore.Qt.ItemDataRole.ToolTipRole and mark is not None:
+            return mark[1]
+        if role == QtCore.Qt.ItemDataRole.ForegroundRole and mark is not None:
+            if mark[0] == "error":
+                return QtGui.QColor(colors().error)
+            if mark[0] == "off":
+                return QtGui.QColor(QtWidgets.QApplication.palette().color(
+                    QtGui.QPalette.ColorRole.PlaceholderText))
+        if role == QtCore.Qt.ItemDataRole.FontRole and mark is not None and mark[0] == "edited":
+            font = QtGui.QFont()
+            font.setItalic(True)
+            return font
+        return None
+
+    def flags(self, index):
+        flags = super().flags(index)
+        if index.isValid() and self._editable(index.row(), self._frame.columns[index.column()]):
+            if isinstance(self._value(index), (bool, np.bool_)):
+                flags |= QtCore.Qt.ItemFlag.ItemIsUserCheckable
+            else:
+                flags |= QtCore.Qt.ItemFlag.ItemIsEditable
+        return flags
+
+    def setData(self, index, value, role=QtCore.Qt.ItemDataRole.EditRole):
+        if not index.isValid() or self.commit is None:
+            return False
+        column = self._frame.columns[index.column()]
+        if role == QtCore.Qt.ItemDataRole.CheckStateRole:
+            value = QtCore.Qt.CheckState(value) == QtCore.Qt.CheckState.Checked
+        elif role != QtCore.Qt.ItemDataRole.EditRole:
+            return False
+        if value == self.data(index, QtCore.Qt.ItemDataRole.EditRole) and not isinstance(
+                value, bool):
+            return False
+        why = self.commit(index.row(), column, value)
+        if why:
+            self.refused.emit(why)
+            return False
+        return True
+
+    def headerData(self, section, orientation, role=QtCore.Qt.ItemDataRole.DisplayRole):
+        if role != QtCore.Qt.ItemDataRole.DisplayRole:
+            return None
+        if orientation == QtCore.Qt.Orientation.Horizontal:
+            name = str(self._frame.columns[section])
+            return self._headers.get(name, name)
+        return str(section + 1)
+
+
+class ChoiceDelegate(QtWidgets.QStyledItemDelegate):
+    """Edits the cells of some columns with a list to choose from.
+
+    Args:
+        choices: ``(row, column) -> [(text, value), ...]``, or None for
+            the usual text field.
+    """
+
+    def __init__(self, choices, parent=None):
+        super().__init__(parent)
+        self.choices = choices
+
+    def _choices(self, index):
+        column = index.model().frame().columns[index.column()]
+        return self.choices(index.row(), column)
+
+    def createEditor(self, parent, option, index):
+        choices = self._choices(index)
+        if choices is None:
+            return super().createEditor(parent, option, index)
+        combo = QtWidgets.QComboBox(parent)
+        combo.setEditable(any(value is None for _, value in choices))
+        for text, value in choices:
+            if value is not None:
+                combo.addItem(text, value)
+        return combo
+
+    def setEditorData(self, editor, index):
+        if not isinstance(editor, QtWidgets.QComboBox):
+            return super().setEditorData(editor, index)
+        current = index.model().data(index, QtCore.Qt.ItemDataRole.EditRole)
+        found = editor.findData(current)
+        if found >= 0:
+            editor.setCurrentIndex(found)
+        elif editor.isEditable():
+            editor.setEditText(current)
+
+    def setModelData(self, editor, model, index):
+        if not isinstance(editor, QtWidgets.QComboBox):
+            return super().setModelData(editor, model, index)
+        found = editor.findText(editor.currentText())
+        value = editor.itemData(found) if found >= 0 else editor.currentText()
+        model.setData(index, value)
+
+
+class TemplateEdit(QtWidgets.QLineEdit):
+    """The text field of a name template; ``focused`` says it was entered,
+    so that a part clicked goes into it."""
+
+    focused = QtCore.Signal()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.focused.emit()
 
 
 class ImportWindow(QtWidgets.QMainWindow):
-    """The Import tab: an import profile of a project, its plan, and the
-    import.
+    """The Import tab: an import profile of a project, in four steps, and
+    the import.
 
     Args:
         root: The project folder to open, or None.
@@ -371,9 +281,12 @@ class ImportWindow(QtWidgets.QMainWindow):
         self.import_job = None
         self.preview_job = None
         self._log_seen: dict = {}
-        self._selected_store = ""
         # the index in the plan of each row of the table of the plan
         self._plan_keys: list = []
+        # the template field that a part clicked goes into
+        self._target = None
+        self._template_shape = None
+        self.template_edits: dict = {}
         self._build()
         self.log_handler = QtLogHandler(logging.INFO)
         self.log_handler.emitter.record.connect(self.log.add)
@@ -417,57 +330,81 @@ class ImportWindow(QtWidgets.QMainWindow):
         self.redo_action.setShortcuts(
             [QtGui.QKeySequence.StandardKey.Redo, QtGui.QKeySequence("Ctrl+Y")]
         )
-        toolbar.addSeparator()
-        self.scan_action = toolbar.addAction("Scan", self.scan)
-        self.scan_action.setToolTip("Read the headers of the sources: what stores they have, "
-                                    "when they started, their fields")
 
-        self.panes = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        self.panes.setChildrenCollapsible(False)
-        for pane, title in ((self._source_pane(), "Source"), (self._stores_pane(), "Stores"),
-                            (self._names_pane(), "Names")):
-            box = QtWidgets.QGroupBox(title)
-            box_layout = QtWidgets.QVBoxLayout(box)
-            box_layout.setContentsMargins(4, 4, 4, 4)
-            box_layout.addWidget(pane)
-            self.panes.addWidget(box)
-        self.panes.setSizes([300, 420, 280])
-
-        right = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        right.addWidget(self._plan_pane())
-        preview = QtWidgets.QWidget()
-        preview_layout = QtWidgets.QVBoxLayout(preview)
-        preview_layout.setContentsMargins(0, 0, 0, 0)
-        self.preview_label = QtWidgets.QLabel("Select a row of a channel to see its recording.")
-        self.preview_label.setWordWrap(True)
-        self.trace = TraceView(gestures=False)
-        preview_layout.addWidget(self.preview_label)
-        preview_layout.addWidget(self.trace, 1)
-        right.addWidget(preview)
-        right.setSizes([560, 340])
-
-        main = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        main.addWidget(self.panes)
-        main.addWidget(right)
-        main.setStretchFactor(1, 1)
-        main.setSizes([520, 980])
-        self.setCentralWidget(main)
+        central = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(central)
+        self.project_label = QtWidgets.QLabel("No project is open: open one, or make a new one.")
+        self.project_label.setWordWrap(True)
+        layout.addWidget(self.project_label)
+        bar = QtWidgets.QHBoxLayout()
+        self.step_group = QtWidgets.QButtonGroup(self)
+        self.step_buttons = []
+        for i, title in enumerate(STEPS):
+            button = QtWidgets.QToolButton()
+            button.setText(f"{i + 1}  {title}")
+            button.setCheckable(True)
+            button.setAutoRaise(True)
+            font = button.font()
+            font.setPointSizeF(font.pointSizeF() * 1.15)
+            button.setFont(font)
+            self.step_group.addButton(button, i)
+            self.step_buttons.append(button)
+            bar.addWidget(button)
+            if i < len(STEPS) - 1:
+                bar.addWidget(QtWidgets.QLabel("›"))
+        bar.addStretch(1)
+        self.step_group.idClicked.connect(self.show_step)
+        layout.addLayout(bar)
+        self.hint = QtWidgets.QLabel("")
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        self.pages = QtWidgets.QStackedWidget()
+        for page in (self._source_page(), self._stores_page(), self._names_page(),
+                     self._plan_page()):
+            self.pages.addWidget(page)
+        layout.addWidget(self.pages, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.state = QtWidgets.QLabel("")
+        self.state.setWordWrap(True)
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setMaximumWidth(200)
+        self.cancel_button = QtWidgets.QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.cancel)
+        self.back_button = QtWidgets.QPushButton("Back")
+        self.back_button.clicked.connect(lambda: self.show_step(self.step() - 1))
+        self.next_button = QtWidgets.QPushButton("Next")
+        self.next_button.clicked.connect(lambda: self.show_step(self.step() + 1))
+        row.addWidget(self.state, 1)
+        row.addWidget(self.progress)
+        row.addWidget(self.cancel_button)
+        row.addSpacing(20)
+        row.addWidget(self.back_button)
+        row.addWidget(self.next_button)
+        layout.addLayout(row)
+        self.setCentralWidget(central)
 
         self.log = LogPane()
         dock = QtWidgets.QDockWidget("Log", self)
         dock.setObjectName("import log")
         dock.setWidget(self.log)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, dock)
-        self.resizeDocks([dock], [110], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([dock], [90], QtCore.Qt.Orientation.Vertical)
+        self.show_step(0)
         self._update_actions()
 
-    def _source_pane(self) -> QtWidgets.QWidget:
-        pane = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(pane)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.project_label = QtWidgets.QLabel("No project is open: open one, or make a new one.")
-        self.project_label.setWordWrap(True)
-        layout.addWidget(self.project_label)
+    @staticmethod
+    def _table(model) -> QtWidgets.QTableView:
+        view = QtWidgets.QTableView()
+        view.setModel(model)
+        view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        view.verticalHeader().setDefaultSectionSize(
+            view.fontMetrics().height() + 8)
+        return view
+
+    def _source_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
         form = QtWidgets.QFormLayout()
         self.format_box = QtWidgets.QComboBox()
         for name, title in formats().items():
@@ -478,77 +415,119 @@ class ImportWindow(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout()
         self.folder = QtWidgets.QLineEdit()
         self.folder.setPlaceholderText("sourcedata of the project")
-        self.folder.setToolTip("The folder of the sources: the instrument storage, or a "
-                               "folder of the project")
         self.folder.editingFinished.connect(
             lambda: self._change(lambda s: s.update(source_root=self.folder.text().strip())))
-        browse = QtWidgets.QToolButton()
-        browse.setText("…")
+        browse = QtWidgets.QPushButton("Choose…")
         browse.clicked.connect(self._choose_folder)
         row.addWidget(self.folder, 1)
         row.addWidget(browse)
-        form.addRow("Folder", row)
+        form.addRow("Folder of the sources", row)
         self.include = QtWidgets.QLineEdit()
         self.include.setPlaceholderText("every source; or patterns, as Rig1-*/*")
         self.include.editingFinished.connect(
             lambda: self._change(lambda s: s.update(include=self.include.text().split(","))))
-        form.addRow("Include", self.include)
+        form.addRow("Only these", self.include)
         self.copy_sources = QtWidgets.QCheckBox("Copy each source into sourcedata/ first")
         self.copy_sources.toggled.connect(
             lambda on: self._change(lambda s: s.update(copy_sources=on)))
         form.addRow("", self.copy_sources)
         layout.addLayout(form)
+        row = QtWidgets.QHBoxLayout()
+        self.scan_button = QtWidgets.QPushButton("Scan the sources")
+        self.scan_button.clicked.connect(self.scan)
+        row.addWidget(self.scan_button)
         self.sources_label = QtWidgets.QLabel("Not scanned yet.")
-        layout.addWidget(self.sources_label)
+        row.addWidget(self.sources_label, 1)
+        layout.addLayout(row)
         self.sources_model = FrameModel()
-        self.sources_view = QtWidgets.QTableView()
-        self.sources_view.setModel(self.sources_model)
-        self.sources_view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.sources_view.selectionModel().selectionChanged.connect(lambda *_: self._show_names())
+        self.sources_view = self._table(self.sources_model)
+        self.sources_view.setToolTip("Right-click a source to leave it out of the import")
         self.sources_view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.sources_view.customContextMenuRequested.connect(self._sources_menu)
         layout.addWidget(self.sources_view, 1)
-        return pane
+        return page
 
-    def _stores_pane(self) -> QtWidgets.QWidget:
-        pane = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        self.stores_model = FrameModel()
-        self.stores_view = QtWidgets.QTableView()
-        self.stores_view.setModel(self.stores_model)
-        self.stores_view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.stores_view.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
-        self.stores_view.selectionModel().selectionChanged.connect(lambda *_: self._store_selected())
-        self.store_form = StoreForm()
-        self.store_form.applied.connect(self._store_applied)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.store_form)
-        pane.addWidget(self.stores_view)
-        pane.addWidget(scroll)
-        return pane
+    def _stores_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        self.stores_model = EditableModel(self._commit_store, STORE_HEADERS)
+        self.stores_model.refused.connect(lambda why: self._set_state(why, error=True))
+        self.stores_view = self._table(self.stores_model)
+        self.stores_view.setItemDelegate(ChoiceDelegate(self._store_choices, self.stores_view))
+        self.stores_view.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
+            | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
+            | QtWidgets.QAbstractItemView.EditTrigger.AnyKeyPressed)
+        layout.addWidget(self.stores_view, 1)
+        return page
 
-    def _names_pane(self) -> QtWidgets.QWidget:
-        pane = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(pane)
+    def _names_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        page.setChildrenCollapsible(False)
+        top = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(top)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.names_form = NamesForm()
-        self.names_form.ruleChanged.connect(
-            lambda name, rule: self._change(lambda s: s.set_name_rule(name, rule)))
-        self.names_form.dotsChanged.connect(
-            lambda on: self._change(lambda s: s.update(dots=on)))
-        self.names_message = QtWidgets.QLabel("Select a source to see the names it gets.")
-        self.names_message.setWordWrap(True)
-        layout.addWidget(self.names_form)
-        layout.addWidget(self.names_message)
-        layout.addStretch(1)
-        return pane
+        layout.addWidget(QtWidgets.QLabel("<b>What the scan found</b>"))
+        self.metadata_model = FrameModel()
+        self.metadata_view = self._table(self.metadata_model)
+        self.metadata_view.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectItems)
+        self.metadata_view.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.metadata_view.selectionModel().currentChanged.connect(
+            lambda *_: self._show_parts())
+        layout.addWidget(self.metadata_view, 1)
+        self.parts_row = QtWidgets.QHBoxLayout()
+        self.parts_label = QtWidgets.QLabel("Click a value to see its parts.")
+        self.parts_row.addWidget(self.parts_label)
+        self.parts_row.addStretch(1)
+        layout.addLayout(self.parts_row)
+        self.part_buttons: list = []
+        page.addWidget(top)
 
-    def _plan_pane(self) -> QtWidgets.QWidget:
-        pane = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(pane)
+        middle = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(middle)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QtWidgets.QLabel("<b>The names</b>"))
+        self.templates = QtWidgets.QGridLayout()
+        self.templates.setColumnStretch(1, 1)
+        layout.addLayout(self.templates)
+        row = QtWidgets.QHBoxLayout()
+        self.short_ids = QtWidgets.QCheckBox("Complete short subject IDs (046139 and 40 give "
+                                             "046139 and 046140)")
+        self.short_ids.toggled.connect(lambda on: self._change(lambda s: s.set_short_ids(on)))
+        self.dots = QtWidgets.QCheckBox("Turn _ and - into . (a name cannot hold _)")
+        self.dots.toggled.connect(lambda on: self._change(lambda s: s.update(dots=on)))
+        row.addWidget(self.short_ids)
+        row.addWidget(self.dots)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(1)
+        page.addWidget(middle)
+
+        bottom = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(bottom)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QtWidgets.QLabel("<b>What each source gets</b> (double-click a name "
+                                          "to type it in)"))
+        self.names_model = EditableModel(self._commit_names)
+        self.names_model.refused.connect(lambda why: self._set_state(why, error=True))
+        self.names_view = self._table(self.names_model)
+        self.names_view.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
+            | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed)
+        layout.addWidget(self.names_view, 1)
+        page.addWidget(bottom)
+        page.setSizes([300, 200, 300])
+        return page
+
+    def _plan_page(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        top = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(top)
         layout.setContentsMargins(0, 0, 0, 0)
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel("<b>Plan</b>"))
+        row.addWidget(QtWidgets.QLabel("Show"))
         self.filter_box = QtWidgets.QComboBox()
         self.filter_box.addItem("every row", "")
         for status in STATUSES:
@@ -560,11 +539,7 @@ class ImportWindow(QtWidgets.QMainWindow):
         row.addWidget(self.summary, 1)
         layout.addLayout(row)
         self.plan_model = FrameModel()
-        self.plan_view = QtWidgets.QTableView()
-        self.plan_view.setModel(self.plan_model)
-        self.plan_view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.plan_view.setToolTip("Double-click a name, a label, a channel, a type, a reference "
-                                  "or an events file to change it; * marks a change by hand")
+        self.plan_view = self._table(self.plan_model)
         self.plan_view.doubleClicked.connect(self._cell_double_clicked)
         self.plan_view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.plan_view.customContextMenuRequested.connect(self._plan_menu)
@@ -580,8 +555,6 @@ class ImportWindow(QtWidgets.QMainWindow):
         self.overwrite = QtWidgets.QCheckBox("Overwrite every file that exists")
         self.import_button = QtWidgets.QPushButton("Import")
         self.import_button.clicked.connect(lambda: self.start_import())
-        self.cancel_button = QtWidgets.QPushButton("Cancel")
-        self.cancel_button.clicked.connect(self.cancel)
         self.preprocess_button = QtWidgets.QPushButton("Open in Preprocessing")
         self.preprocess_button.clicked.connect(
             lambda: self.preprocessRequested.emit(str(self.session.dataset.root)))
@@ -590,18 +563,38 @@ class ImportWindow(QtWidgets.QMainWindow):
             row.addWidget(widget)
         row.addStretch(1)
         row.addWidget(self.import_button)
-        row.addWidget(self.cancel_button)
         row.addWidget(self.preprocess_button)
         layout.addLayout(row)
-        row = QtWidgets.QHBoxLayout()
-        self.progress = QtWidgets.QProgressBar()
-        self.progress.setTextVisible(False)
-        self.state = QtWidgets.QLabel("")
-        self.state.setWordWrap(True)
-        row.addWidget(self.progress)
-        row.addWidget(self.state, 1)
-        layout.addLayout(row)
-        return pane
+        page.addWidget(top)
+        preview = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(preview)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.preview_label = QtWidgets.QLabel("Select a row of a channel to see its recording.")
+        self.preview_label.setWordWrap(True)
+        self.trace = TraceView(gestures=False)
+        layout.addWidget(self.preview_label)
+        layout.addWidget(self.trace, 1)
+        page.addWidget(preview)
+        page.setSizes([520, 300])
+        return page
+
+    # ------------------------------------------------------------------
+    # The steps
+
+    def step(self) -> int:
+        """The step shown, from 0."""
+        return self.pages.currentIndex()
+
+    def show_step(self, step: int) -> None:
+        """Show one of the four steps (0 to 3)."""
+        step = max(0, min(int(step), len(STEPS) - 1))
+        self.pages.setCurrentIndex(step)
+        self.step_buttons[step].setChecked(True)
+        self.hint.setText(_HINTS[STEPS[step]])
+        self.back_button.setEnabled(step > 0)
+        self.next_button.setVisible(step < len(STEPS) - 1)
+        if step < len(STEPS) - 1:
+            self.next_button.setText(f"Next: {STEPS[step + 1]}")
 
     # ------------------------------------------------------------------
     # The project and the profile
@@ -627,11 +620,13 @@ class ImportWindow(QtWidgets.QMainWindow):
         """Open a project: its first import profile, or a new one."""
         self.cancel()
         self.session = ImportSession(root)
-        self.project_label.setText(str(self.session.dataset.root))
+        self.project_label.setText(f"Project: {self.session.dataset.root}")
         self.setWindowTitle(f"behapy: import {self.session.dataset.root}")
         self.preprocess_button.setEnabled(False)
         self._set_state("")
+        self._template_shape = None
         self.show_profile()
+        self.show_step(0)
         logger.info(f"Opened the project {self.session.dataset.root} for import.")
         self.projectOpened.emit(str(self.session.dataset.root))
 
@@ -647,6 +642,7 @@ class ImportWindow(QtWidgets.QMainWindow):
             self.session.open_profile(name)
         except (OSError, ValueError) as e:
             self._set_state(f"The profile {name} cannot be read: {e}", error=True)
+        self._template_shape = None
         self.show_profile()
 
     def _new_profile(self) -> None:
@@ -664,7 +660,9 @@ class ImportWindow(QtWidgets.QMainWindow):
             self._set_state(str(e), error=True)
             return
         self.session.save_profile()
+        self._template_shape = None
         self.show_profile()
+        self.show_step(0)
 
     def _from_map(self) -> None:
         if self.session is None:
@@ -703,19 +701,21 @@ class ImportWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # Changes
 
-    def _change(self, edit) -> None:
-        """Run an edit of the session, write the profile, and show it."""
+    def _change(self, edit) -> bool:
+        """Run an edit of the session, write the profile, and show it.
+        Returns whether it changed the profile."""
         if self.session is None:
-            return
+            return False
         try:
             changed = edit(self.session)
         except (ValueError, KeyError, OSError) as e:
             self._set_state(str(e).strip("'\""), error=True)
             self.show_profile()
-            return
+            return False
         if changed:
             self._saved()
         self.show_profile()
+        return bool(changed)
 
     def _saved(self) -> None:
         try:
@@ -733,14 +733,24 @@ class ImportWindow(QtWidgets.QMainWindow):
             self._saved()
             self.show_profile()
 
-    def _store_applied(self, store: str, role: str, previous_box: str, values: dict) -> None:
-        self._change(lambda s: s.assign_store(store, role, previous_box, **values))
+    def set_store(self, store: str, in_box: str = "", **values) -> bool:
+        """Change the role of a store (``ImportSession.set_store``)."""
+        return self._change(lambda s: s.set_store(store, in_box, **values))
+
+    def set_names(self, source: str, box: str = "", **values) -> bool:
+        """Type in names of a source (``ImportSession.set_names``)."""
+        return self._change(lambda s: s.set_names(source, box, **values))
+
+    def set_template(self, name: str, template) -> bool:
+        """Set the template of a name (``ImportSession.set_name``)."""
+        return self._change(lambda s: s.set_name(name, template))
 
     # ------------------------------------------------------------------
     # Showing the profile, the scan and the plan
 
     def show_profile(self) -> None:
-        """Show the profile, the sources, the stores and the plan."""
+        """Show the profile, the sources, the stores, the names and the
+        plan."""
         session = self.session
         if session is None:
             self._update_actions()
@@ -759,12 +769,15 @@ class ImportWindow(QtWidgets.QMainWindow):
             if not widget.hasFocus():
                 widget.setText(value)
         self.format_box.setCurrentIndex(max(self.format_box.findData(profile.format), 0))
-        self.copy_sources.blockSignals(True)
-        self.copy_sources.setChecked(profile.copy_sources)
-        self.copy_sources.blockSignals(False)
-        self.names_form.show_rules(profile.names, profile.dots)
+        for box, on in ((self.copy_sources, profile.copy_sources),
+                        (self.short_ids, profile.short_ids), (self.dots, profile.dots)):
+            box.blockSignals(True)
+            box.setChecked(on)
+            box.blockSignals(False)
         self._show_sources()
         self._show_stores()
+        self._show_metadata()
+        self._show_templates()
         self._show_names()
         self.show_plan()
         self._update_actions()
@@ -772,7 +785,8 @@ class ImportWindow(QtWidgets.QMainWindow):
     def _show_sources(self) -> None:
         session = self.session
         table = session.sources_table()
-        selected = self._selected_source()
+        # what the scan found in each source is the table of the Names step
+        table = table.loc[:, [c for c in table.columns if not c.startswith("notes.")]]
         self.sources_model.set_frame(table if len(table) else None)
         if session.sources:
             problems = sum(1 for s in session.sources if s.problem)
@@ -780,11 +794,8 @@ class ImportWindow(QtWidgets.QMainWindow):
                 f"{len(session.sources)} sources in {session.source_root()}"
                 + (f", {problems} that cannot be scanned" if problems else "") + ".")
         else:
-            self.sources_label.setText(f"Not scanned yet: Scan reads {session.source_root()}.")
-        if selected is not None and len(table):
-            rows = table.index[table["source"] == selected]
-            if len(rows):
-                self.sources_view.selectRow(int(rows[0]))
+            self.sources_label.setText(f"Not scanned yet: the scan reads "
+                                       f"{session.source_root()}.")
         self.sources_view.resizeColumnsToContents()
 
     def _selected_source(self):
@@ -794,50 +805,225 @@ class ImportWindow(QtWidgets.QMainWindow):
             return None
         return frame["source"].iloc[rows[0].row()]
 
+    # -- the stores
+
     def _show_stores(self) -> None:
         stores = self.session.stores()
-        self.stores_model.set_frame(stores if len(stores) else None)
+        frame = stores.loc[:, list(STORE_SHOWN)]
+        marks = {}
+        for i, row in frame.iterrows():
+            role = row["role"]
+            for column in STREAM_COLUMNS + EVENT_COLUMNS:
+                applies = ((role in STREAM_TYPES and column in STREAM_COLUMNS)
+                           or (role == "events" and column in EVENT_COLUMNS))
+                if not applies:
+                    marks[(i, column)] = ("off", "Give the store a role first"
+                                          if not role else "Not for this role")
+        self.stores_model.set_frame(frame if len(frame) else None,
+                                    editable=self._store_editable, marks=marks)
         self.stores_view.resizeColumnsToContents()
-        if self._selected_store and self._selected_store in set(stores["store"]):
-            selection = self.stores_view.selectionModel()
-            selection.blockSignals(True)
-            self.stores_view.selectRow(int(np.flatnonzero(stores["store"] == self._selected_store)[0]))
-            selection.blockSignals(False)
-        self._show_store_form()
 
-    def _store_selected(self) -> None:
-        rows = self.stores_view.selectionModel().selectedRows()
-        frame = self.stores_model.frame()
-        self._selected_store = frame["store"].iloc[rows[0].row()] if rows and len(frame) else ""
-        self._show_store_form()
+    def _store_editable(self, row: int, column: str) -> bool:
+        role = self.stores_model.frame().at[row, "role"]
+        if column == "role":
+            return True
+        if role in STREAM_TYPES:
+            return column in STREAM_COLUMNS
+        if role == "events":
+            return column in EVENT_COLUMNS
+        return False
 
-    def _show_store_form(self) -> None:
+    def _store_choices(self, row: int, column: str):
         if self.session is None:
-            return
-        profile = self.session.profile
-        store = self._selected_store
-        roles = [r for r in profile.streams + profile.events if r.store == store]
-        role = roles[0] if roles else None
-        box = getattr(role, "box", "")
-        channels = [r.channel for r in profile.streams if r.box in (box, "") and r.channel]
-        self.store_form.show_store(store, role, importer(profile.format).decodes, channels)
+            return None
+        if column == "role":
+            return [(role or NO_ROLE, role) for role in ROLES]
+        if column == "decode":
+            return [(d, d) for d in importer(self.session.profile.format).decodes]
+        if column == "reference":
+            frame = self.stores_model.frame()
+            box, own = frame.at[row, "box"], frame.at[row, "channel"]
+            channels = sorted({c for c, b, r in zip(frame["channel"], frame["box"], frame["role"])
+                               if c and c != own and r in STREAM_TYPES and b in (box, "")})
+            return [("", "")] + [(c, c) for c in channels] + [("", None)]
+        return None
 
-    def select_store(self, store: str) -> None:
-        """Select a store in the table of stores (and show it in the form)."""
+    def _commit_store(self, row: int, column: str, value) -> str:
         frame = self.stores_model.frame()
-        rows = np.flatnonzero(frame["store"] == store) if len(frame) else []
-        if len(rows):
-            self.stores_view.selectRow(int(rows[0]))
+        store, box = frame.at[row, "store"], frame.at[row, "box"]
+        if column == "store_channel":
+            text = str(value).strip()
+            if text and not text.isdigit():
+                return f"The store channel is a number, not {text!r}."
+            value = int(text) if text else None
+        try:
+            self.session.set_store(store, box, **{column: value})
+        except ValueError as e:
+            return f"{store}: {e}"
+        self._saved()
+        QtCore.QTimer.singleShot(0, self.show_profile)
+        return ""
+
+    # -- the names
+
+    def _show_metadata(self) -> None:
+        metadata = self.session.metadata()
+        current = self.metadata_view.currentIndex()
+        self.metadata_model.set_frame(metadata if len(metadata) else None)
+        self.metadata_view.resizeColumnsToContents()
+        if current.isValid() and current.row() < self.metadata_model.rowCount() \
+                and current.column() < self.metadata_model.columnCount():
+            self.metadata_view.setCurrentIndex(
+                self.metadata_model.index(current.row(), current.column()))
+
+    def select_value(self, source: str, field: str) -> None:
+        """Select a value of the metadata table, and show its parts."""
+        frame = self.metadata_model.frame()
+        rows = np.flatnonzero(frame["source"] == source)
+        self.metadata_view.setCurrentIndex(
+            self.metadata_model.index(int(rows[0]), list(frame.columns).index(field)))
+
+    def _show_parts(self) -> None:
+        for button in self.part_buttons:
+            self.parts_row.removeWidget(button)
+            button.deleteLater()
+        self.part_buttons = []
+        index = self.metadata_view.currentIndex()
+        frame = self.metadata_model.frame()
+        if not index.isValid() or self.session is None or not len(frame):
+            self.parts_label.setText("Click a value to see its parts.")
+            return
+        source = frame["source"].iloc[index.row()]
+        field = frame.columns[index.column()]
+        try:
+            parts = self.session.parts_of(source, field)
+        except KeyError:
+            self.parts_label.setText(f"{source} has no {field}.")
+            return
+        self.parts_label.setText("Click one to put it in the name being edited:")
+        for i, (reference, text) in enumerate(parts):
+            button = QtWidgets.QPushButton(f"{{{reference}}}  {text}")
+            button.setToolTip(f"Puts {{{reference}}} in the name being edited")
+            button.clicked.connect(lambda _, r=reference: self.insert_reference(r))
+            self.parts_row.insertWidget(1 + i, button)
+            self.part_buttons.append(button)
+
+    def insert_reference(self, reference: str) -> None:
+        """Put ``{reference}`` in the template field last entered (the
+        subject when none was), and take the template."""
+        edits = self._all_template_edits()
+        if not edits:
+            return
+        edit = self._target if self._target in edits else edits[0]
+        edit.insert(f"{{{reference}}}")
+        self._take_template(edit.property("name"))
+        edit.setFocus()
+
+    def part_texts(self) -> list:
+        """The texts of the parts shown (for scripts and tests)."""
+        return [b.text() for b in self.part_buttons]
+
+    def _all_template_edits(self) -> list:
+        return [e for edits in self.template_edits.values() for e in edits.values()]
+
+    def _show_templates(self) -> None:
+        session = self.session
+        names = session.profile.names
+        boxes = session.boxes()
+        shape = (tuple(boxes), tuple((n, tuple(names[n]) if isinstance(names.get(n), dict)
+                                      else None) for n in NAME_FIELDS))
+        if shape != self._template_shape:
+            self._build_templates(names, boxes)
+            self._template_shape = shape
+        for name, edits in self.template_edits.items():
+            template = names.get(name, "")
+            for box, edit in edits.items():
+                text = template.get(box, "") if isinstance(template, dict) else template
+                if not edit.hasFocus() and edit.text() != text:
+                    edit.setText(text)
+        self.short_ids.setVisible(isinstance(names.get("subject"), dict))
+
+    def _build_templates(self, names: dict, boxes: list) -> None:
+        while self.templates.count():
+            item = self.templates.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+            elif item.layout() is not None:
+                while item.layout().count():
+                    inner = item.layout().takeAt(0)
+                    if inner.widget() is not None:
+                        inner.widget().deleteLater()
+        self.template_edits = {}
+        self.per_box = {}
+        for line, name in enumerate(NAME_FIELDS):
+            template = names.get(name, "")
+            self.templates.addWidget(QtWidgets.QLabel(name.capitalize()), line, 0)
+            row = QtWidgets.QHBoxLayout()
+            edits = {}
+            keys = list(template) if isinstance(template, dict) else [""]
+            for box in keys:
+                if box:
+                    row.addWidget(QtWidgets.QLabel(f"box {box}"))
+                edit = TemplateEdit()
+                edit.setProperty("name", name)
+                edit.setPlaceholderText("text, and parts clicked above, as {path.2}")
+                edit.focused.connect(lambda e=edit: setattr(self, "_target", e))
+                edit.editingFinished.connect(lambda n=name: self._take_template(n))
+                row.addWidget(edit, 1)
+                edits[box] = edit
+            self.templates.addLayout(row, line, 1)
+            per_box = QtWidgets.QCheckBox("per box")
+            per_box.setToolTip("A template for each box of the rig")
+            per_box.setChecked(isinstance(template, dict))
+            per_box.setVisible(bool(boxes) or isinstance(template, dict))
+            per_box.toggled.connect(
+                lambda on, n=name: self._change(lambda s: s.set_per_box(n, on)))
+            self.templates.addWidget(per_box, line, 2)
+            self.template_edits[name] = edits
+            self.per_box[name] = per_box
+
+    def _take_template(self, name: str) -> None:
+        edits = self.template_edits.get(name, {})
+        if list(edits) == [""]:
+            template = edits[""].text()
+        else:
+            template = {box: edit.text() for box, edit in edits.items()}
+        current = self.session.profile.names.get(name, "")
+        if template != current:
+            self.set_template(name, template)
 
     def _show_names(self) -> None:
-        source = self._selected_source() if self.session is not None else None
-        if source is None:
-            self.names_form.show_results(None, None)
-            self.names_message.setText("Select a source to see the names it gets.")
-            return
-        names, problems = self.session.names_of(source)
-        self.names_form.show_results(names, problems)
-        self.names_message.setText(f"The names of {source}:")
+        table = self.session.names_table()
+        frame = table.loc[:, ["source", "box", *NAME_FIELDS]]
+        if not any(table["box"]):
+            frame = frame.drop(columns="box")
+        marks = {}
+        for i, row in table.iterrows():
+            edited = set(filter(None, row["edited"].split(",")))
+            for name in NAME_FIELDS:
+                if name in edited:
+                    marks[(i, name)] = ("edited", "Typed in by hand; empty takes it back")
+                elif not row[name]:
+                    problem = next((p for p in row["problem"].split("; ") if f"no {name}" in p),
+                                   row["problem"])
+                    marks[(i, name)] = ("error", problem)
+        self.names_model.set_frame(frame if len(frame) else None,
+                                   editable=lambda r, c: c in NAME_FIELDS, marks=marks)
+        self.names_view.resizeColumnsToContents()
+
+    def _commit_names(self, row: int, column: str, value) -> str:
+        frame = self.names_model.frame()
+        source = frame.at[row, "source"]
+        box = frame.at[row, "box"] if "box" in frame.columns else ""
+        try:
+            self.session.set_names(source, box, **{column: str(value)})
+        except ValueError as e:
+            return str(e)
+        self._saved()
+        QtCore.QTimer.singleShot(0, self.show_profile)
+        return ""
+
+    # -- the plan
 
     def show_plan(self) -> None:
         """Show the plan, its summary and its problems."""
@@ -861,11 +1047,15 @@ class ImportWindow(QtWidgets.QMainWindow):
         counts = self.session.counts()
         sources = plan["source"].nunique() if len(plan) else 0
         if counts:
-            self.summary.setText(
-                f"{len(plan)} rows from {sources} sources: "
-                + ", ".join(f"{counts[s]} {s}" for s in STATUSES if s in counts) + ".")
+            text = (f"{len(plan)} rows from {sources} sources: "
+                    + ", ".join(f"{counts[s]} {s}" for s in STATUSES if s in counts) + ".")
         else:
-            self.summary.setText("No rows: scan the sources, and give their stores roles.")
+            text = "No rows yet: scan the sources and give their stores roles."
+        self.summary.setText(text)
+        self.step_buttons[3].setText(
+            f"4  Plan and import ({counts.get('new', 0)} new"
+            + (f", {counts['problem']} problems" if counts.get("problem") else "") + ")"
+            if counts else "4  Plan and import")
         self.problems.clear()
         for i in plan.index[status == "problem"]:
             row = plan.loc[i]
@@ -912,9 +1102,6 @@ class ImportWindow(QtWidgets.QMainWindow):
 
     def _problem_clicked(self, item) -> None:
         self.select_row(item.data(QtCore.Qt.ItemDataRole.UserRole))
-
-    # ------------------------------------------------------------------
-    # Edits of the plan
 
     def _cell_double_clicked(self, index) -> None:
         column = self.plan_model.headerData(index.column(), QtCore.Qt.Orientation.Horizontal)
@@ -1160,13 +1347,16 @@ class ImportWindow(QtWidgets.QMainWindow):
     def _update_actions(self) -> None:
         open_ = self.session is not None
         busy = self._busy()
-        for action in (self.new_profile_action, self.map_action, self.scan_action):
+        for action in (self.new_profile_action, self.map_action):
             action.setEnabled(open_ and not busy)
+        self.scan_button.setEnabled(open_ and not busy)
         self.undo_action.setEnabled(open_ and self.session.can_undo())
         self.redo_action.setEnabled(open_ and self.session.can_redo())
         self.profile_box.setEnabled(open_ and not busy)
         self.import_button.setEnabled(open_ and not busy)
-        self.cancel_button.setEnabled(busy)
+        self.cancel_button.setVisible(busy)
+        self.progress.setVisible(busy)
+        self.pages.setEnabled(open_)
         if not open_:
             self.preprocess_button.setEnabled(False)
 

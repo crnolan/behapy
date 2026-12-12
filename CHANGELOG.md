@@ -598,8 +598,13 @@ preprocess again under a new derivative name.
   `behapy.importers` import instrument data with an import profile,
   `etc/import/<name>.json` (`Dataset.import_profiles`,
   `load_import_profile`, `save_import_profile`): the format, the folder
-  of the sources, what each store becomes, and rules for the names, per
-  box of a rig, with edits by hand kept by the path of the source. The
+  of the sources, what each store becomes, and a template for each name
+  (or one per box of a rig), with edits by hand kept by the path of the
+  source. A template is text with the values the scan found in braces:
+  the folders of the path (`{path.2}`, `{path.-1}`), the fields of the
+  header (`{Subject}`), the start (`{start:%Y%m%d}`), and their parts
+  split at `_ - .` and spaces (`{Subject.2}`, `{path.-1.1}`);
+  `short_ids` completes short subject IDs from the first box. The
   sources are scanned (headers only), the plan is checked before
   anything is written, and each row has a status: new, imported, source
   changed, exists, skipped or problem. Only new rows are written unless
@@ -623,20 +628,25 @@ preprocess again under a new derivative name.
 - `Dataset.create(root)` makes the folders of a new project.
 - `profile_from_map(..., keep_names=True)` keeps the names of each block
   of a session map as edits, so that the plan of the profile gives the
-  rows of the map and the rules name the blocks that the map does not
-  have.
+  rows of the map and the templates name the blocks that the map does
+  not have.
 - `behapy.workbench.ImportSession` is the import of a project without a
   window: the profile edited with undo and redo (the roles of the
-  stores, the rules of the names, edits of rows, rows and sources left
-  out, a profile made from a session map), the scan, the plan with its
-  status, the names a source gets, what an import would replace (with
+  stores as rows of a table, the templates of the names, names typed in
+  by hand per source or box, edits of rows, rows and sources left out,
+  a profile made from a session map), the scan, the values each source
+  holds and their parts, the plan with its status, the names each
+  source gets, what an import would replace (with
   the rejected intervals and the stored results that depend on it), a
   preview of the channels of a recording, and the import, as calls for
   the worker processes of a window.
-- The desktop app has an Import tab, the first of three: the source and
-  its scan, the stores with a form for the role of each, the rules of
-  the names with what they give the selected source, and the plan with
-  the status of each row, its problems, edits by hand (a double click on
+- The desktop app has an Import tab, the first of three, in four steps:
+  the source and its scan; the stores, each given its role in a table;
+  the names, as templates filled by clicking the parts of the values in
+  a table of what the scan found, with the names each source gets
+  below, typed in by hand for names the files and paths do not hold;
+  and the plan with the status of each row, its problems, edits by hand
+  (a double click on
   a name, label, channel, type, reference or events file; a right click
   to leave rows or sources out), and the channels of the selected
   recording as recorded. The profile is written at every change, with

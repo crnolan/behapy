@@ -16,12 +16,13 @@ pytest.importorskip("pyqtgraph")
 pytest.importorskip("pytestqt")
 pytest.importorskip("tdt")
 
-from PySide6 import QtWidgets  # noqa: E402
+import numpy as np  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from behapy.dataset import Dataset, RecordingId  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
 from behapy.desktop.importing import ImportWindow  # noqa: E402
-from behapy.importers import EventStore, NameRule, StreamStore  # noqa: E402
+from behapy.importers import EventStore, StreamStore  # noqa: E402
 from behapy.workbench.jobs import PROGRESS, Job, JobPool, JobState  # noqa: E402
 
 import test_importers  # noqa: E402
@@ -106,89 +107,179 @@ def _key(w, source, store):
     return plan.index[(plan["source"] == source) & (plan["store"] == store)][0]
 
 
-def test_a_profile_made_in_the_tab(importing, project):
+def _settle():
+    QtWidgets.QApplication.processEvents()
+
+
+def _set(model, row, column, value, role=QtCore.Qt.ItemDataRole.EditRole):
+    """An edit of a cell, as the table makes it."""
+    done = model.setData(model.index(row, model.column_of(column)), value, role)
+    _settle()
+    return done
+
+
+def _cell(model, row, column, role=QtCore.Qt.ItemDataRole.DisplayRole):
+    return model.data(model.index(row, model.column_of(column)), role)
+
+
+def _store_row(w, store, box=""):
+    frame = w.stores_model.frame()
+    return int(np.flatnonzero((frame["store"] == store) & (frame["box"] == box))[0])
+
+
+EDITABLE = QtCore.Qt.ItemFlag.ItemIsEditable
+
+
+def test_the_steps(importing, project):
     w = importing(project)
-    assert (w.session.name, w.profile_box.currentText()) == ("fp", "fp")
+    assert w.step() == 0
+    assert [b.text() for b in w.step_buttons] == [
+        "1  Source", "2  Stores", "3  Names", "4  Plan and import"]
+    w.next_button.click()
+    assert (w.step(), w.next_button.text()) == (1, "Next: Names")
+    w.step_buttons[3].click()
+    assert w.step() == 3
+    assert not w.next_button.isVisible()
+    w.back_button.click()
+    assert w.step() == 2
+
+
+def test_the_stores_given_roles_in_the_table(importing, project):
+    w = importing(project)
     w.new_profile("rig1")
-    assert w.session.profiles() == ["rig1"]
     w.set_folder(project / "src")
     assert (w.session.profile.source_root, w.folder.text()) == ("src", "src")
     _scanned(w)
     assert w.sources_model.rowCount() == 2
     assert w.sources_label.text().startswith("2 sources in ")
-    assert list(w.stores_model.frame()["store"]) == [
-        "A405", "A465", "B405", "B465", "Cam1", "PrtA", "PrtB"]
-    assert "No rows" in w.summary.text()
+    model = w.stores_model
+    assert list(model.frame()["store"]) == ["A405", "A465", "B405", "B465", "Cam1", "PrtA",
+                                            "PrtB"]
+    row = _store_row(w, "A465")
+    assert _cell(model, row, "role") == "leave out"
+    assert model.flags(model.index(row, model.column_of("role"))) & EDITABLE
+    # a store without a role has nothing else to edit
+    assert not model.flags(model.index(row, model.column_of("channel"))) & EDITABLE
+    assert [v for _, v in w._store_choices(row, "role")] == [
+        "", "signal", "isosbestic", "control", "ratiometric", "events"]
 
-    # a role given in the form, written at once
-    form = w.store_form
-    w.select_store("A465")
-    assert form.title.text() == "<b>A465</b>"
-    form.role.setCurrentIndex(form.role.findData("signal"))
-    form.box.setText("A")
-    form.channel.setText("GCaMP")
-    form.reference.setCurrentText("iso")
-    form.label.setText("DLS")
-    form.set_button.click()
+    # a role given cell by cell, written at once
+    assert _set(model, row, "role", "signal")
+    assert _set(model, _store_row(w, "A465"), "box", "A")
+    row = _store_row(w, "A465", "A")
+    for column, value in (("channel", "GCaMP"), ("label", "DLS"), ("reference", "iso")):
+        assert _set(model, row, column, value)
     assert w.session.profile.streams == [
         StreamStore("A465", type="signal", channel="GCaMP", reference="iso", label="DLS", box="A")]
     assert Dataset(project).load_import_profile("rig1")["streams"][0]["store"] == "A465"
-    role = w.stores_model.frame().set_index("store").loc["A465", "role"]
-    assert role == "signal GCaMP of DLS, box A"
+    # the events columns do not apply to a channel
+    assert not model.flags(model.index(row, model.column_of("events"))) & EDITABLE
+    assert _cell(model, row, "events", QtCore.Qt.ItemDataRole.ToolTipRole) == "Not for this role"
     # the reference is not there yet: a problem of each row
     assert w.session.counts() == {"problem": 2}
     assert w.problems.count() == 2
-    assert "iso" in w.problems.item(0).text()
-    w.select_store("A405")
-    form.role.setCurrentIndex(form.role.findData("isosbestic"))
-    form.box.setText("A")
-    form.channel.setText("iso")
-    form.label.setText("DLS")
-    form.set_button.click()
+    assert not _set(model, row, "store_channel", "two")
+    assert "a number" in w.state.text()
+    row = _store_row(w, "A405")
+    _set(model, row, "role", "isosbestic")
+    _set(model, row, "box", "A")
+    row = _store_row(w, "A405", "A")
+    _set(model, row, "channel", "iso")
+    _set(model, row, "label", "DLS")
     assert w.session.counts() == {"new": 4}
-    assert not w.problems.isVisible()
+    assert [v for _, v in w._store_choices(_store_row(w, "A465", "A"), "reference")] == [
+        "", "iso", None]
+
     # events, with names; names that cannot be read are not taken
-    w.select_store("PrtA")
-    form.role.setCurrentIndex(form.role.findData("events"))
-    form.box.setText("A")
-    form.names.setText("0: lp, mag")
-    form.set_button.click()
-    assert "Names:" in form.message.text()
-    assert w.session.profile.events == []
-    form.names.setText("0: lp, 1: mag")
-    form.set_button.click()
+    row = _store_row(w, "PrtA")
+    _set(model, row, "role", "events")
+    _set(model, row, "box", "A")
+    row = _store_row(w, "PrtA", "A")
+    assert [v for _, v in w._store_choices(row, "decode")] == ["bits", "bounded"]
+    assert not _set(model, row, "names", "0: lp, mag")
+    assert "is not '<value>: <name>'" in w.state.text()
+    assert _set(model, row, "names", "0: lp, 1: mag")
     assert w.session.profile.events == [EventStore("PrtA", box="A", names={"0": "lp", "1": "mag"})]
     assert w.session.counts() == {"new": 6}
-
-    # the subject split between the boxes, and what it gives a source
-    row = w.names_form.rows["subject"]
-    assert row["source"].currentData() == "notes"
-    # (a field is taken when it is left, as editingFinished says)
-    row["split"].setText("_")
-    row["split"].editingFinished.emit()
-    row["boxes"].setText("A, B")
-    row["boxes"].editingFinished.emit()
-    row["short_ids"].setChecked(True)
-    assert w.session.profile.names["subject"] == NameRule(
-        "notes", field="Subject", split="_", boxes=["A", "B"], short_ids=True)
-    w.sources_view.selectRow(0)
-    assert row["result"].text() == "→ A: 046139, B: 046140"
-    assert w.names_form.rows["session"]["result"].text() == "→ Mag.01"
-    plan, _ = w.session.plan
-    assert set(plan["subject"]) == {"046139", "046141"}
-    # undone and done again; the profile written each time
+    assert _set(model, row, "invert", QtCore.Qt.CheckState.Checked.value,
+                QtCore.Qt.ItemDataRole.CheckStateRole)
+    assert w.session.profile.events[0].invert
+    # undone and done again
     w.undo()
-    assert w.session.profile.names["subject"].boxes == ["A", "B"]
-    assert not w.session.profile.names["subject"].short_ids
-    assert not row["short_ids"].isChecked()
+    assert not w.session.profile.events[0].invert
     w.redo()
-    assert row["short_ids"].isChecked()
-    assert Dataset(project).load_import_profile("rig1")["names"]["subject"]["short_ids"]
+    assert w.session.profile.events[0].invert
     # a role taken away
-    w.select_store("A405")
-    form.role.setCurrentIndex(form.role.findData(""))
-    form.set_button.click()
+    _set(model, _store_row(w, "A405", "A"), "role", "")
     assert [r.store for r in w.session.profile.streams] == ["A465"]
+    assert _cell(model, _store_row(w, "A405"), "role") == "leave out"
+
+
+def test_names_from_the_parts_of_the_metadata(importing, project):
+    Dataset(project).save_import_profile(
+        "fp", dict(PROFILE, source_root="src", names={}, short_ids=False))
+    w = importing(project)
+    _scanned(w)
+    w.show_step(2)
+    meta = w.metadata_model.frame()
+    assert list(meta.columns)[:3] == ["source", "path.1", "path.2"]
+    assert list(meta["Subject"]) == ["046139_40", "046141_42"]
+    # the defaults
+    names = w.names_model.frame()
+    assert list(names["subject"]) == ["046139.40"] * 2 + ["046141.42"] * 2
+    assert list(names["session"]) == ["Mag.01", "Mag.01", "Mag.02", "Mag.02"]
+    # the parts of a value
+    w.select_value("Rig1/Mag-01", "Subject")
+    assert w.part_texts() == ["{Subject}  046139_40", "{Subject.1}  046139", "{Subject.2}  40"]
+    # a template per box, filled with parts clicked
+    assert w.per_box["subject"].isVisibleTo(w)
+    w.per_box["subject"].setChecked(True)
+    assert set(w.template_edits["subject"]) == {"A", "B"}
+    for box, part in (("A", 1), ("B", 2)):
+        edit = w.template_edits["subject"][box]
+        edit.clear()
+        edit.focused.emit()
+        w.part_buttons[part].click()
+        _settle()
+    assert w.session.profile.names["subject"] == {"A": "{Subject.1}", "B": "{Subject.2}"}
+    assert list(w.names_model.frame()["subject"]) == ["046139", "40", "046141", "42"]
+    assert w.short_ids.isVisibleTo(w)
+    w.short_ids.setChecked(True)
+    assert list(w.names_model.frame()["subject"]) == ["046139", "046140", "046141", "046142"]
+    # a template typed in
+    edit = w.template_edits["task"][""]
+    edit.setText("{path.2.1}")
+    edit.editingFinished.emit()
+    assert set(w.names_model.frame()["task"]) == {"Mag"}
+    # one that gives nothing is red, with why
+    edit = w.template_edits["session"][""]
+    edit.setText("{path.9}")
+    edit.editingFinished.emit()
+    model = w.names_model
+    assert isinstance(_cell(model, 0, "session", QtCore.Qt.ItemDataRole.ForegroundRole),
+                      QtGui.QColor)
+    assert _cell(model, 0, "session", QtCore.Qt.ItemDataRole.ToolTipRole) == (
+        "no session: the path has 2 folders, not 9")
+    assert w.session.counts() == {"problem": 16}
+    w.undo()
+    assert w.session.profile.names["session"] == "{path.-1}"
+    assert edit.text() == "{path.-1}"
+    # a name the files do not hold, typed in the table of the names
+    assert model.flags(model.index(1, model.column_of("subject"))) & EDITABLE
+    assert not model.flags(model.index(1, model.column_of("source"))) & EDITABLE
+    assert _set(model, 1, "subject", "S07")
+    assert _cell(model, 1, "subject") == "S07"
+    assert _cell(model, 1, "subject", QtCore.Qt.ItemDataRole.FontRole).italic()
+    plan, _ = w.session.plan
+    rows = plan[(plan["source"] == "Rig1/Mag-01") & (plan["box"] == "B")]
+    assert set(rows["subject"]) == {"S07"}
+    assert _set(model, 1, "subject", "")
+    assert _cell(model, 1, "subject") == "046140"
+    assert w.session.profile.edits == []
+    # one template again
+    w.per_box["subject"].setChecked(False)
+    assert w.session.profile.names["subject"] == "{Subject.1}"
+    assert list(w.template_edits["subject"]) == [""]
 
 
 def test_the_plan_edited_and_imported(importing, project, qtbot, monkeypatch):
@@ -292,11 +383,11 @@ def test_a_profile_from_a_session_map(importing, project):
 def test_a_new_project(importing, tmp_path):
     w = importing()
     assert w.session is None
-    assert not w.scan_action.isEnabled()
+    assert not w.scan_button.isEnabled()
     w.new_project(tmp_path / "new")
     assert (tmp_path / "new/dataset_description.json").exists()
     assert w.root.resolve() == (tmp_path / "new").resolve()
-    assert w.scan_action.isEnabled()
+    assert w.scan_button.isEnabled()
     assert "Not scanned yet" in w.sources_label.text()
 
 
@@ -310,9 +401,8 @@ def test_a_medpc_import_in_a_worker(importing, tmp_path):
         "format": "medpc", "source_root": "medpc",
         "events": [{"store": "Y", "decode": "medpc",
                     "names": {"1": "lp", "2": "mag", "6": "ledon"}}],
-        "names": {"subject": {"from": "notes", "field": "Subject"},
-                  "session": {"from": "start", "format": "%Y%m%d"},
-                  "task": {"from": "notes", "field": "Experiment"}},
+        "names": {"subject": "{Subject}", "session": "{start:%Y%m%d}",
+                  "task": "{Experiment}"},
     })
     with JobPool(1) as pool:
         w = importing(root, pool)

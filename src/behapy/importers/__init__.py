@@ -4,7 +4,7 @@ An import has three parts:
 
 1. A **profile** (``Profile``, kept as ``etc/import/<name>.json``): the
    format, the folder of the sources, what each store of a source becomes
-   and how the names of the recordings are found.
+   and the templates of the names of the recordings (``names``).
 2. A **plan** (``make_plan``, ``check_plan``, ``plan_status``): one row
    per channel of a recording and per events file of a run, made from the
    profile and a scan of the sources (headers only), checked, with what
@@ -42,14 +42,13 @@ from .base import (
 from .profile import (
     NAME_FIELDS,
     ROW_FIELDS,
-    RULE_SOURCES,
     STREAM_TYPES,
     Edit,
     EventStore,
-    NameRule,
     Profile,
     StreamStore,
 )
+from .names import field_parts, render, source_fields, split_parts, template_problem
 from .plan import (
     MAP_COLUMNS,
     PLAN_COLUMNS,
@@ -94,13 +93,16 @@ __all__ = [
     "register",
     "NAME_FIELDS",
     "ROW_FIELDS",
-    "RULE_SOURCES",
     "STREAM_TYPES",
     "Edit",
     "EventStore",
-    "NameRule",
     "Profile",
     "StreamStore",
+    "field_parts",
+    "render",
+    "source_fields",
+    "split_parts",
+    "template_problem",
     "MAP_COLUMNS",
     "PLAN_COLUMNS",
     "STATUSES",

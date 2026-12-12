@@ -30,20 +30,21 @@ except ImportError as e:  # needs the tdt package
     raise unittest.SkipTest(f"behapy.importers not importable: {e}")
 from behapy.importers import (
     EventStore,
-    NameRule,
     Profile,
     SourceInfo,
     StoreInfo,
-    check_plan,
+    field_parts,
     fit_clock,
-    make_plan,
     plan_from_map,
-    plan_status,
     plan_to_map,
     profile_from_map,
+    render,
     run_import,
     scan_sources,
+    source_fields,
     source_names,
+    split_parts,
+    template_problem,
 )
 
 FS = 100.0
@@ -67,12 +68,12 @@ PROFILE = {
         {"store": "Cam1", "events": "sync", "decode": "bounded", "names": {"1": "frame"}},
     ],
     "names": {
-        "subject": {"from": "notes", "field": "Subject", "split": "_", "boxes": ["A", "B"],
-                    "short_ids": True},
-        "session": {"from": "path", "pattern": "(?P<session>[^/]+)$"},
-        "task": {"from": "session", "pattern": r"^(?P<task>.+?)\.\d+$"},
-        "run": {"value": "01"},
+        "subject": {"A": "{Subject.1}", "B": "{Subject.2}"},
+        "session": "{path.-1}",
+        "task": "{path.-1.1}",
+        "run": "01",
     },
+    "short_ids": True,
 }
 
 
@@ -176,17 +177,22 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(Profile.from_dict(profile.to_dict()), profile)
         self.assertEqual(profile.boxes(), ["A", "B"])
         self.assertEqual(profile.event("Cam1").decode, "bounded")
-        self.assertEqual(profile.names["run"], NameRule("value", value="01"))
-        # the plan's form: dots among the names
-        data = dict(PROFILE, names=dict(PROFILE["names"], dots=False))
-        self.assertFalse(Profile.from_dict(data).dots)
+        self.assertEqual(profile.names["run"], "01")
+        self.assertEqual(profile.names["subject"], {"A": "{Subject.1}", "B": "{Subject.2}"})
+        self.assertTrue(profile.short_ids)
+        # a name not given takes the default
+        self.assertEqual(Profile.from_dict(dict(PROFILE, names={})).names["session"], "{path.-1}")
+        # the rules of an earlier draft are refused, with what a name is now
+        with self.assertRaisesRegex(ValueError, "a name is a template now"):
+            Profile.from_dict(dict(PROFILE, names={"run": {"value": "01"}}))
 
     def test_what_a_profile_cannot_hold(self):
         for data in (
             dict(PROFILE, stores=[]),
             dict(PROFILE, streams=[{"type": "signal"}]),
             dict(PROFILE, names={"subject": {"from": "nowhere"}}),
-            dict(PROFILE, names={"animal": {"value": "x"}}),
+            dict(PROFILE, names={"animal": "x"}),
+            dict(PROFILE, names={"subject": 3}),
             dict(PROFILE, edits=[{"source": "a", "colour": "red"}]),
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
@@ -217,30 +223,62 @@ class NameTests(unittest.TestCase):
         self.assertEqual(names["session"], {"": "Mag.02"})
         self.assertEqual(names["task"], {"": "Mag"})
         self.assertEqual(names["run"], {"": "01"})
+        # without short IDs, the part as it is
+        profile = Profile.from_dict(dict(PROFILE, short_ids=False))
+        self.assertEqual(source_names(self.info(), profile)[0]["subject"],
+                         {"A": "046139", "B": "40"})
 
-    def test_other_rules(self):
-        profile = Profile.from_dict(dict(PROFILE, names={
-            "subject": {"from": "notes", "field": "Subject",
-                        "pattern": "(?P<subject_A>[^_]+)_(?P<subject_B>.+)"},
-            "session": {"from": "start", "format": "%Y%m%d"},
-            "task": {"from": "notes", "field": "Experiment"},
-        }))
-        names, problems = source_names(self.info(Experiment="pav_lp"), profile)
-        self.assertEqual(names["subject"], {"A": "046139", "B": "40"})
-        self.assertEqual(names["session"], {"": "20260102"})
-        self.assertEqual(names["task"], {"": "pav.lp"})
-        self.assertEqual(problems, {})
+    def test_fields_and_templates(self):
+        info = self.info(Experiment="pav_lp")
+        fields = source_fields(info)
+        self.assertEqual(list(fields), ["path", "path.1", "path.2", "Subject", "Experiment",
+                                        "start"])
+        for template, text in (
+            ("{path}", "Rig1/Mag-02"),
+            ("{path.1}", "Rig1"),
+            ("{path.-1}", "Mag-02"),
+            ("{path.2.1}", "Mag"),
+            ("{path.-1.-1}", "02"),
+            ("{Subject.2}", "40"),
+            ("{start}", "20260102"),
+            ("{start:%Y-%m-%d}", "2026-01-02"),
+            ("x{path.2.1}.{ Subject.1 }", "xMag.046139"),
+            ("plain", "plain"),
+        ):
+            with self.subTest(template=template):
+                self.assertEqual(render(template, fields), text)
+        self.assertEqual(field_parts("Subject", "046139_40"),
+                         [("Subject", "046139_40"), ("Subject.1", "046139"), ("Subject.2", "40")])
+        self.assertEqual(field_parts("Experiment", "Mag"), [("Experiment", "Mag")])
+        self.assertEqual(field_parts("start", START)[0], ("start:%Y%m%d", "20260102"))
+        self.assertEqual(split_parts("a_b-c.d e"), ["a", "b", "c", "d", "e"])
+        profile = Profile.from_dict(dict(PROFILE, names={"task": "{Experiment}"}))
+        self.assertEqual(source_names(info, profile)[0]["task"], {"": "pav.lp"})
 
     def test_names_that_are_not_found(self):
+        fields = source_fields(self.info())
+        for template, problem in (
+            ("{Animal}", "the source has no Animal"),
+            ("{path.3}", "the path has 2 folders, not 3"),
+            ("{Subject.3}", "Subject (046139_40) has 2 parts, not 3"),
+            ("{Subject.0}", "has 2 parts, not 0"),
+            ("{Subject:%Y}", "only a time takes a format"),
+            ("{start.1}", "start is a time"),
+            ("{path.1", "do not pair"),
+            ("{}", "names nothing"),
+            ("", "gives nothing"),
+        ):
+            with self.subTest(template=template):
+                self.assertIn(problem, template_problem(template, fields))
         profile = Profile.from_dict(dict(PROFILE, names={
-            "subject": {"from": "notes", "field": "Animal"},
-            "session": {"from": "path", "pattern": r"(\d{6})"},
-            "task": {"from": "session"},
+            "subject": {"A": "{Subject.1}", "B": "{Subject.5}"}, "task": "",
         }))
         names, problems = source_names(self.info(), profile)
-        self.assertIn("no field 'Animal'", problems["subject"])
-        self.assertIn("does not match", problems["session"])
-        self.assertIn("the session, which has none", problems["task"])
+        self.assertEqual(names["subject"], {"A": "046139"})
+        self.assertEqual(list(problems["subject"]), ["B"])
+        self.assertIn("no subject for box B: Subject (046139_40) has 2 parts, not 5",
+                      problems["subject"]["B"])
+        self.assertEqual(problems["task"], {"": "no task: its template is empty"})
 
 
 class PlanTests(_Project):
@@ -648,10 +686,10 @@ class MedpcTests(_Project):
                         "options": {"timestamps": "Z", "offsets": {"8": "mag"}},
                         "align": {"to": "events", "by": {"ledon": "lp"}}}],
             "names": {
-                "subject": {"from": "notes", "field": "Subject"},
-                "session": {"value": "Mag.01"},
-                "task": {"from": "notes", "field": "Experiment"},
-                "run": {"value": "01"},
+                "subject": "{Subject}",
+                "session": "Mag.01",
+                "task": "{Experiment}",
+                "run": "01",
             },
         })
 

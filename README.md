@@ -142,12 +142,12 @@ runs it. An example (the names are made up):
      "names": {"1": "frame"}}
   ],
   "names": {
-    "subject": {"from": "notes", "field": "Subject", "split": "_",
-                "boxes": ["A", "B"], "short_ids": true},
-    "session": {"from": "path", "pattern": "([^/]+)$"},
-    "task": {"from": "session", "pattern": "^(?P<task>.+?)\\.\\d+$"},
-    "run": {"value": "01"}
+    "subject": {"A": "{Subject.1}", "B": "{Subject.2}"},
+    "session": "{path.-1}",
+    "task": "{path.-1.1}",
+    "run": "01"
   },
+  "short_ids": true,
   "dots": true,
   "edits": [{"source": "Rig1-0624/Mag-02", "box": "B", "subject": "S07"}]
 }
@@ -164,15 +164,24 @@ runs it. An example (the names are made up):
   word, with `invert`; `"bounded"` values with offsets; `"medpc"`
   arrays). A store has the **box** of the subject it belongs to; a store
   without one belongs to every box of its block.
-- **Names**: each of subject, session, task and run is a `value`, a
-  regular expression on the `path` of the source, a field of the
-  `notes` of the source (the Synapse `Subject`, split into one subject
-  per box; `short_ids` completes `046139_40` to `046139` and `046140`),
-  the `start` of the recording, or made from another name. `dots` turns
-  `_` and `-` into `.`, since a name cannot hold `_`.
-- **Edits** change the names of a source (or of one box of it), the
-  label, channel, type or reference of one of its stores, or skip it;
-  they are kept by the path of the source, so a new scan keeps them.
+- **Names**: each of subject, session, task and run is a template:
+  text, with the values the scan found in braces. A source has its
+  `path` under `source_root` and its folders `path.1`, `path.2`, …
+  (`path.-1` is the last), the fields of its header (in a Synapse
+  block `Subject`, `Experiment`, `User`, `block`, `tank`; in a MedPC
+  file `Subject`, `Experiment`, `Group`, `Box`, …) and its `start`.
+  Each value has numbered parts, split at `_`, `-`, `.` and spaces:
+  `{Subject.2}` of `046139_40` is `40`, and `{path.-1.1}` of
+  `Rig1-0624/Mag-02` is `Mag`. A time takes a format, as
+  `{start:%Y%m%d}`. A name can have a template per box, and
+  `short_ids` completes short subject IDs from the first box
+  (`046139` and `40` give `046139` and `046140`). `dots` turns `_` and
+  `-` into `.`, since a name cannot hold `_`. `behapy.importers` has
+  `source_fields` and `render` to try a template on a source.
+- **Edits** change the names of a source (or of one box of it), for
+  names that the files and paths do not hold, the label, channel, type
+  or reference of one of its stores, or skip it; they are kept by the
+  path of the source, so a new scan keeps them.
 
 The import scans the headers of the sources, makes the **plan** (one
 row per channel of a recording and per events file of a run), checks
@@ -210,15 +219,21 @@ the window). It needs the extra `desktop`. The dashboard and the viewer
 stay as they are; the app does what they do on the same files, and adds
 the import and event extraction.
 
-- **Import** makes and runs an import profile (see Importing): the
-  format and the folder of the sources, a scan of their headers, the
-  stores it found with a form that gives each a role (a channel of a
-  recording or an events file, per box), the rules of the names with
-  what they give for the selected source, and the plan with the status
-  of each row, its problems, and the channels of the selected recording
-  as they were recorded. A double click changes a name, label, channel,
-  type, reference or events file of the selected rows (an edit, marked
-  `*`), and a right click leaves rows or sources out. The profile is
+- **Import** makes and runs an import profile (see Importing) in four
+  steps. *Source*: the format and the folder of the sources, and a
+  scan of their headers. *Stores*: a table of the stores it found, in
+  which each is given a role in place (a channel of a recording, with
+  its box, channel, label and reference, or an events file). *Names*:
+  a table of what the scan found in each source, one column per value;
+  a click on a value shows its parts, and a click on a part puts it in
+  the template of the name being edited. Below it, the names each
+  source (and box) gets, which a double click types in by hand, for
+  names that the files and paths do not hold. *Plan and import*: the
+  status of each row, its problems, and the channels of the selected
+  recording as they were recorded. A double click changes a name,
+  label, channel, type, reference or events file of the selected rows
+  (an edit, marked `*`), and a right click leaves rows or sources
+  out. The profile is
   written at every change, with undo and redo. *From session map…*
   makes it from the session map and `experiment.json` of `tdt2bids`,
   with the names of the blocks of the map kept as edits. *Import*

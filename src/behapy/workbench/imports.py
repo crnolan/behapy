@@ -3,7 +3,12 @@ window.
 
 An ``ImportSession`` is one project opened for import: an import profile
 being edited (with undo), the scan of its sources, and the plan made from
-both, with the status of each row. The long calls run in a ``JobPool``:
+both, with the status of each row. The tables of the steps of the
+Import tab are made here: the stores with their roles (``stores``, one
+row per role, edited by ``set_store``), the metadata of each source
+(``metadata``, with the parts of a value that a name template can take:
+``parts_of``), and the names each source gets (``names_table``, changed
+by hand with ``set_names``). The long calls run in a ``JobPool``:
 ``scan_call``, ``import_call`` and ``preview_call`` give the function and
 its arguments to submit, and ``set_sources`` and ``finish_import`` take
 what the jobs return.
@@ -26,11 +31,12 @@ from behapy.importers import (
     IMPORTERS,
     NAME_FIELDS,
     ROW_FIELDS,
+    STREAM_TYPES,
     EventStore,
     ImportResult,
-    NameRule,
     Profile,
     StreamStore,
+    field_parts,
     importer,
     plan_project,
     profile_from_map,
@@ -42,18 +48,36 @@ from behapy.importers import (
     run_import,
     scan_sources,
     select,
+    source_fields,
     source_names,
     source_root,
 )
 
 from .jobs import PROGRESS
 
-__all__ = ["ImportSession", "formats", "read_preview", "STORE_COLUMNS", "REPLACED_COLUMNS"]
+__all__ = [
+    "ImportSession",
+    "formats",
+    "names_text",
+    "parse_names",
+    "read_preview",
+    "NAMES_COLUMNS",
+    "REPLACED_COLUMNS",
+    "ROLES",
+    "STORE_COLUMNS",
+]
 
 logger = logging.getLogger(__name__)
 
-#: The columns of ``ImportSession.stores``
-STORE_COLUMNS = ("store", "kind", "fs", "channels", "sources", "role")
+#: The roles a store can have in the table of the stores: a type of
+#: channel, ``"events"``, or ``""`` for none
+ROLES = ("",) + STREAM_TYPES + ("events",)
+#: The columns of ``ImportSession.stores``: what the scan found of a
+#: store, then its role
+STORE_COLUMNS = ("store", "kind", "fs", "channels", "sources", "role", "box", "channel",
+                 "reference", "label", "store_channel", "events", "decode", "names", "invert")
+#: The columns of ``ImportSession.names_table``
+NAMES_COLUMNS = ("source", "box") + NAME_FIELDS + ("edited", "problem")
 #: The columns of ``ImportSession.replaced``
 REPLACED_COLUMNS = ("row", "source", "store", "file", "status", "rejections", "stored")
 
@@ -83,12 +107,36 @@ def read_preview(root: str, fmt: str, source: str, streams: list) -> dict:
     return found
 
 
-def _role_text(role) -> str:
-    box = f", box {role.box}" if role.box else ""
-    if isinstance(role, StreamStore):
-        channel = f", channel {role.store_channel}" if role.store_channel else ""
-        return f"{role.type} {role.channel or '?'} of {role.label or '?'}{box}{channel}"
-    return f"events '{role.events}' ({role.decode}){box}"
+def parse_names(text: str) -> dict:
+    """The names of the values of an event store from text:
+    ``"0: lp, 1: mag"`` gives ``{"0": "lp", "1": "mag"}``.
+
+    Raises:
+        ValueError: A part that is not ``<value>: <name>``.
+    """
+    names = {}
+    for part in str(text).replace("\n", ",").split(","):
+        if not part.strip():
+            continue
+        if ":" not in part:
+            raise ValueError(f"{part.strip()!r} is not '<value>: <name>'")
+        key, name = part.split(":", 1)
+        if key.strip() and name.strip():
+            names[key.strip()] = name.strip()
+    return names
+
+
+def names_text(names: dict) -> str:
+    """The names of the values of an event store as text."""
+    return ", ".join(f"{k}: {v}" for k, v in names.items())
+
+
+def _text(value) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d %H:%M")
+    return str(value)
 
 
 class ImportSession:
@@ -214,12 +262,106 @@ class ImportSession:
         roles = [EventStore.from_dict(r) if isinstance(r, dict) else r for r in roles]
         return self.change(replace(self.profile, events=list(roles)))
 
-    def set_name_rule(self, name: str, rule) -> bool:
-        """Replace the rule of one of ``NAME_FIELDS``."""
+    def set_name(self, name: str, template) -> bool:
+        """Set the template of one of ``NAME_FIELDS``: text, or a dict
+        from box to text (``behapy.importers.names``)."""
         if name not in NAME_FIELDS:
             raise ValueError(f"The names are {', '.join(NAME_FIELDS)}, not {name!r}.")
-        rule = NameRule.from_dict(rule) if isinstance(rule, dict) else rule
-        return self.change(replace(self.profile, names={**self.profile.names, name: rule}))
+        if isinstance(template, dict):
+            template = {str(box): str(text) for box, text in template.items()}
+        else:
+            template = str(template)
+        return self.change(replace(self.profile, names={**self.profile.names, name: template}))
+
+    def boxes(self) -> list:
+        """The boxes of the profile: those its stores name, or else those
+        of a name with a template per box."""
+        boxes = self.profile.boxes()
+        if not boxes:
+            boxes = sorted({box for t in self.profile.names.values() if isinstance(t, dict)
+                            for box in t})
+        return boxes
+
+    def set_per_box(self, name: str, per_box: bool) -> bool:
+        """Give a name a template per box (each box starts with the
+        template it had), or one template for every box (that of the
+        first box)."""
+        template = self.profile.names.get(name, "")
+        if per_box and not isinstance(template, dict):
+            return self.set_name(name, {box: template for box in self.boxes() or ["A"]})
+        if not per_box and isinstance(template, dict):
+            return self.set_name(name, next(iter(template.values()), ""))
+        return False
+
+    def set_short_ids(self, on: bool) -> bool:
+        """Whether short subject IDs of a box are completed by the start
+        of the ID of the first box."""
+        return self.change(replace(self.profile, short_ids=bool(on)))
+
+    def set_store(self, store: str, in_box: str = "", **values) -> bool:
+        """Change the role of a store in the box ``in_box``, as a row of
+        ``stores`` holds it: ``role`` (one of ``ROLES``; ``""`` takes the role
+        away), ``box``, ``channel``, ``reference``, ``label``,
+        ``store_channel``, ``events``, ``decode``, ``names`` (text, as
+        ``"0: lp, 1: mag"``, or a dict) and ``invert``. The values not
+        given are kept.
+
+        Raises:
+            ValueError: An unknown column or role, or names that cannot
+                be read.
+        """
+        unknown = set(values) - set(STORE_COLUMNS[5:])
+        if unknown:
+            raise ValueError(f"A store has no {', '.join(sorted(unknown))}.")
+        current = next((r for r in self.profile.streams + self.profile.events
+                        if r.store == store and r.box == in_box), None)
+        row = self._role_row(current) if current is not None else {"role": "", "box": in_box}
+        row.update(values)
+        role = row.get("role", "")
+        if role not in ROLES:
+            raise ValueError(f"A role is one of {', '.join(r or '(none)' for r in ROLES)}, "
+                             f"not {role!r}.")
+        names = row.get("names", {})
+        if not isinstance(names, dict):
+            names = parse_names(names)
+        new_box = str(row.get("box") or "").strip()
+        if role in STREAM_TYPES:
+            channel = row.get("store_channel")
+            made = StreamStore(
+                store, type=role, box=new_box, channel=str(row.get("channel") or "").strip(),
+                reference=str(row.get("reference") or "").strip(),
+                label=str(row.get("label") or "").strip(),
+                store_channel=int(channel) if channel not in (None, "", 0) else None,
+            )
+        elif role == "events":
+            decodes = importer(self.profile.format).decodes
+            made = EventStore(
+                store, box=new_box, events=str(row.get("events") or "events").strip(),
+                decode=str(row.get("decode") or decodes[0]), names=names,
+                invert=bool(row.get("invert", False)),
+            )
+        else:
+            return self.assign_store(store, "", in_box, box=in_box)
+        kind = "stream" if role in STREAM_TYPES else "events"
+        return self.assign_store(store, kind, in_box, **self._values(made))
+
+    @staticmethod
+    def _values(role) -> dict:
+        values = {k: v for k, v in vars(role).items() if k != "store"}
+        if isinstance(role, EventStore):
+            for key in ("align", "options"):
+                if not values.get(key):
+                    values.pop(key, None)
+        return values
+
+    @staticmethod
+    def _role_row(role) -> dict:
+        if isinstance(role, StreamStore):
+            return {"role": role.type, "box": role.box, "channel": role.channel,
+                    "reference": role.reference, "label": role.label,
+                    "store_channel": role.store_channel}
+        return {"role": "events", "box": role.box, "events": role.events,
+                "decode": role.decode, "names": dict(role.names), "invert": role.invert}
 
     def assign_store(self, store: str, role: str, previous_box: str | None = None,
                      **values) -> bool:
@@ -227,15 +369,24 @@ class ImportSession:
         ``""`` (none); the values are those of a ``StreamStore`` or an
         ``EventStore``. A store keeps one role per box: the role of the
         store in ``previous_box`` (by default the box of the values) is
-        replaced."""
+        replaced, and the options and the alignment of an event role
+        stay unless they are given."""
         box = values.get("box", "")
         old = box if previous_box is None else previous_box
+        kept = {}
+        if role == "events":
+            # what the table does not show of an event role stays
+            before = next((r for r in self.profile.events if r.store == store and r.box == old),
+                          None)
+            if before is not None:
+                kept = {"options": before.options, "align": before.align}
+                kept = {k: v for k, v in kept.items() if v and k not in values}
         streams = [r for r in self.profile.streams if not (r.store == store and r.box in (box, old))]
         events = [r for r in self.profile.events if not (r.store == store and r.box in (box, old))]
         if role == "stream":
             streams.append(StreamStore(store, **values))
         elif role == "events":
-            events.append(EventStore(store, **values))
+            events.append(EventStore(store, **kept, **values))
         elif role:
             raise ValueError(f"A store is a 'stream', 'events' or '', not {role!r}.")
         return self.change(replace(self.profile, streams=streams, events=events))
@@ -302,14 +453,36 @@ class ImportSession:
         return self.change(replace(made, include=list(self.profile.include),
                                    copy_sources=self.profile.copy_sources))
 
-    def names_of(self, source: str) -> tuple:
-        """``(names, problems)`` of one scanned source: each of
-        ``NAME_FIELDS`` to its names by box, as the rules give them
-        (``behapy.importers.source_names``)."""
+    def _source(self, source: str):
         for info in self.sources:
             if info.path == source:
-                return source_names(info, self.profile)
+                return info
         raise KeyError(f"No source {source!r} was scanned.")
+
+    def names_of(self, source: str) -> tuple:
+        """``(names, problems)`` of one scanned source: each of
+        ``NAME_FIELDS`` to its names by box, as the templates give them
+        (``behapy.importers.source_names``)."""
+        return source_names(self._source(source), self.profile)
+
+    def set_names(self, source: str, box: str = "", **values) -> bool:
+        """Change the names of a source by hand, for what the files and
+        paths do not hold; an empty value takes the change back. A name
+        with a template per box is changed for ``box``, another for
+        every box of the source."""
+        unknown = set(values) - set(NAME_FIELDS)
+        if unknown:
+            raise ValueError(f"The names are {', '.join(NAME_FIELDS)}, not "
+                             f"{', '.join(sorted(unknown))}.")
+        profile = self.profile
+        for name, value in values.items():
+            value = str(value or "").strip()
+            per_box = isinstance(profile.names.get(name), dict) and box
+            keys = [box, None] if per_box else [None, box or None]
+            profile = profile.with_edit(source, keys[0], None, **{name: value})
+            if keys[1] is not None or not value:
+                profile = profile.with_edit(source, keys[1], None, **{name: ""})
+        return self.change(profile)
 
     def can_undo(self) -> bool:
         return bool(self._undo)
@@ -369,8 +542,12 @@ class ImportSession:
         return {k: int(v) for k, v in status.value_counts().items()}
 
     def stores(self) -> pd.DataFrame:
-        """The stores that the scan found, with the number of sources
-        that have each and the roles the profile gives it."""
+        """The stores that the scan found, with the number of sources that
+        have each, and their roles: one row per role (a store can have
+        one in each box), and one for a store without a role, whose
+        ``role`` is ``""``. A store of the profile that the scan did not
+        find has a row too. Columns ``STORE_COLUMNS``; ``names`` as
+        text."""
         found = {}
         for info in self.sources:
             for store in info.stores.values():
@@ -382,13 +559,91 @@ class ImportSession:
                 entry["channels"] = max(entry["channels"], store.channels)
         roles = {}
         for role in self.profile.streams + self.profile.events:
-            roles.setdefault(role.store, []).append(_role_text(role))
-        for store in roles:
-            found.setdefault(store, {"store": store, "kind": "", "fs": None, "channels": 0,
-                                     "sources": 0})
-        rows = [dict(entry, role="; ".join(roles.get(name, [])))
-                for name, entry in sorted(found.items())]
-        return pd.DataFrame(rows, columns=list(STORE_COLUMNS))
+            roles.setdefault(role.store, []).append(role)
+            found.setdefault(role.store, {"store": role.store, "kind": "", "fs": None,
+                                          "channels": 0, "sources": 0})
+        empty = {"role": "", "box": "", "channel": "", "reference": "", "label": "",
+                 "store_channel": None, "events": "", "decode": "", "names": "",
+                 "invert": False}
+        rows = []
+        for name, entry in sorted(found.items()):
+            for role in sorted(roles.get(name, []), key=lambda r: r.box) or [None]:
+                row = dict(entry, **empty)
+                if role is not None:
+                    values = self._role_row(role)
+                    if "names" in values:
+                        values["names"] = names_text(values["names"])
+                    row.update(values)
+                rows.append(row)
+        frame = pd.DataFrame(rows, columns=list(STORE_COLUMNS))
+        frame["store_channel"] = frame["store_channel"].astype(object)
+        return frame
+
+    def metadata(self) -> pd.DataFrame:
+        """What the scan found in each source that a name can take: one
+        row per source, one column per field (``behapy.importers.names``:
+        ``path.1``, ``path.2``, ..., the fields of the source, ``start``),
+        as text."""
+        rows, columns = [], ["source"]
+        for info in self.sources:
+            if info.problem:
+                continue
+            fields = source_fields(info)
+            fields.pop("path")
+            for key in fields:
+                if key not in columns:
+                    columns.append(key)
+            rows.append({"source": info.path, **{k: _text(v) for k, v in fields.items()}})
+        return pd.DataFrame(rows, columns=columns).fillna("")
+
+    def parts_of(self, source: str, field: str) -> list:
+        """``(reference, text)`` of a field of a source and of its parts,
+        to put in a template."""
+        fields = source_fields(self._source(source))
+        if field == "source":
+            field = "path"
+        if field not in fields:
+            raise KeyError(f"{source} has no {field}.")
+        return field_parts(field, fields[field])
+
+    def _source_boxes(self, info) -> list:
+        boxes = sorted({r.box for r in self.profile.streams + self.profile.events
+                        if r.box and r.store in info.stores})
+        if not boxes and not (self.profile.streams or self.profile.events):
+            boxes = self.boxes()
+        return boxes or [""]
+
+    def names_table(self) -> pd.DataFrame:
+        """The names of each source and box, as the templates give them
+        and with the changes made by hand (listed in ``edited``), and
+        why a name is missing (``problem``)."""
+        rows = []
+        for info in self.sources:
+            if info.problem:
+                continue
+            names, problems = source_names(info, self.profile)
+            for box in self._source_boxes(info):
+                row = {"source": info.path, "box": box}
+                missing = []
+                for name in NAME_FIELDS:
+                    values = names.get(name, {})
+                    row[name] = values.get(box, values.get("", ""))
+                edited = []
+                for key in (None, box or None):
+                    edit = self.profile.edit(info.path, key, None)
+                    if edit is not None:
+                        for name, value in edit.values.items():
+                            if name in NAME_FIELDS:
+                                row[name] = value
+                                edited.append(name)
+                for name in NAME_FIELDS:
+                    if not row[name]:
+                        why = problems.get(name, {})
+                        missing.append(why.get(box) or why.get("") or f"no {name} for box {box}")
+                row["edited"] = ",".join(n for n in NAME_FIELDS if n in edited)
+                row["problem"] = "; ".join(missing)
+                rows.append(row)
+        return pd.DataFrame(rows, columns=list(NAMES_COLUMNS))
 
     def sources_table(self) -> pd.DataFrame:
         """The sources of the scan: path, start, duration, problem and

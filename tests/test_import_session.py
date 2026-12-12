@@ -13,7 +13,7 @@ from intervaltree import IntervalTree
 from behapy.dataset import Dataset, RecordingId
 
 try:
-    from behapy.importers import NameRule, Profile
+    from behapy.importers import EventStore, Profile, StreamStore
     from behapy.workbench import JobPool, JobState
     from behapy.workbench.imports import ImportSession, formats, read_preview
 except ImportError as e:  # needs the tdt package
@@ -77,14 +77,18 @@ class SessionTests(unittest.TestCase):
         for role in PROFILE["events"]:
             session.assign_store(role["store"], "events",
                                  **{k: v for k, v in role.items() if k != "store"})
-        for name, rule in PROFILE["names"].items():
-            session.set_name_rule(name, rule)
-        self.assertEqual(session.stores().set_index("store").loc["A465", "role"],
-                         "signal GCaMP of DLS, box A")
+        for name, template in PROFILE["names"].items():
+            session.set_name(name, template)
+        session.set_short_ids(True)
+        row = session.stores().set_index("store").loc["A465"]
+        self.assertEqual((row["role"], row["box"], row["channel"], row["label"]),
+                         ("signal", "A", "GCaMP", "DLS"))
+        self.assertEqual(session.stores().set_index("store").loc["PrtA", "names"],
+                         "0: lp, 1: mag")
         self.assertEqual(session.counts(), {"new": 16})
         self.assertEqual(session.profile, Profile.from_dict(dict(PROFILE, source_root="src")))
         # one step undone and done again
-        session.set_name_rule("run", NameRule("value", value="02"))
+        session.set_name("run", "02")
         self.assertEqual(set(session.plan[0]["run"]), {"02"})
         session.undo()
         self.assertEqual(set(session.plan[0]["run"]), {"01"})
@@ -150,6 +154,90 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(int(replaced["rejections"].sum()), 2)
         self.assertEqual(session.finish_import(_call(session.import_call())), None)
 
+    def test_stores_edited_as_rows(self):
+        session = ImportSession(self.root)
+        session.update(source_root="src")
+        self.scanned(session)
+        self.assertTrue(session.set_store("A465", role="signal", box="A", channel="GCaMP",
+                                          label="DLS", reference="iso"))
+        self.assertEqual(session.profile.streams, [StreamStore(
+            "A465", type="signal", channel="GCaMP", reference="iso", label="DLS", box="A")])
+        # one column at a time, the rest kept
+        session.set_store("A465", "A", label="DMS")
+        self.assertEqual(session.profile.streams[0].label, "DMS")
+        session.set_store("A465", "A", box="B")
+        self.assertEqual([(r.box, r.label) for r in session.profile.streams], [("B", "DMS")])
+        # an event store, its names as text
+        session.set_store("PrtA", role="events", box="A", names="0: lp, 1: mag")
+        self.assertEqual(session.profile.events, [EventStore(
+            "PrtA", box="A", names={"0": "lp", "1": "mag"})])
+        with self.assertRaises(ValueError):
+            session.set_store("PrtA", "A", names="lp")
+        with self.assertRaises(ValueError):
+            session.set_store("PrtA", "A", colour="red")
+        with self.assertRaises(ValueError):
+            session.set_store("PrtA", "A", role="video")
+        # its options stay when the row changes
+        session.assign_store("PrtA", "events", "A", box="A", names={"0": "lp"},
+                             options={"x": 1})
+        session.set_store("PrtA", "A", events="sync")
+        self.assertEqual(session.profile.events[0].options, {"x": 1})
+        self.assertEqual(session.profile.events[0].events, "sync")
+        # a role taken away: the store keeps one row, with no role
+        session.set_store("PrtA", "A", role="")
+        self.assertEqual(session.profile.events, [])
+        rows = session.stores().set_index("store")
+        self.assertEqual((rows.loc["PrtA", "role"], rows.loc["PrtA", "kind"]), ("", "events"))
+        self.assertEqual(len(rows), 7)
+        # a store with roles in two boxes has two rows
+        session.set_store("Cam1", role="events", box="A")
+        session.set_store("Cam1", role="events", box="B")
+        cam = session.stores()
+        self.assertEqual(list(cam.loc[cam["store"] == "Cam1", "box"]), ["A", "B"])
+
+    def test_metadata_and_names(self):
+        session = self.session()
+        metadata = session.metadata()
+        self.assertEqual(list(metadata.columns), [
+            "source", "path.1", "path.2", "block", "tank", "Experiment", "Subject", "User",
+            "start"])
+        self.assertEqual(list(metadata["Subject"]), ["046139_40", "046141_42"])
+        self.assertEqual(session.parts_of("Rig1/Mag-01", "Subject"),
+                         [("Subject", "046139_40"), ("Subject.1", "046139"),
+                          ("Subject.2", "40")])
+        self.assertEqual(session.parts_of("Rig1/Mag-01", "path.2"),
+                         [("path.2", "Mag-01"), ("path.2.1", "Mag"), ("path.2.2", "01")])
+        table = session.names_table()
+        self.assertEqual(list(table["box"]), ["A", "B", "A", "B"])
+        self.assertEqual(list(table["subject"]), ["046139", "046140", "046141", "046142"])
+        self.assertEqual(set(table["problem"]), {""})
+        # a name the sources do not hold, typed in: per box for the
+        # subject (a template per box), for the source for the others
+        session.set_names("Rig1/Mag-01", "B", subject="S07", task="pav")
+        table = session.names_table()
+        first = table[table["source"] == "Rig1/Mag-01"].set_index("box")
+        self.assertEqual(list(first["subject"]), ["046139", "S07"])
+        self.assertEqual(list(first["task"]), ["pav", "pav"])
+        self.assertEqual(list(first["edited"]), ["task", "subject,task"])
+        plan, _ = session.plan
+        rows = plan[(plan["source"] == "Rig1/Mag-01") & (plan["box"] == "B")]
+        self.assertEqual(set(rows["subject"]), {"S07"})
+        # taken back
+        session.set_names("Rig1/Mag-01", "B", subject="", task="")
+        self.assertEqual(session.profile.edits, [])
+        # a template per box, and back to one
+        session.set_per_box("session", True)
+        self.assertEqual(session.profile.names["session"], {"A": "{path.-1}", "B": "{path.-1}"})
+        session.set_name("session", {"A": "{path.-1}", "B": "{Subject.9}"})
+        table = session.names_table()
+        self.assertIn("no session for box B: Subject (046139_40) has 2 parts, not 9",
+                      table.loc[1, "problem"])
+        self.assertEqual(session.counts()["problem"], 8)
+        session.set_per_box("session", False)
+        self.assertEqual(session.profile.names["session"], "{path.-1}")
+        with self.assertRaises(ValueError):
+            session.set_names("Rig1/Mag-01", "A", colour="red")
+
     def test_a_preview_of_a_recording(self):
         session = self.session()
         plan, _ = session.plan
@@ -181,9 +269,8 @@ class JobTests(unittest.TestCase):
                 "format": "medpc", "source_root": "medpc",
                 "events": [{"store": "Y", "decode": "medpc",
                             "names": {"1": "lp", "2": "mag", "6": "ledon"}}],
-                "names": {"subject": {"from": "notes", "field": "Subject"},
-                          "session": {"from": "start", "format": "%Y%m%d"},
-                          "task": {"from": "notes", "field": "Experiment"}},
+                "names": {"subject": "{Subject}", "session": "{start:%Y%m%d}",
+                          "task": "{Experiment}"},
             })
             session = ImportSession(root)
             fn, args, kwargs = session.scan_call()
