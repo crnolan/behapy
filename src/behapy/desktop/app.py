@@ -8,6 +8,7 @@ from PySide6 import QtCore, QtWidgets
 from behapy.workbench import JobPool
 
 from .analysis import AnalysisWindow
+from .icon import app_icon
 from .window import PreprocessWindow
 
 __all__ = ["MainWindow"]
@@ -30,6 +31,7 @@ class MainWindow(QtWidgets.QMainWindow):
                  batch_pool: JobPool | None = None, analysis_pool: JobPool | None = None):
         super().__init__()
         self.setWindowTitle("behapy")
+        self.setWindowIcon(app_icon())
         self.preprocess = PreprocessWindow(preview_pool=preview_pool, batch_pool=batch_pool)
         self.analysis = AnalysisWindow(pool=analysis_pool)
         self.tabs = QtWidgets.QTabWidget()
