@@ -112,7 +112,10 @@ def _find_events(
             allow_exact_matches=allow_exact_matches,
             tolerance=tolerance,
         )
-        .dropna()
+        # a source event without a reference event; the other columns of
+        # the events, such as a trial number of some types only, may be
+        # NaN in a match
+        .dropna(subset=["onset"])
         # the source onset is a column before duplicates are dropped:
         # several events of one type that precede (or follow) the same
         # reference event are each a row, and the nearest of them is
@@ -126,18 +129,86 @@ def _find_events(
     else:
         df["latency"] = df["source_onset"] - df["onset"]
 
-    # I'm sure this can be done in a quicker and neater way
-    df2 = (
-        df.set_index("onset")
-        .groupby("onset", group_keys=False)
-        .apply(lambda x: x.loc[x.latency == x.latency.min()])
-    )
+    # each reference event keeps the events nearest to it, in the order
+    # of the reference events and, among those of one, of the events
+    nearest = df["latency"] == df.groupby("onset")["latency"].transform("min")
+    df2 = df.loc[nearest].set_index("onset").sort_index(kind="stable")
     # Add the group keys back
     if df2.empty:
         return _nothing_found(_events, include_latency)
     if include_latency:
         return df2.loc[df2.source_event_id.isin(source), ["duration", "latency"]]
     return df2.loc[df2.source_event_id.isin(source), ["duration"]]
+
+
+def _find_events_by_recording(
+    events: pd.DataFrame,
+    index_cols: list,
+    reference,
+    source,
+    reject=(),
+    direction="forward",
+    allow_exact_matches=True,
+    tolerance=None,
+    include_latency=False,
+) -> pd.DataFrame:
+    """``_find_events`` in each recording, in one pass over all of them.
+
+    It gives what ``events.groupby(index_cols).apply(_find_events, ...)``
+    gives, row for row, without a call per recording: the recordings
+    are told apart by a number, which ``merge_asof`` matches by.
+    """
+    reference = [reference] if isinstance(reference, str) else list(reference)
+    source = [source] if isinstance(source, str) else list(source)
+    reject = list(reject) + source
+    latency_columns = ["duration", "latency"] if include_latency else ["duration"]
+    columns = list(events.columns)
+    flat = events.reset_index()
+    flat["_rec"] = events.groupby(index_cols, sort=True).ngroup().to_numpy()
+    flat["_pos"] = np.arange(len(flat))
+    rdf = flat.loc[flat["event_id"].isin(reference).to_numpy(), ["_rec", "onset", *columns]]
+    tdf = flat.loc[flat["event_id"].isin(reject).to_numpy(), ["_rec", "_pos", "onset", "event_id"]]
+    tdf = tdf.rename(columns={"onset": "source_onset", "event_id": "source_event_id"})
+    keys = flat.groupby("_rec", sort=True)[index_cols].first()
+    df = pd.DataFrame()
+    if len(rdf) and len(tdf):
+        df = pd.merge_asof(
+            tdf.sort_values("source_onset", kind="stable"),
+            rdf.sort_values("onset", kind="stable"),
+            left_on="source_onset",
+            right_on="onset",
+            by="_rec",
+            direction=direction,
+            allow_exact_matches=allow_exact_matches,
+            tolerance=tolerance,
+        )
+        # back in the order of the events of each recording, as each
+        # recording on its own gives them; a source event without a
+        # reference event goes, and so does the same event twice (several
+        # events of one type that lead to one reference event stay: the
+        # nearest of them is kept below)
+        df = df.sort_values(["_rec", "_pos"], kind="stable").dropna(subset=["onset"])
+        df = df.drop_duplicates(subset=["_rec", "source_onset", "source_event_id", *columns, "onset"])
+    if len(df):
+        if direction == "forward":
+            df["latency"] = df["onset"] - df["source_onset"]
+        else:
+            df["latency"] = df["source_onset"] - df["onset"]
+        nearest = df["latency"] == df.groupby(["_rec", "onset"])["latency"].transform("min")
+        df = df.loc[nearest].sort_values(["_rec", "onset"], kind="stable")
+        df = df.loc[df["source_event_id"].isin(source).to_numpy()]
+    if not len(df):
+        levels = [flat[name].iloc[:0] for name in index_cols] + [flat["onset"].iloc[:0]]
+        index = pd.MultiIndex.from_arrays(levels, names=[*index_cols, "onset"])
+        empty = {name: pd.Series(dtype=events["duration"].dtype if name == "duration" else "timedelta64[ns]")
+                 for name in latency_columns}
+        return pd.DataFrame({name: column.to_numpy() for name, column in empty.items()}, index=index)
+    names = keys.loc[df["_rec"].to_numpy()]
+    index = pd.MultiIndex.from_arrays(
+        [names[name].to_numpy() for name in index_cols] + [df["onset"].to_numpy()],
+        names=[*index_cols, "onset"],
+    )
+    return pd.DataFrame({name: df[name].to_numpy() for name in latency_columns}, index=index)
 
 
 def find_events(
@@ -912,9 +983,9 @@ def _find_events_columns(
         index_cols = [
             n for n in events.index.names if n in (set(events.index.names) - {"onset"})
         ]
-        groups = events.groupby(index_cols)
-        new_events = groups.apply(
-            _find_events,
+        new_events = _find_events_by_recording(
+            events,
+            index_cols,
             reference=reference,
             source=source,
             reject=reject,

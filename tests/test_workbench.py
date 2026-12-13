@@ -20,7 +20,7 @@ import tempfile
 import time
 import unittest
 import warnings
-from dataclasses import astuple
+from dataclasses import astuple, replace
 from pathlib import Path
 from unittest import mock
 
@@ -66,6 +66,7 @@ REC2 = RecordingId("s2", "a", "t", "1", "LDMS")
 SEQUENTIAL = {"downsample_factor": 1, "normalisation": {"isosbestic": "sequential"}}
 # the event types of the synthetic events
 TYPES = ("rlp", "llp", "mag", "pel")
+LEVELS = list(RecordingId.LEVELS)
 
 
 def _frame(seed=0, duration=300.0, drop=None):
@@ -1226,6 +1227,193 @@ class RecipeTests(unittest.TestCase):
 # What a preview draws
 
 
+class EventStepsTests(unittest.TestCase):
+    """What the Events tab shows of a recipe, step by step."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp()
+        dataset = _project(cls.root, (REC, REC2))
+        logging.disable(logging.WARNING)
+        try:
+            preprocess_recordings(dataset, name="d")
+        finally:
+            logging.disable(logging.NOTSET)
+        cls.pre = dataset.derivative("d")
+
+    @classmethod
+    def tearDownClass(cls):
+        __import__("shutil").rmtree(cls.root, True)
+
+    def test_the_trail_of_a_recipe(self):
+        from behapy.workbench.event_steps import step_changes, step_trail
+
+        trail = step_trail(KEPT, self.pre.events)
+        self.assertIsNone(trail.failed)
+        self.assertEqual(len(trail.frames), len(KEPT.steps) + 1)
+        for k in range(len(trail.frames)):
+            with self.subTest(after=k):
+                expected = replace(KEPT, steps=KEPT.steps[:k]).apply(self.pre.events)
+                pd.testing.assert_frame_equal(trail.after(k), expected)
+        pd.testing.assert_frame_equal(trail.last, KEPT.run(self.pre))
+        self.assertEqual(step_changes(trail, 1), {"mag": -3, "pel": -1})
+        changes = step_changes(trail, 4)
+        self.assertEqual(set(changes), {"pel", "pel_fast", "pel_slow"})
+        self.assertEqual(changes["pel"], -(changes["pel_fast"] + changes["pel_slow"]))
+        # a changed step makes the frames before it again from those it had
+        edited = replace(KEPT, steps=(*KEPT.steps[:-1], EventEnds("pel_slow", "slow_end")))
+        again = step_trail(edited, self.pre.events, start=trail)
+        for k in range(len(KEPT.steps)):
+            self.assertIs(again.frames[k], trail.frames[k])
+        self.assertIsNot(again.frames[-1], trail.frames[-1])
+        self.assertIn("slow_end", set(again.last.index.get_level_values("event_id")))
+        # the steps left out change the start
+        other = step_trail(replace(KEPT, exclude_types=["rlp"]), self.pre.events, start=trail)
+        self.assertIsNot(other.frames[0], trail.frames[0])
+        # a step that fails stops the trail and says why
+        bad = EventsRecipe([*STEPS[:2], KeepEvents("pel", 'after("nothing") < 1 and speed > 2'), STEPS[3]])
+        failed = step_trail(bad, self.pre.events)
+        self.assertEqual(failed.failed, 3)
+        self.assertEqual(len(failed.frames), 3)
+        self.assertIsNone(failed.last)
+        self.assertIn("speed", failed.error)
+
+    def test_where_each_type_comes_from(self):
+        from behapy.workbench.event_steps import Origin, step_trail, type_origins
+
+        trail = step_trail(KEPT, self.pre.events)
+        origins = type_origins(trail, KEPT.steps)
+        self.assertEqual(
+            origins,
+            {
+                "llp": Origin(0, None, "file"), "mag": Origin(0, None, "file"),
+                "pel": Origin(0, None, "file"), "rlp": Origin(0, None, "file"),
+                "ipsilp": Origin(2, "rlp", "renamed"), "contralp": Origin(2, "llp", "renamed"),
+                "NOREWmag": Origin(3, "mag", "others"), "REWmag": Origin(3, "mag", "found"),
+                "pel_fast": Origin(4, "pel", "kept"), "pel_slow": Origin(4, "pel", "others"),
+                "far": Origin(6, "NOREWmag", "kept"), "pel_slow_end": Origin(7, "pel_slow", "ends"),
+            },
+        )
+        trail = step_trail(EVENTS, self.pre.events)
+        origins = type_origins(trail, EVENTS.steps)
+        self.assertEqual(origins["chain_ipsilp"], Origin(3, "ipsilp", "found"))
+        self.assertEqual(origins["first_ipsilp"], Origin(3, "ipsilp", "others"))
+
+    def test_where_the_events_go(self):
+        from behapy.workbench.event_steps import (
+            accounting, methods_text, rejected_intervals, step_trail, type_origins,
+        )
+
+        rejected = rejected_intervals(self.pre)
+        self.assertEqual(set(rejected), {astuple(REC), astuple(REC2)})
+        for spans in rejected.values():
+            np.testing.assert_array_equal(spans, [[50.0, 53.0]])
+        trail = step_trail(CUT, self.pre.events)
+        table = accounting(
+            self.pre, CUT, trail, type_origins(trail, CUT.steps), rejected=rejected,
+            traced=None, fitted={"REWmag", "pel"},
+        )
+        events = self.pre.events
+        ids = events.index.get_level_values("event_id")
+        subjects = events.index.get_level_values("subject")
+        seconds = events.index.get_level_values("onset").total_seconds()
+        for name in TYPES:
+            with self.subTest(type=name):
+                row = table.loc[name]
+                self.assertEqual(row["events files"], (ids == name).sum())
+                self.assertEqual(row["recordings left out"], -((ids == name) & (subjects == "s2")).sum())
+                cut = (
+                    (ids == name) & (subjects == "s1")
+                    & ((seconds < 10) | (seconds >= 280) | ((seconds >= 100) & (seconds < 150))
+                       | ((seconds >= 200) & (seconds < 210)))
+                )
+                self.assertEqual(row["time left out"], -cut.sum())
+        last = CUT.run(self.pre)
+        last_ids = last.index.get_level_values("event_id")
+        on = last.index.get_level_values("onset").total_seconds()
+        for name in ("REWmag", "NOREWmag", "pel", "first_ipsilp", "chain_ipsilp"):
+            with self.subTest(type=name):
+                row = table.loc[name]
+                self.assertEqual(row["after the steps"], (last_ids == name).sum())
+                hit = ((last_ids == name) & (on >= 50) & (on < 53)).sum()
+                self.assertEqual(row["onset in rejected data"], hit)
+                self.assertEqual(row["in the traces"], (last_ids == name).sum() - hit)
+                if name in ("REWmag", "pel"):
+                    self.assertEqual(row["in the templates"], row["in the traces"])
+                else:
+                    self.assertTrue(np.isnan(row["in the templates"]))
+        self.assertEqual(table.loc["rlp", "after the steps"], 0)
+        text = methods_text(self.pre, CUT, trail, table)
+        self.assertTrue(text.startswith("Events were taken from 1 of 2 recordings (2 subjects, 2 labels); "
+                                        "subject s2 label LDMS was left out."), text)
+        self.assertIn("Only 0.2 min to 4.7 min of each recording was analysed.", text)
+        self.assertIn("2 stretches of time, 1.0 min in all (asleep), were left out", text)
+        trail = step_trail(KEPT, self.pre.events)
+        table = accounting(self.pre, KEPT, trail, type_origins(trail, KEPT.steps))
+        self.assertEqual(table.loc["mag", "picked out"], -3)
+        self.assertEqual(table.loc["pel", "picked out"], -1)
+        self.assertTrue(table["onset in rejected data"].isna().all())
+        text = methods_text(self.pre, KEPT, trail, table)
+        self.assertIn("4 events were left out by hand (beam broken by the tail).", text)
+        self.assertIn("The pel events where after(\"REWmag\") <= 1.5 were named pel_fast", text)
+        self.assertIn("The end of each pel_slow was marked as pel_slow_end", text)
+        self.assertIn("when it was the first mag after a pel", text)
+
+    def test_the_preview_of_a_find_step(self):
+        from behapy.workbench.event_steps import find_preview
+
+        before = STEPS[0].apply(self.pre.events)
+        step = STEPS[1]
+        after = step.apply(before)
+        preview = find_preview(before, after, step)
+        sources, pairs = preview["sources"], preview["pairs"]
+        ids = before.index.get_level_values("event_id")
+        self.assertEqual(len(sources), (ids == "pel").sum())
+        found = after.loc[after.index.get_level_values("event_id") == "REWmag"]
+        self.assertEqual(len(pairs), len(found))
+        self.assertEqual(int(sources["matched"].sum()), len(pairs))
+        self.assertEqual(sorted(pairs["reference_onset"]), sorted(found.index.get_level_values("onset").total_seconds()))
+        matched = sources.loc[sources["matched"]].sort_values("onset")
+        np.testing.assert_allclose(
+            matched["delay"].to_numpy(),
+            (pairs.sort_values("source_onset")["reference_onset"] - pairs.sort_values("source_onset")["source_onset"]).to_numpy(),
+        )
+        self.assertTrue((sources["delay"].dropna() >= 0).all())
+        self.assertEqual(set(preview["share"].index), {astuple(REC), astuple(REC2)})
+        self.assertEqual(len(preview["others"]), (after.index.get_level_values("event_id") == "NOREWmag").sum())
+        # backward: the delay since the last reference event
+        back = FindEvents("pel", "mag", direction="backward", concatenate_as="late_pel")
+        preview = find_preview(before, back.apply(before), back)
+        self.assertTrue((preview["sources"]["delay"].dropna() >= 0).all())
+        self.assertEqual(int(preview["sources"]["matched"].sum()), len(preview["pairs"]))
+        self.assertTrue((preview["pairs"]["reference_onset"] <= preview["pairs"]["source_onset"]).all())
+        # a failed step: the delays without the matches
+        preview = find_preview(before, None, step)
+        self.assertFalse(preview["sources"]["matched"].any())
+        self.assertEqual(len(preview["pairs"]), 0)
+
+    def test_rows_of_data_around_events(self):
+        from behapy.workbench.event_steps import event_rows, in_intervals
+
+        events = pd.DataFrame(
+            {"duration": 0.0},
+            index=pd.MultiIndex.from_tuples(
+                [(*astuple(REC), pd.Timedelta(seconds=t), "x") for t in (1.0, 0.05, 9.9)]
+                + [(*astuple(REC2), pd.Timedelta(seconds=1.0), "x")],
+                names=[*LEVELS, "onset", "event_id"],
+            ),
+        )
+        data = {astuple(REC): np.arange(100.0)}
+        rows = event_rows(data, 10.0, events, (-0.2, 0.3))
+        np.testing.assert_array_equal(rows[0], [8, 9, 10, 11, 12, 13])
+        np.testing.assert_array_equal(rows[1], [np.nan, np.nan, 0, 1, 2, 3])
+        np.testing.assert_array_equal(rows[2], [97, 98, 99, np.nan, np.nan, np.nan])
+        self.assertTrue(np.isnan(rows[3]).all())
+        spans = {astuple(REC): np.array([[0.9, 1.1], [5.0, 9.9]])}
+        np.testing.assert_array_equal(in_intervals(events, spans), [True, False, False, False])
+        np.testing.assert_array_equal(in_intervals(events, spans, (-0.1, 0.1)), [True, False, True, False])
+
+
 class SummariesTests(unittest.TestCase):
     """What the views of event extraction draw, against pandas by hand."""
 
@@ -1697,8 +1885,8 @@ class LayerTests(unittest.TestCase):
         }
         self.assertEqual(
             set(found),
-            {"__init__.py", "imports.py", "jobs.py", "panels.py", "recipes.py", "session.py",
-             "summaries.py"},
+            {"__init__.py", "event_steps.py", "imports.py", "jobs.py", "panels.py", "recipes.py",
+             "session.py", "summaries.py"},
         )
         self.assertEqual({k: v for k, v in found.items() if v}, {})
 

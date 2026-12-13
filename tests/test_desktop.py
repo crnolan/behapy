@@ -1800,3 +1800,17 @@ def test_main_parses_a_root():
     assert _parser().parse_args(["x"]).root == "x"
     assert callable(main)
 
+
+
+def test_a_find_step_reads_as_what_it_finds():
+    # forward finds the first reference event after each source event
+    assert describe_step(
+        FindEvents("mag", "pel", tolerance=5, concatenate_as="REWmag", add_inverse_as="NOREWmag")
+    ) == "For each pel, the first mag after it, within 5 s → REWmag; the other mag → NOREWmag"
+    assert describe_step(
+        FindEvents("lp", "mag", direction="backward", reject=["pel"], allow_exact_matches=False,
+                   concatenate_as="late_lp")
+    ) == "For each mag, the last lp before it, unless pel comes between, not at the same time → late_lp"
+    assert describe_step(
+        FindEvents("mag", ["pel", "suc"], bins=[0, 1, 5], labels=["fast", "slow"])
+    ) == "For each pel, suc, the first mag after it; named by the delay: fast, slow"

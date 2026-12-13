@@ -1273,3 +1273,16 @@ class TestLeaveOut(unittest.TestCase):
             E.leave_out_stretches(data, [(s2, 20)])
         with self.assertRaises(ValueError):
             E.leave_out_stretches(data.reset_index("time", drop=True), [(s2, 20, 30)])
+
+
+class TestFindEventsWithColumns(unittest.TestCase):
+    def test_a_column_that_is_nan_for_some_types_loses_no_match(self):
+        # an events file whose trial column is set for the CS only
+        events = _events([1, 2, 3, 6, 7], ["CS", "pel", "mag", "pel", "mag"])
+        events["trial"] = [1.0, np.nan, np.nan, np.nan, np.nan]
+        found = E.find_events(events, "mag", "pel", concatenate_as="REWmag")
+        self.assertEqual(
+            list(found.xs("REWmag", level="event_id").index.total_seconds()), [3.0, 7.0]
+        )
+        without = E.find_events(events[["duration"]], "mag", "pel", concatenate_as="REWmag")
+        pd.testing.assert_index_equal(found.index, without.index)

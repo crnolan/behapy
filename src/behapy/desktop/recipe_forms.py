@@ -34,7 +34,15 @@ from PySide6 import QtCore, QtWidgets
 
 from behapy.dataset import RecordingId
 from behapy.templates import Group, Shrink
-from behapy.workbench import CombineTypes, FindEvents, Relabel, SelectTypes
+from behapy.workbench import (
+    CombineTypes,
+    EventEnds,
+    FindEvents,
+    KeepEvents,
+    LeaveOutEvents,
+    Relabel,
+    SelectTypes,
+)
 from behapy.workbench.recipes import BASES
 
 from .theme import error_style
@@ -231,6 +239,29 @@ def parse_penalty(text: str):
 # The steps of an events recipe
 
 
+def describe_find(step: FindEvents) -> str:
+    """What a find step finds, as a sentence: "For each pel, the first
+    mag after it, within 5 s → REWmag; the other mag → NOREWmag"."""
+    source, reference = names_text(step.source), names_text(step.reference)
+    if step.direction == "forward":
+        text = f"For each {source}, the first {reference} after it"
+    else:
+        text = f"For each {source}, the last {reference} before it"
+    if step.tolerance is not None:
+        text += f", within {step.tolerance:g} s"
+    if step.reject:
+        text += f", unless {names_text(step.reject)} comes between"
+    if not step.allow_exact_matches:
+        text += ", not at the same time"
+    if step.bins is not None:
+        text += f"; named by the delay: {names_text(step.labels)}"
+    elif step.concatenate_as is not None:
+        text += f" → {step.concatenate_as}"
+    if step.add_inverse_as is not None:
+        text += f"; the other {reference} → {step.add_inverse_as}"
+    return text
+
+
 def describe_step(step) -> str:
     """One line that says what a step does."""
     if isinstance(step, Relabel):
@@ -240,24 +271,31 @@ def describe_step(step) -> str:
         ]
         return f"Rename by {step.level}: " + "; ".join(parts)
     if isinstance(step, FindEvents):
-        where = "after" if step.direction == "forward" else "before"
-        text = f"Find {names_text(step.reference)} with {names_text(step.source)} {where}"
-        if step.reject:
-            text += f", none of {names_text(step.reject)} between"
-        if step.tolerance is not None:
-            text += f", within {step.tolerance:g} s"
-        if step.concatenate_as is not None:
-            text += f" → {step.concatenate_as}"
-        if step.add_inverse_as is not None:
-            text += f" (else {step.add_inverse_as})"
-        if step.bins is not None:
-            text += f"; latency in bins {names_text(step.labels)}"
-        return text
+        return describe_find(step)
     if isinstance(step, CombineTypes):
         text = f"Combine {names_text(step.types)} → {step.name}"
         return text if step.keep else text + " (replacing them)"
     if isinstance(step, SelectTypes):
         return "Keep " + names_text(step.types)
+    if isinstance(step, KeepEvents):
+        text = f"{names_text(step.types)} where {step.where}"
+        if step.name is not None:
+            text += f" → {step.name}"
+        if step.others is not None:
+            text += f"; the others → {step.others}"
+        elif step.keep:
+            text += f" (keeping {names_text(step.types)})"
+        else:
+            text += "; the others are left out"
+        return text
+    if isinstance(step, EventEnds):
+        text = f"The end of each {names_text(step.types)} → {step.name}"
+        return text if step.keep else text + " (replacing them)"
+    if isinstance(step, LeaveOutEvents):
+        reasons = sorted({pick[3] for pick in step.picks if pick[3]})
+        n = step.n_events
+        text = f"Leave out {n} event{'s' if n != 1 else ''} by hand"
+        return text + (f" ({', '.join(reasons)})" if reasons else "")
     raise TypeError(f"Not a step: {step!r}.")
 
 
@@ -592,7 +630,7 @@ class FindEventsForm(QtWidgets.QWidget):
         self.direction = QtWidgets.QComboBox()
         self.direction.addItems(["forward", "backward"])
         self.direction.setToolTip(
-            "forward: the source event after the reference event; backward: before it"
+            "forward: the first reference event after each source event; backward: the last one before it"
         )
         self.exact = QtWidgets.QCheckBox("A source event at the same time matches")
         self.exact.setChecked(True)
