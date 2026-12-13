@@ -946,6 +946,13 @@ class ImportWindow(QtWidgets.QMainWindow):
                 wanted = bool(model.flags(index) & QtCore.Qt.ItemFlag.ItemIsEditable)
                 if wanted and not view.isPersistentEditorOpen(index):
                     view.openPersistentEditor(index)
+                    # the view selects the text of an editor it opens, as
+                    # for one about to be typed in; these stay open
+                    editor = view.indexWidget(index)
+                    if isinstance(editor, QtWidgets.QComboBox):
+                        editor = editor.lineEdit()
+                    if isinstance(editor, QtWidgets.QLineEdit):
+                        editor.deselect()
                 elif not wanted and view.isPersistentEditorOpen(index):
                     view.closePersistentEditor(index)
 

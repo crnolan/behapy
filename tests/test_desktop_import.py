@@ -229,6 +229,7 @@ def test_the_stores_given_roles_in_the_table(importing, project):
     assert [reference.itemText(i) for i in range(reference.count())] == ["none", "iso"]
     assert reference.currentText() == "iso"
 
+
     # events, with names; names that cannot be read are not taken
     row = _store_row(w, "PrtA")
     _set(model, row, "role", "events")
@@ -253,6 +254,16 @@ def test_the_stores_given_roles_in_the_table(importing, project):
     assert [r.store for r in w.session.profile.streams] == ["A465"]
     assert _editor(w, _store_row(w, "A405"), "role").currentText() == "leave out"
     assert _editor(w, _store_row(w, "A405"), "channel") is None
+
+
+def test_the_text_of_the_store_editors_is_not_selected(importing, project):
+    # the view selects the text of an editor it opens, as for one about
+    # to be typed in; the editors of the stores open with the project
+    _with_profile(project)
+    w = importing(project)
+    edits = w.stores_view.viewport().findChildren(QtWidgets.QLineEdit)
+    assert len([e for e in edits if e.text()]) > 10
+    assert not [e.text() for e in edits if e.hasSelectedText()]
 
 
 def test_names_from_the_parts_of_the_metadata(importing, project):
