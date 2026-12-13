@@ -43,10 +43,19 @@ from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
 from behapy.desktop.icon import ICON_SIZES, app_icon, set_app_id  # noqa: E402
 from behapy.desktop.recipe_forms import (  # noqa: E402
+    BASE_END,
+    BASE_START,
+    END,
+    START,
     STEP_FORMS,
     StepDialog,
+    TypeWindows,
+    WindowTable,
+    WindowTextDialog,
     describe_step,
+    type_colors,
 )
+from behapy.desktop.window_editor import OVERLAP_NOTE, WindowEditor, bin_width, snapped  # noqa: E402
 from behapy.desktop.trace import PyramidCurve, TraceView  # noqa: E402
 from behapy.desktop.window import PreprocessWindow  # noqa: E402
 from behapy.workbench import (  # noqa: E402
@@ -66,7 +75,12 @@ from behapy.desktop import theme as themes  # noqa: E402
 from behapy.desktop.views import TemplateView, type_color  # noqa: E402
 from behapy.workbench import summaries  # noqa: E402
 from behapy.workbench.panels import joint_marks  # noqa: E402
-from behapy.workbench.summaries import ert_matrix, event_counts, template_fit  # noqa: E402
+from behapy.workbench.summaries import (  # noqa: E402
+    ert_matrix,
+    event_counts,
+    template_fit,
+    window_overlaps,
+)
 
 from test_workbench import (  # noqa: E402
     EVENTS,
@@ -1182,9 +1196,18 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     for step in STEPS:
         w.add_step(step)
     w.set_excluded_types(["rlp"])
-    w.ert_form.window.setText("REWmag: -1, 2; pel: -0.5, 1.5")
+    # two types checked, pel with its own window and its own baseline;
+    # REWmag takes those of all types
+    table = w.ert_form.event_types
+    table.none_button.click()
+    _check(table, "REWmag")
+    _check(table, "pel")
+    table.box("pel", START).setValue(-0.5)
+    table.box("pel", END).setValue(1.5)
     w.ert_form.method.setCurrentIndex(w.ert_form.method.findData("baseline"))
-    w.ert_form.baseline_window.setText("REWmag: -1, 0; pel: -0.5, 0")
+    assert table.baselines_shown() and not table.table.isColumnHidden(BASE_START)
+    table.box("pel", BASE_START).setValue(-0.5)
+    assert table.box("pel", BASE_START).is_own() and not table.box("REWmag", BASE_START).is_own()
     assert w.recipe("erts") == recipe
     job = _run(w, "erts")
     assert job.state is JobState.DONE
@@ -1365,15 +1388,17 @@ def test_templates_with_a_window_per_type(analysis, tmp_path):
         w.add_step(step)
     form = w.template_form
     form.set_recipe(recipe)
-    assert form.per_type.isChecked()
-    assert not form.event_types.table.isColumnHidden(1)
+    table = form.event_types
     # the types without a window of the recipe are not fitted; they have
-    # the window above, that of the first type
+    # the window of all types, that of the first type of the recipe
     assert _types_listed(form) == [
         (name, name in recipe.window) for name in
         ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
     ]
-    assert form.window.text() == "-1.0, 2.0"
+    assert (table.all_start.value(), table.all_end.value()) == (-1.0, 2.0)
+    # each type of the recipe has its own window, bold, with ↺
+    assert _own_shown(form) == set(recipe.window)
+    assert table.reset_button("pel").isEnabled() and not table.reset_button("chain_ipsilp").isEnabled()
     assert _windows_shown(form) == {
         "NOREWmag": (0.0, 1.0), "REWmag": (-1.0, 2.0), "chain_ipsilp": (-1.0, 2.0),
         "first_ipsilp": (-1.0, 2.0), "pel": (-0.5, 1.5),
@@ -1403,28 +1428,37 @@ def test_the_window_of_each_type_in_the_table(analysis, tmp_path):
     for step in STEPS:
         w.add_step(step)
     form = w.template_form
-    table = form.event_types.table
+    table = form.event_types
     types = ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
-    # one window for every type: the table has no windows
-    assert not form.per_type.isChecked()
-    assert table.isColumnHidden(1) and table.isColumnHidden(2)
-    form.per_type.setChecked(True)
-    assert not table.isColumnHidden(1) and not table.isColumnHidden(2)
+    # one window for every type: every value is that of all types, grey
+    # italic, and the recipe has one window
+    assert table.table.isColumnHidden(BASE_START) and table.table.isColumnHidden(BASE_END)
+    assert not table.baseline_row.isVisibleTo(table)
     assert _windows_shown(form) == {name: (-1.0, 2.0) for name in types}
-    # a type follows the window above until it is given its own
-    form.window.setText("-0.5, 1.5")
+    assert _own_shown(form) == set()
+    assert not any(table.reset_button(name).isEnabled() for name in types)
+    assert form.values()["window"] == (-1.0, 2.0)
+    assert "Every type takes the window of all types" in table.hint.text()
+    # a type follows the window of all types until it is given its own
+    table.all_start.setValue(-0.5)
+    table.all_end.setValue(1.5)
     assert _windows_shown(form) == {name: (-0.5, 1.5) for name in types}
-    row = types.index("pel")
-    table.cellWidget(row, 1).setValue(0.0)
-    table.cellWidget(row, 2).setValue(3.0)
-    form.window.setText("-1, 2")
+    assert form.values()["window"] == (-0.5, 1.5)
+    # a value changed in the table gives the type its own, bold
+    table.box("pel", START).setValue(0.0)
+    assert table.window_of("pel") == (0.0, 1.5)
+    table.box("pel", END).setValue(3.0)
+    assert _own_shown(form) == {"pel"} and table.reset_button("pel").isEnabled()
+    assert "1 of 5 types have their own window" in table.hint.text()
+    table.all_start.setValue(-1.0)
+    table.all_end.setValue(2.0)
     assert _windows_shown(form) == {
         name: (0.0, 3.0) if name == "pel" else (-1.0, 2.0) for name in types
     }
     # the unchecked types are not fitted, and their windows are greyed
     for name in ("chain_ipsilp", "first_ipsilp"):
-        table.item(types.index(name), 0).setCheckState(QtCore.Qt.CheckState.Unchecked)
-        assert not table.cellWidget(types.index(name), 1).isEnabled()
+        _check(table, name, False)
+        assert not table.box(name, START).isEnabled()
     # the types fitted are named, so that the fit does not warn of the
     # types without a window
     values = form.values()
@@ -1449,31 +1483,34 @@ def test_the_window_of_each_type_in_the_table(analysis, tmp_path):
     by_windows = dataclasses.replace(recipe, event_types=None)
     other.template_form.set_recipe(by_windows)
     assert other.recipe("templates") == by_windows
-    pel = other.template_form.event_types.table.item(types.index("pel"), 0)
-    pel.setCheckState(QtCore.Qt.CheckState.Unchecked)
-    pel.setCheckState(QtCore.Qt.CheckState.Checked)
+    _check(other.template_form.event_types, "pel", False)
+    _check(other.template_form.event_types, "pel", True)
     assert other.recipe("templates") == recipe
     # every type checked: None
     other.template_form.event_types.all_button.click()
     assert other.template_form.values()["event_types"] is None
-    # a window that ends before it starts
+    # a window that ends before it starts; changing the end of a type
+    # without its own gives it its own
     form.event_types.set_names(None)
-    table.cellWidget(types.index("REWmag"), 2).setValue(-2.0)
+    table.box("REWmag", END).setValue(-2.0)
+    assert table.box("REWmag", END).is_own() and table.box("REWmag", START).is_own()
     with pytest.raises(ValueError, match="The window of 'REWmag' must end after it starts"):
         form.values()
-    table.cellWidget(types.index("REWmag"), 2).setValue(2.0)
-    # one window for every type again: the windows of the types are kept
-    form.per_type.setChecked(False)
+    # ↺ gives it the window of all types again; then pel's, and the
+    # recipe has one window again
+    table.reset_button("REWmag").click()
+    assert table.window_of("REWmag") == (-1.0, 2.0) and not table.box("REWmag", END).is_own()
+    assert form.values()["window"]["pel"] == (0.0, 3.0)
+    table.reset_button("pel").click()
     assert form.values()["window"] == (-1.0, 2.0)
-    form.window.setText("2, 1")
-    with pytest.raises(ValueError, match="The window must end after it starts"):
+    assert not table.reset_button("pel").isEnabled()
+    table.all_start.setValue(2.0)
+    table.all_end.setValue(1.0)
+    with pytest.raises(ValueError, match="The window of all types must end after it starts"):
         form.values()
-    form.window.setText("pel: 0, 3")
-    with pytest.raises(ValueError, match="A window per event type"):
-        form.values()
-    form.window.setText("-1, 2")
-    form.per_type.setChecked(True)
-    assert form.event_types.window_of("pel") == (0.0, 3.0)
+    table.all_start.setValue(-1.0)
+    table.all_end.setValue(2.0)
+    assert form.values()["window"] == (-1.0, 2.0)
 
 
 def test_a_window_of_a_type_changed_greys_the_templates_out(analysis, tmp_path):
@@ -1483,16 +1520,16 @@ def test_a_window_of_a_type_changed_greys_the_templates_out(analysis, tmp_path):
         w.add_step(step)
     form = w.template_form
     form.min_events.setValue(1)
-    form.per_type.setChecked(True)
     form.event_types.set_names(["REWmag", "pel"])
+    form.event_types.box("pel", START).setValue(-0.5)
     assert _run(w, "templates").state is JobState.DONE
     assert w.stale_changes("templates") == []
-    row = [text for text, _ in _types_listed(form)].index("pel")
-    form.event_types.table.cellWidget(row, 1).setValue(0.0)
+    form.event_types.box("pel", START).setValue(0.0)
     assert w.stale_changes("templates") == ["form"]
-    form.event_types.table.cellWidget(row, 1).setValue(-1.0)
+    form.event_types.box("pel", START).setValue(-0.5)
     assert w.stale_changes("templates") == []
-    form.per_type.setChecked(False)
+    # the window of all types again: one window, not the recipe run
+    form.event_types.reset_button("pel").click()
     assert w.stale_changes("templates") == ["form"]
 
 
@@ -1506,6 +1543,415 @@ def test_the_fit_information_of_a_window_per_type():
     assert analysis_module._fit_info(fit)["window (s)"] == {"a": [-1.0, 2.0], "b": [0.0, 1.0]}
     fit.window = (-1.0, 2.0)
     assert analysis_module._fit_info(fit)["window (s)"] == [-1.0, 2.0]
+
+
+# ----------------------------------------------------------------------
+# The windows of the event types: the model, the table and the editor
+
+
+def test_the_windows_of_the_types_and_the_values_of_the_forms(qtbot):
+    model = TypeWindows()
+    changes = []
+    model.changed.connect(lambda: changes.append(1))
+    model.set_types(["b", "a", "c"], {"a": 3, "b": 1, "c": 2})
+    assert model.rows() == ["a", "b", "c"] and model.count("a") == 3 and changes
+    # one window for every type: pairs, and event_types None
+    assert model.template_values() == {"window": (-1.0, 2.0), "event_types": None}
+    assert model.trace_values(None) == {"window": (-1.0, 2.0), "method": None, "baseline_window": None}
+    assert model.trace_values("z")["baseline_window"] == (-1.0, 0.0)
+    # a type unchecked: the templates name the others, and the traces
+    # take a window per type, which is how they leave a type out
+    model.set_checked("b", False)
+    assert model.template_values() == {"window": (-1.0, 2.0), "event_types": ("a", "c")}
+    assert model.trace_values(None)["window"] == {"a": (-1.0, 2.0), "c": (-1.0, 2.0)}
+    model.set_checked("b", True)
+    # a type with its own window: a dict, and event_types None while
+    # every type is checked in the order of the names
+    model.set_own_window("c", (0.0, 1.0))
+    every = {"a": (-1.0, 2.0), "b": (-1.0, 2.0), "c": (0.0, 1.0)}
+    assert model.template_values() == {"window": every, "event_types": None}
+    assert model.trace_values(None)["window"] == every
+    model.set_checked("a", False)
+    assert model.template_values() == {"window": {"b": (-1.0, 2.0), "c": (0.0, 1.0)},
+                                       "event_types": ("b", "c")}
+    model.set_checked("a", True)
+    # the window of all types moves the types without their own
+    model.set_window((-2.0, 3.0))
+    assert model.windows() == {"a": (-2.0, 3.0), "b": (-2.0, 3.0), "c": (0.0, 1.0)}
+    # the baselines: one for every type, until one has its own; the
+    # windows can be one pair with a baseline per type
+    model.reset("c")
+    assert not model.has_own("c") and model.window_of("c") == (-2.0, 3.0)
+    model.set_own_baseline("a", (-0.5, 0.0))
+    values = model.trace_values("baseline")
+    assert values == {
+        "window": (-2.0, 3.0), "method": "baseline",
+        "baseline_window": {"a": (-0.5, 0.0), "b": (-1.0, 0.0), "c": (-1.0, 0.0)},
+    }
+    assert model.trace_values(None)["baseline_window"] is None
+    assert model.trace_values(None, keep_baseline=True)["baseline_window"] == values["baseline_window"]
+    other = TypeWindows()
+    other.set_types(["a", "b", "c"])
+    other.set_trace_recipe(values["window"], values["baseline_window"])
+    assert other.trace_values("baseline") == values
+    # a reset of the window alone keeps the own baseline
+    model.set_own_window("a", (0.0, 1.0))
+    model.reset("a", baseline=False)
+    assert model.own_window("a") is None and model.own_baseline("a") == (-0.5, 0.0)
+    model.reset("a")
+    assert not model.has_own("a")
+    # what the forms refuse
+    model.set_own_window("b", (1.0, 1.0))
+    with pytest.raises(ValueError, match="The window of 'b' must end after it starts"):
+        model.template_values()
+    model.reset("b")
+    model.set_baseline((0.0, -1.0))
+    with pytest.raises(ValueError, match="The baseline of all types must end after it starts"):
+        model.trace_values("z")
+    model.set_baseline((-1.0, 0.0))
+    model.check_all(False)
+    with pytest.raises(ValueError, match="Check at least one event type to fit"):
+        model.template_values()
+    with pytest.raises(ValueError, match="Check at least one event type"):
+        model.trace_values(None)
+    model.check_all(True)
+    # the windows of the other form, without its checks or its baselines
+    other.set_own_window("b", (0.5, 1.5))
+    other.set_checked("c", False)
+    model.copy_windows_from(other)
+    assert model.window() == other.window() and model.own_windows() == {"b": (0.5, 1.5)}
+    assert model.checked() == ["a", "b", "c"] and model.own_baseline("a") is None
+    # a type that a step adds comes checked; one gone leaves the table;
+    # the windows of the types stay
+    model.set_checked("a", False)
+    model.set_types(["a", "b", "d"])
+    assert model.rows() == ["a", "b", "d"] and model.checked() == ["b", "d"]
+    assert model.own_window("b") == (0.5, 1.5)
+
+
+def test_the_recipes_given_back_by_the_windows_of_the_types(qtbot):
+    types = ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
+    for name, recipe in RECIPES.items():
+        if not hasattr(recipe, "window"):
+            continue
+        model = TypeWindows()
+        model.set_types(types)
+        if isinstance(recipe, TemplateRecipe):
+            model.set_template_recipe(recipe.window, recipe.event_types)
+            assert model.template_values() == {
+                "window": recipe.window, "event_types": recipe.event_types,
+            }, name
+        else:
+            model.set_trace_recipe(recipe.window, recipe.baseline_window)
+            keep = recipe.method is None and recipe.baseline_window is not None
+            assert model.trace_values(recipe.method, keep_baseline=keep) == {
+                "window": recipe.window, "method": recipe.method,
+                "baseline_window": recipe.baseline_window,
+            }, name
+        # a dict: the window of all types is its first; every type in it
+        # has its own, and the others are unchecked
+        if isinstance(recipe.window, dict):
+            assert model.window() == tuple(next(iter(recipe.window.values())))
+            assert set(model.own_windows()) == set(recipe.window)
+            if getattr(recipe, "event_types", None) is None:
+                assert set(model.checked()) == set(recipe.window)
+
+
+def test_the_table_of_the_windows_and_their_text(qtbot):
+    table = WindowTable(counts=True)
+    qtbot.addWidget(table)
+    model = table.model
+    table.set_types(["pel", "mag"], {"pel": 12, "mag": 30})
+    table.show()
+    colors_ = type_colors(["mag", "pel"])
+    # a row per type: its box, its colour and name, and its events
+    assert [table.table.item(r, 0).text() for r in range(2)] == ["mag", "pel"]
+    assert [table.table.item(r, 1).text() for r in range(2)] == ["30", "12"]
+    icon = table.table.item(1, 0).icon().pixmap(11, 11).toImage()
+    assert icon.pixelColor(5, 5).name() == QtGui.QColor(colors_["pel"]).name()
+    # the baselines only when they are asked for
+    assert table.table.isColumnHidden(BASE_START) and not table.baselines_shown()
+    table.set_baselines_shown(True)
+    assert not table.table.isColumnHidden(BASE_END) and table.baseline_row.isVisibleTo(table)
+    # a value typed gives the type its own; the model and the table agree
+    table.box("pel", BASE_END).setValue(-0.2)
+    assert model.own_baseline("pel") == (-1.0, -0.2)
+    assert table.box("pel", BASE_START).is_own() and not table.box("pel", START).is_own()
+    assert table.reset_button("pel").isEnabled() and not table.reset_button("mag").isEnabled()
+    model.set_own_window("mag", (0.0, 4.0))
+    assert (table.box("mag", START).value(), table.box("mag", END).value()) == (0.0, 4.0)
+    table.all_start.setValue(-3.0)
+    assert model.window() == (-3.0, 2.0) and table.box("pel", START).value() == -3.0
+    # without the baselines, ↺ leaves a baseline of the type's own alone
+    table.set_baselines_shown(False)
+    assert not table.reset_button("pel").isEnabled()
+    table.set_baselines_shown(True)
+    table.reset_button("pel").click()
+    assert not model.has_own("pel")
+    # the windows as text, and back
+    assert model.windows_text() == "mag: 0.0, 4.0; pel: -3.0, 2.0"
+    assert model.baselines_text() == "-1.0, 0.0"
+    dialog = WindowTextDialog(model, baselines=True)
+    qtbot.addWidget(dialog)
+    assert dialog.windows.text() == model.windows_text()
+    dialog.windows.setText("pel: -0.5, 1.5")
+    dialog.baselines.setText("pel: -0.5, x")
+    dialog.accept()
+    assert "is not a number" in dialog.error.text()
+    assert model.own_windows() == {"mag": (0.0, 4.0)}
+    dialog.baselines.setText("-2, 0")
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert model.checked() == ["pel"] and model.own_windows() == {"pel": (-0.5, 1.5)}
+    assert model.baseline() == (-2.0, 0.0) and model.window() == (-0.5, 1.5)
+    model.set_text("-1, 2")
+    assert model.window() == (-1.0, 2.0) and model.own_windows() == {}
+    assert model.checked() == ["pel"]
+    with pytest.raises(ValueError, match="give one"):
+        model.set_text("")
+    # the windows of the other form
+    other = TypeWindows()
+    other.set_types(["mag", "pel"])
+    other.set_own_window("mag", (0.5, 1.0))
+    table.set_partner(other, "templates")
+    assert table.copy_button.text() == "Copy from the templates" and not table.copy_button.isHidden()
+    table.copy_button.click()
+    assert model.own_windows() == {"mag": (0.5, 1.0)} and table.box("mag", START).is_own()
+
+
+def _lane_point(editor, name, time):
+    """Where a time is, half way up the lane of a type, on the screen of
+    the editor."""
+    vb = editor.lanes[name].plot.getViewBox()
+    return editor.plots.mapFromScene(vb.mapViewToScene(QtCore.QPointF(time, 0.5)))
+
+
+def _double_click_lane(editor, name, time) -> None:
+    """A double click in the lane of a type, as a mouse sends it."""
+    widget = editor.plots.viewport()
+    p = _lane_point(editor, name, time)
+    for kind, buttons in (
+        (QtCore.QEvent.Type.MouseButtonPress, LEFT),
+        (QtCore.QEvent.Type.MouseButtonRelease, NO_BUTTON),
+        (QtCore.QEvent.Type.MouseButtonDblClick, LEFT),
+        (QtCore.QEvent.Type.MouseButtonRelease, NO_BUTTON),
+    ):
+        _send(widget, kind, p, LEFT, buttons, NO_MODIFIER)
+
+
+def _pen_style(lane):
+    return lane.region.lines[0].pen.style()
+
+
+def test_the_window_editor_of_simulated_presses_and_rewards(qtbot):
+    from test_workbench import _simulated_events
+
+    events = _simulated_events()
+    ids = events.index.get_level_values("event_id")
+    counts = ids.value_counts()
+    model = TypeWindows()
+    model.set_types(["press", "reward"], counts.to_dict())
+    editor = WindowEditor(model, "templates")
+    qtbot.addWidget(editor)
+    editor.set_fs(10.0)
+    editor.set_events(events)
+    editor.show()
+    qtbot.waitExposed(editor)
+    assert editor.windowTitle() == "Windows of the event types: templates"
+    assert editor.windowType() == QtCore.Qt.WindowType.Tool
+    assert editor.snap.text() == "Snap to the samples (10 Hz)" and editor.snap.isChecked()
+    # a lane per type, named in its colour, with its number of events
+    assert list(editor.lanes) == ["press", "reward"]
+    for name, color in type_colors(["press", "reward"]).items():
+        label = editor.lanes[name].label.text
+        assert color in label and f"{counts[name]} events" in label
+    assert editor.span() == (-5.0, 10.0)
+    # the window of all types, dashed, in every lane
+    for lane in editor.lanes.values():
+        assert lane.region.getRegion() == (-1.0, 2.0)
+        assert _pen_style(lane) == QtCore.Qt.PenStyle.DashLine
+    # a window dragged: the type's own, at whole samples, solid; the
+    # table follows
+    lane = editor.lanes["reward"]
+    lane.region.setRegion((-1.53, -0.04))
+    assert model.own_window("reward") == (-1.5, 0.0)
+    assert tuple(lane.region.getRegion()) == (-1.5, 0.0)
+    assert _pen_style(lane) == QtCore.Qt.PenStyle.SolidLine
+    assert editor.table.box("reward", START).value() == -1.5 and editor.table.box("reward", START).is_own()
+    assert "-1.5 to 0 s" in lane.text.textItem.toPlainText()
+    # at whole samples, as the offsets of a template are, and a sample
+    # long at least
+    assert snapped((0.03, 3.04), 10.0) == (0.0, 3.0)
+    assert snapped((0.21, 0.24), 10.0) == (0.2, 0.3)
+    # not snapped: where it is dropped
+    editor.snap.setChecked(False)
+    lane.region.setRegion((-1.53, -0.04))
+    assert model.own_window("reward") == (-1.53, -0.04)
+    editor.snap.setChecked(True)
+    lane.region.setRegion((-1.5, 0.0))
+    # a value typed in the table moves the lane
+    editor.table.box("press", END).setValue(3.0)
+    assert tuple(editor.lanes["press"].region.getRegion()) == (-1.0, 3.0)
+    # the notes: the press that earned each reward is in its window
+    editor.update_notes()
+    shares = window_overlaps(events, model.windows())["share"]
+    expected = [(name, other, share) for (name, other), share in shares.items() if share >= OVERLAP_NOTE]
+    assert sorted(editor.overlaps) == sorted(expected)
+    assert ("reward", "press", 1.0) in editor.overlaps
+    assert "100% of its windows hold an event of" in editor.notes.text()
+    assert "The longest window, press, is 4 s: 40 offsets at 10 Hz." in editor.notes.text()
+    editor.set_basis(("bspline", 8))
+    assert "8 bspline functions (one per 0.5 s)" in editor.notes.text()
+    # the bars: the events of each type around those of the lane's
+    # type, per event and per second, as a loop over the pairs counts them
+    types, edges, rates = editor.rates
+    width = bin_width(editor.span())
+    assert width == 0.25 and types == ["press", "reward"]
+    np.testing.assert_allclose(edges, -5.0 + width * np.arange(61))
+    pairs = summaries.relative_onsets(events, editor.span())
+    for k, name in enumerate(types):
+        for j, other in enumerate(types):
+            of = pairs[(pairs["event_id"] == name) & (pairs["other"] == other)]
+            n = np.histogram(of["latency"].to_numpy(), edges)[0]
+            np.testing.assert_allclose(rates[k, j] * counts[name] * width, n, atol=1e-9)
+    # stacked, on one scale for every lane: the tallest stack of them all
+    # takes a third of its lane
+    tops = [
+        max(float(np.max(item.opts["y0"] + item.opts["height"])) for item in lane.bars)
+        for lane in editor.lanes.values()
+    ]
+    assert max(tops) == pytest.approx(0.34)
+    assert "Bars: where the other events fall" in editor.legend.text()
+    editor.other_events.setChecked(False)
+    assert all(lane.bars == [] for lane in editor.lanes.values())
+    assert "Bars" not in editor.legend.text()
+    editor.other_events.setChecked(True)
+    # a double click in a lane gives its type the window of all types
+    _double_click_lane(editor, "reward", 8.0)
+    assert model.own_window("reward") is None
+    assert tuple(lane.region.getRegion()) == model.window()
+    assert _pen_style(lane) == QtCore.Qt.PenStyle.DashLine
+    # an unchecked type: its lane is greyed, and its window does not move
+    model.set_checked("reward", False)
+    assert lane.plot.opacity() == themes.STALE_OPACITY and not lane.region.movable
+    # the span of the lanes
+    editor.set_span((-3.0, 3.0))
+    assert bin_width(editor.span()) == 0.1 and len(editor.rates[1]) == 61
+    np.testing.assert_allclose(lane.plot.getViewBox().viewRange()[0], (-3.0, 3.0))
+    model.set_own_window("press", (-12.3, 0.0))
+    assert editor.default_span() == (-14.0, 10.0)
+
+
+def test_the_window_editors_of_the_forms(analysis, qtbot, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    events = EVENTS.run(pre)
+    counts = events.index.get_level_values("event_id").value_counts().to_dict()
+    # the table of each form has the number of events of each type
+    for form in (w.template_form, w.ert_form):
+        table = form.event_types
+        assert {name: int(table.table.item(table.row_of(name), 1).text()) for name in table.model.rows()} \
+            == counts
+    form = w.template_form
+    table = form.event_types
+    model = table.model
+    # "Edit the windows…" opens the editor of the form, beside the app;
+    # one per form
+    table.edit_button.click()
+    editor = w.editors["templates"]
+    qtbot.waitExposed(editor)
+    assert editor.model is model and editor.isVisible()
+    assert editor.windowTitle() == "Windows of the event types: templates"
+    assert list(editor.lanes) == model.rows()
+    assert editor.snap.text() == "Snap to the samples (10 Hz)"
+    assert w.edit_windows("templates") is editor
+    assert editor.table.copy_button.text() == "Copy from the traces"
+    # a window dragged: the form changes, at whole samples
+    lane = editor.lanes["pel"]
+    lane.region.setRegion((0.03, 3.04))
+    assert table.window_of("pel") == (0.0, 3.0)
+    assert form.values()["window"]["pel"] == (0.0, 3.0)
+    assert table.box("pel", END).value() == 3.0 and table.box("pel", END).is_own()
+    assert _pen_style(lane) == QtCore.Qt.PenStyle.SolidLine
+    assert _pen_style(editor.lanes["REWmag"]) == QtCore.Qt.PenStyle.DashLine
+    # a value typed in the form moves the lane
+    table.box("REWmag", START).setValue(-2.0)
+    assert tuple(editor.lanes["REWmag"].region.getRegion()) == (-2.0, 2.0)
+    # the trace of the recording shows the windows of the editor, as spans
+    view = w.recording_view
+    assert view.events_shown_as() == "spans"
+    own = events.xs(astuple(REC), level=list(RecordingId.LEVELS))
+    names = own.index.get_level_values("event_id")
+    onsets = fp.index_seconds(own.index.get_level_values("onset"))
+    pel = np.sort(onsets[names == "pel"])
+    np.testing.assert_allclose(view.spans["pel"].spans, np.c_[pel, pel + 3.0])
+    lane.region.setRegion((0.5, 1.5))
+    np.testing.assert_allclose(view.spans["pel"].spans, np.c_[pel + 0.5, pel + 1.5])
+    assert view.windows == model.windows()
+    # an unchecked type has no span, and its lane is greyed
+    _check(table, "pel", False)
+    assert "pel" not in view.spans and lane.plot.opacity() == themes.STALE_OPACITY
+    _check(table, "pel", True)
+    # "Show on the recording" off: the spans of the events' durations
+    editor.on_recording.setChecked(False)
+    assert view.windows is None
+    durations = own["duration"].to_numpy()[names == "pel"]
+    np.testing.assert_allclose(view.spans["pel"].spans, np.sort(np.c_[pel, pel + durations], axis=0))
+    editor.on_recording.setChecked(True)
+    assert view.windows == model.windows()
+    # a double click in the lane: the window of all types again
+    _double_click_lane(editor, "pel", 8.0)
+    assert model.own_window("pel") is None and not table.box("pel", START).is_own()
+    # the notes, once the windows rest, and the basis of the form
+    qtbot.waitUntil(lambda: not editor.notes_timer.isActive(), timeout=2000)
+    shares = window_overlaps(events, model.windows())["share"]
+    assert sorted(editor.overlaps) == sorted(
+        (name, other, share) for (name, other), share in shares.items() if share >= OVERLAP_NOTE
+    )
+    for name, other, _ in editor.overlaps:
+        assert name in editor.notes.text() and other in editor.notes.text()
+    form.basis.setCurrentIndex(form.basis.findData("bspline"))
+    form.n_basis.setValue(5)
+    assert editor.basis == ("bspline", 5)
+    assert "5 bspline functions" in editor.notes.text()
+    # closed: the spans of the result shown, or of the events
+    editor.close()
+    assert view.windows is None
+    # the traces: their editor, with the baselines and the means
+    assert _run(w, "erts").state is JobState.DONE
+    w.ert_form.event_types.edit_button.click()
+    traces = w.editors["erts"]
+    qtbot.waitExposed(traces)
+    assert traces.windowTitle() == "Windows of the event types: traces"
+    assert traces.table.copy_button.text() == "Copy from the templates"
+    summary = summaries.ert_summary(w.shown["tables"]["erts"], 10.0)
+    x, mean = traces.means["pel"]
+    np.testing.assert_array_equal(mean, summary.xs("pel", level="event_id")["mean"].to_numpy())
+    lane = traces.lanes["pel"]
+    assert lane.dark.opacity() == 1.0
+    lane.region.setRegion((0.0, 1.0))
+    dx, dy = lane.dark.getData()
+    inside = (dx >= 0.0) & (dx < 1.0)
+    assert np.isfinite(dy[inside]).all() and np.isnan(dy[~inside]).all()
+    assert np.isfinite(lane.faint.getData()[1]).all()
+    # the traces shown are out of date now: greyed
+    assert w.stale_changes("erts") == ["form"]
+    assert lane.dark.opacity() == themes.STALE_OPACITY
+    assert "out of date" in traces.legend.text()
+    # a method: the baselines, hatched, in the editor and in the form
+    assert not lane.baseline.isVisible()
+    w.ert_form.method.setCurrentIndex(w.ert_form.method.findData("z"))
+    assert lane.baseline.isVisible() and traces.table.baselines_shown()
+    assert lane.baseline.brush.style() == QtCore.Qt.BrushStyle.BDiagPattern
+    lane.baseline.setRegion((-0.52, 0.0))
+    assert w.ert_form.event_types.model.own_baseline("pel") == (-0.5, 0.0)
+    assert w.ert_form.values()["baseline_window"]["pel"] == (-0.5, 0.0)
+    # the windows of the templates, copied
+    traces.table.copy_button.click()
+    assert w.ert_form.event_types.model.own_windows() == model.own_windows()
+    assert w.ert_form.event_types.model.own_baseline("pel") == (-0.5, 0.0)
 
 
 def _raster(view, events, types):
@@ -1533,15 +1979,32 @@ def _types_listed(form) -> list:
     ]
 
 
-def _windows_shown(form) -> dict:
-    """The window of each event type in the table of the template form."""
+def _windows_shown(form, columns=(START, END)) -> dict:
+    """The window of each event type in the table of a form, or its
+    baseline with ``columns=(BASE_START, BASE_END)``."""
     table = form.event_types.table
     return {
         table.item(i, 0).data(QtCore.Qt.ItemDataRole.UserRole): (
-            table.cellWidget(i, 1).value(), table.cellWidget(i, 2).value()
+            table.cellWidget(i, columns[0]).value(), table.cellWidget(i, columns[1]).value()
         )
         for i in range(table.rowCount())
     }
+
+
+def _own_shown(form, column=START) -> set:
+    """The event types whose value in a column of the table of a form is
+    shown as their own: bold, and not italic."""
+    table = form.event_types
+    own = {name for name in table.model.rows() if table.box(name, column).is_own()}
+    assert all(table.box(name, column).font().italic() != (name in own) for name in table.model.rows())
+    return own
+
+
+def _check(table, name, checked=True) -> None:
+    """Check the box of a type in the table of a form, or uncheck it, as
+    a click does."""
+    state = QtCore.Qt.CheckState.Checked if checked else QtCore.Qt.CheckState.Unchecked
+    table.table.item(table.row_of(name), 0).setCheckState(state)
 
 
 def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
@@ -1624,13 +2087,14 @@ def test_a_result_out_of_date_is_greyed_out(analysis, tmp_path):
     assert "the events changed since these templates ran" in view.stale_text
     w.set_excluded_types([])
     stale([])
-    # the run form: a value, one that does not read, and the types
-    form.window.setText("-1, 3")
+    # the run form: a value, one that the form refuses, and the types
+    all_end = form.event_types.all_end
+    all_end.setValue(3.0)
     stale(["form"])
     assert "the run form changed" in view.stale_text
-    form.window.setText("-1")
+    all_end.setValue(-2.0)
     stale(["form"])
-    form.window.setText("-1.0, 2.0")
+    all_end.setValue(2.0)
     stale([])
     form.event_types.all_button.click()
     stale(["form"])
@@ -1640,11 +2104,11 @@ def test_a_result_out_of_date_is_greyed_out(analysis, tmp_path):
     quantity = w.quantity_box.currentText()
     w.quantity_box.setCurrentText("dff" if quantity == "z" else "z")
     stale(["data"])
-    form.window.setText("-1, 3")
+    all_end.setValue(3.0)
     stale(["data", "form"])
     assert "the data and the run form changed" in view.stale_text
     w.quantity_box.setCurrentText(quantity)
-    form.window.setText("-1.0, 2.0")
+    all_end.setValue(2.0)
     stale([])
     # the view of the traces shows no result, so it is not greyed out
     assert w.stale_changes("erts") == [] and w.ert_view.stale_text is None
@@ -1687,6 +2151,18 @@ def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
     light = themes.LIGHT
     assert not themes.is_dark() and not theme.dark
     assert drawn() == ("#ffffff", "#ffffff", light.foreground, light.foreground, light.trace, light.ink)
+    editor = w.edit_windows("templates")
+
+    def lanes():
+        """The background of the lanes of the window editor and the pen of
+        an axis."""
+        plot = next(iter(editor.lanes.values())).plot
+        return (
+            editor.plots.backgroundBrush().color().name(),
+            plot.getAxis("bottom").pen().color().getRgb()[:3],
+        )
+
+    assert lanes() == ("#ffffff", light.foreground)
     original = QtGui.QPalette(app.palette())
     changes = []
     theme.changed.connect(lambda: changes.append(themes.is_dark()))
@@ -1697,6 +2173,7 @@ def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
         assert dark.dark and QtGui.QColor(dark.background).lightness() < 128
         assert drawn() == (dark.background, dark.background, dark.foreground, dark.foreground,
                            dark.trace, dark.ink)
+        assert lanes() == (dark.background, dark.foreground)
         # black is white, and an error reads on the dark
         assert type_color(6) == dark.ink and type_color(1) == "#D55E00"
         assert themes.error_style() == f"color: {dark.error}"
@@ -1709,6 +2186,7 @@ def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
         qtbot.waitUntil(lambda: not theme.dark, timeout=5000)
     assert changes == [True, False]
     assert drawn() == ("#ffffff", "#ffffff", light.foreground, light.foreground, light.trace, light.ink)
+    assert lanes() == ("#ffffff", light.foreground)
     assert type_color(6) == "#000000"
 
 
@@ -1807,10 +2285,10 @@ def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
     assert "failed: NotImplementedError" in w.state.text()
     assert w.shown is None
     # a value that the form refuses is shown, and nothing runs
-    w.ert_form.window.setText("-1")
+    w.ert_form.event_types.all_end.setValue(-2.0)
     assert not w.run("erts")
-    assert "start and the end" in w.state.text()
-    w.ert_form.window.setText("-1, 2")
+    assert "The window of all types must end after it starts" in w.state.text()
+    w.ert_form.event_types.all_end.setValue(2.0)
     assert w.run("erts")
     job = w.job[0]
     w.cancel()
@@ -1890,7 +2368,7 @@ def test_only_public_names_of_the_core_and_the_workbench():
         "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
         "events_tab.py", "icon.py", "importing.py", "raster.py", "recipe_forms.py", "theme.py",
         "trace.py", "views.py",
-        "widgets.py", "window.py",
+        "widgets.py", "window.py", "window_editor.py",
     }
     assert {k: v for k, v in found.items() if v} == {}
 

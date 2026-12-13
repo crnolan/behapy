@@ -840,8 +840,10 @@ class RecordingView(QtWidgets.QWidget):
     template scaled by its fitted scale or not, is drawn over the trace.
     The time axis pans with a drag and zooms with the wheel.
 
-    ``set_recordings`` lists the recordings, ``draw`` draws one; the
-    window draws again when a control changes (``changed``).
+    ``set_recordings`` lists the recordings, ``draw`` draws one, and
+    ``set_windows`` draws the spans of other windows on it, such as
+    those of the window editor as they are dragged; the window draws
+    again when a control changes (``changed``).
 
     Signals:
         changed(): The recording or what is drawn was changed.
@@ -876,6 +878,9 @@ class RecordingView(QtWidgets.QWidget):
         self.trace = TraceView(gestures=False)
         self.raster: dict = {}
         self.spans: dict = {}
+        # the windows of the spans, and what they are drawn on
+        self.windows = None
+        self._span_data = None
         self._key = None
         for signal in (self.recording.currentIndexChanged, self.events_as.currentIndexChanged):
             signal.connect(lambda _: self.changed.emit())
@@ -929,6 +934,10 @@ class RecordingView(QtWidgets.QWidget):
         """``"raster"``, ``"spans"`` or ``"none"``."""
         return ("raster", "spans", "none")[self.events_as.currentIndex()]
 
+    def set_events_shown_as(self, shown: str) -> None:
+        """Draw the events as ``"raster"``, ``"spans"`` or ``"none"``."""
+        self.events_as.setCurrentIndex(("raster", "spans", "none").index(shown))
+
     def draw(self, key, trace: pd.Series | None, events: pd.DataFrame | None = None, *,
              label: str = "", types: list | None = None, windows: dict | None = None,
              fit: pd.Series | None = None, fit_label: str = "", info: str = "") -> None:
@@ -954,6 +963,8 @@ class RecordingView(QtWidgets.QWidget):
         x_range = self.trace.x_range() if same else None
         self.trace.clear()
         self.raster, self.spans = {}, {}
+        self._span_data = None
+        self.windows = windows
         self._key = key if trace is not None else None
         self.info.setText(info)
         if trace is None:
@@ -1002,29 +1013,45 @@ class RecordingView(QtWidgets.QWidget):
             self.trace.add_curve(row, "fit", seconds, fit.to_numpy(dtype=float), colors().ink,
                                  name=fit_label, width=2.0)
         if shown == "spans":
-            onsets = index_seconds(events.index.get_level_values("onset"))
-            names = events.index.get_level_values("event_id")
             durations = (
                 events["duration"].to_numpy(dtype=float) if "duration" in events
                 else np.zeros(len(events))
             )
-            for n, name in enumerate(types):
-                of_type = names == name
-                if windows is None:
-                    ends = np.c_[onsets[of_type], onsets[of_type] + np.nan_to_num(durations[of_type])]
-                elif name in windows:
-                    a, b = windows[name]
-                    ends = np.c_[onsets[of_type] + a, onsets[of_type] + b]
-                else:
-                    continue
-                if len(ends) == 0:
-                    continue
-                item = SpansItem(type_color(n), 0.18)
-                item.setZValue(-10)
-                plot.addItem(item, ignoreBounds=True)
-                item.set_spans(ends)
-                self.spans[name] = item
+            self._span_data = (
+                plot, index_seconds(events.index.get_level_values("onset")),
+                events.index.get_level_values("event_id"), durations, types,
+            )
+            self._draw_spans(windows)
         if x_range is not None:
             self.trace.set_x_range(*x_range)
         else:
             self.trace.show_all()
+
+    def _draw_spans(self, windows: dict | None) -> None:
+        plot, onsets, names, durations, types = self._span_data
+        for item in self.spans.values():
+            plot.removeItem(item)
+        self.spans = {}
+        for n, name in enumerate(types):
+            of_type = names == name
+            if windows is None:
+                ends = np.c_[onsets[of_type], onsets[of_type] + np.nan_to_num(durations[of_type])]
+            elif name in windows:
+                a, b = windows[name]
+                ends = np.c_[onsets[of_type] + a, onsets[of_type] + b]
+            else:
+                continue
+            if len(ends) == 0:
+                continue
+            item = SpansItem(type_color(n), 0.18)
+            item.setZValue(-10)
+            plot.addItem(item, ignoreBounds=True)
+            item.set_spans(ends)
+            self.spans[name] = item
+
+    def set_windows(self, windows: dict | None) -> None:
+        """Draw the spans of other windows over the trace drawn, as
+        ``draw`` takes them, without drawing the trace again."""
+        self.windows = windows
+        if self._span_data is not None:
+            self._draw_spans(windows)

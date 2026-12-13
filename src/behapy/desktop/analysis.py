@@ -5,9 +5,11 @@ project: the data (a derivative, a signal, ``dff`` or ``z``, and whether
 recordings normalised with different methods may be analysed together),
 the events recipe (its steps, with the events of each type per
 recording after them), the event-related traces (``extract_erts``) and
-the templates with the scales of the events (``two_level_fit``). Under
+the templates with the scales of the events (``two_level_fit``). The
+form of each run has a table of the event types with the window of each,
+and opens a window editor (``WindowEditor``) with a lane per type. Under
 the views, the trace of a recording is drawn with its events and the fit
-of the templates shown. A run takes place in a worker process
+of the templates shown, or the windows being edited. A run takes place in a worker process
 (``JobPool``), with progress and cancel.
 A result is shown in its views, greyed out once the data, the events or
 its run form are not those it ran with; it is saved as an analysis of the project
@@ -60,6 +62,7 @@ from .recipe_forms import ErtForm, TemplateForm, names_text
 from .theme import error_style, theme
 from .views import ErtView, RecordingView, TemplateView, type_color
 from .widgets import FrameModel, LogPane, QtLogHandler
+from .window_editor import WindowEditor
 
 __all__ = ["AnalysisWindow"]
 
@@ -302,10 +305,18 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._events_now = None
         self._view_trace = None
         self._view_events = None
+        # the window editors by kind, the kind of the one whose windows
+        # the trace of a recording shows, and the recipe and the types of
+        # the trace drawn
+        self.editors: dict = {}
+        self._on_recording = None
+        self._view_windows = (None, [])
         self._build()
         # a view is greyed out once what its result ran with changes
         self.ert_form.changed.connect(self.update_stale)
         self.template_form.changed.connect(self.update_stale)
+        self.ert_form.changed.connect(lambda: self._feed_editors(forms=True))
+        self.template_form.changed.connect(lambda: self._feed_editors(forms=True))
         self.signal_box.currentIndexChanged.connect(lambda _: self.update_stale())
         self.quantity_box.currentIndexChanged.connect(lambda _: self.update_stale())
         self.mixed.toggled.connect(lambda _: self.update_stale())
@@ -362,6 +373,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.script.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
         self.ert_form = ErtForm()
         self.template_form = TemplateForm()
+        # each form copies the windows of the other, and opens its editor
+        self.ert_form.event_types.set_partner(self.template_form.event_types.model, "templates")
+        self.template_form.event_types.set_partner(self.ert_form.event_types.model, "traces")
+        self.ert_form.event_types.edit_requested.connect(lambda: self.edit_windows("erts"))
+        self.template_form.event_types.edit_requested.connect(lambda: self.edit_windows("templates"))
         self.run_forms: list = []
         self.ert_tab = self._result_tab(self.ert_view, self.ert_form, "erts", "Run the traces")
         self.template_tab = self._result_tab(
@@ -451,6 +467,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.events_tab.refresh_colors()
         self.ert_view.refresh_colors()
         self.template_view.refresh_colors()
+        for form in (self.ert_form, self.template_form):
+            form.event_types.refresh_colors()
+        for editor in self.editors.values():
+            editor.refresh_colors()
         self.update_stale()
         self.update_recording_view()
 
@@ -550,9 +570,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         scroll.setWidget(pane)
         self.run_forms.append(scroll)
         # the form is never cut at the side; it scrolls when it is too high
-        scroll.setMinimumWidth(
+        fit = lambda: scroll.setMinimumWidth(  # noqa: E731
             pane.minimumSizeHint().width() + scroll.verticalScrollBar().sizeHint().width()
         )
+        fit()
+        # as wide as the table of the types, which grows with the baselines
+        form.event_types.model.changed.connect(fit)
+        if isinstance(form, ErtForm):
+            form.method.currentIndexChanged.connect(lambda _: fit())
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         split.addWidget(view)
         split.addWidget(scroll)
@@ -694,11 +719,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self._data_error("The project has no derivative of preprocessed recordings.")
         self.signal_box.blockSignals(False)
         self.check_data()
+        self._feed_editors(fs=True)
         self.update_events()
         self.events_tab.zoom_default()
 
     def _data_changed(self) -> None:
         self.check_data()
+        self._feed_editors(fs=True)
         self.update_recording_view()
 
     def _recording_changed(self) -> None:
@@ -892,6 +919,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _recordings_changed(self) -> None:
         self._show_recordings()
         self.check_data()
+        self._feed_editors(fs=True)
         self.update_events()
 
     def set_excluded_types(self, types) -> None:
@@ -1035,6 +1063,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.events_message.setText("")
             self.recordings_grid.show_counts({}, {}, set(), {})
             self.template_form.set_types([])
+            self.ert_form.set_types([])
+            self._feed_editors(events=True)
             self.redraw_raster()
             self.update_stale()
             self.update_recording_view()
@@ -1098,8 +1128,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             )
         else:
             self._events_now = frame
-            # the types that the templates can fit; unchanged when a step fails
-            self.template_form.set_types(sorted(set(frame.index.get_level_values("event_id"))))
+            # the types that the runs can take, with their numbers of
+            # events; unchanged when a step fails
+            counts = frame.index.get_level_values("event_id").value_counts()
+            types = sorted(counts.index)
+            self.template_form.set_types(types, counts.to_dict())
+            self.ert_form.set_types(types, counts.to_dict())
             self.events_message.setStyleSheet("")
             excluded = recipe.exclude_types
             left_out = f" ({', '.join(excluded)} left out)" if excluded else ""
@@ -1122,6 +1156,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         tab.set_stretches(recipe.exclude_stretches)
         tab.set_accounting(self.derivative, recipe, trail, self._origins, self._rejected, traced, fitted)
         self.redraw_raster()
+        self._feed_editors(events=True)
         logger.debug(f"The events shown in {time.perf_counter() - started:.2f} s.")
         self.update_stale()
         self.update_recording_view()
@@ -1536,6 +1571,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             fs = shown.get("fs") or _fs_of(tables["erts"])
             if fs is not None:
                 self.ert_view.set_erts(tables["erts"], fs)
+                self._feed_editors(traces=True)
             self.results.setCurrentWidget(self.ert_tab)
         elif kind == "templates":
             # the colours of the event types are those of the trace below
@@ -1609,6 +1645,92 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                     f"Run the {run} again to update them."
                 )
             view.set_stale(text)
+        stale = bool(self.stale_changes("erts"))
+        for editor in self.editors.values():
+            editor.set_traces_stale(stale)
+
+    # ------------------------------------------------------------------
+    # The window editors
+
+    def edit_windows(self, kind: str) -> WindowEditor:
+        """Open the window editor of the form of ``kind`` (``"erts"`` or
+        ``"templates"``), or bring it to the front."""
+        editor = self.editors.get(kind)
+        if editor is None:
+            form = self.ert_form if kind == "erts" else self.template_form
+            other = self.template_form if kind == "erts" else self.ert_form
+            editor = WindowEditor(form.event_types.model, _RUN_NAMES[kind], self)
+            other_kind = "templates" if kind == "erts" else "erts"
+            editor.table.set_partner(other.event_types.model, _RUN_NAMES[other_kind])
+            editor.recording_changed.connect(lambda kind=kind: self._editor_changed(kind))
+            self.editors[kind] = editor
+            self._feed_editors(fs=True, events=True, traces=True, forms=True)
+            editor.set_span(editor.default_span())
+        editor.show()
+        editor.raise_()
+        editor.activateWindow()
+        return editor
+
+    def _fs_now(self) -> float | None:
+        """The sampling rate of the signal chosen in the recordings kept;
+        None when it is not one."""
+        derivative = self.kept_derivative()
+        signal = self.signal_box.currentText()
+        if derivative is None or signal not in derivative.signals:
+            return None
+        try:
+            return float(derivative.fs(signal))
+        except ValueError:
+            return None
+
+    def _feed_editors(self, *, fs=False, events=False, traces=False, forms=False) -> None:
+        """Give the window editors what changed: the sampling rate, the
+        events after the steps, the traces shown, or the forms (the
+        method of the traces, the basis of the templates)."""
+        if not self.editors:
+            return
+        rate = self._fs_now() if fs else None
+        for kind, editor in self.editors.items():
+            if fs:
+                editor.set_fs(rate)
+            if events:
+                editor.set_events(self._events_now)
+            if traces:
+                editor.set_traces(self.ert_view.erts, self.ert_view.fs,
+                                  stale=bool(self.stale_changes("erts")))
+            if forms:
+                if kind == "erts":
+                    editor.set_baselines_shown(self.ert_form.method.currentData() is not None)
+                else:
+                    editor.set_basis(self.template_form.basis_value())
+
+    def _editor_changed(self, kind: str) -> None:
+        """An editor was opened or closed, or what it shows on the trace of
+        a recording changed: the spans follow it."""
+        editor = self.editors[kind]
+        before = self._on_recording
+        if editor.recording_windows() is not None:
+            self._on_recording = kind
+        elif self._on_recording == kind:
+            others = [k for k, e in self.editors.items() if e.recording_windows() is not None]
+            self._on_recording = others[0] if others else None
+        view = self.recording_view
+        if self._on_recording is not None and self._on_recording != before \
+                and view.events_shown_as() != "spans":
+            # the windows are seen as spans; the view draws again
+            view.set_events_shown_as("spans")
+            return
+        view.set_windows(self._span_windows(*self._view_windows))
+
+    def _span_windows(self, recipe, types) -> dict | None:
+        """The windows of the spans of the trace of a recording: those of
+        the editor that shows them, or those of the result shown."""
+        editor = self.editors.get(self._on_recording)
+        if editor is not None:
+            windows = editor.recording_windows()
+            if windows is not None:
+                return windows
+        return _windows(recipe, types)
 
     # ------------------------------------------------------------------
     # The trace of a recording
@@ -1708,8 +1830,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         n = 0 if own is None else len(own)
         source = "of the result shown" if recipe is not None else "after the steps"
         info = f"{rec.stem}: {quantity} of {signal!r}; {n} events {source}."
+        self._view_windows = (recipe, types)
         view.draw(key, trace, own, label=f"{signal} {quantity}", types=types,
-                  windows=_windows(recipe, types), fit=fit, fit_label=fit_label,
+                  windows=self._span_windows(recipe, types), fit=fit, fit_label=fit_label,
                   info=" ".join([info, *notes]))
 
     # ------------------------------------------------------------------
