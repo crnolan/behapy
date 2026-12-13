@@ -490,20 +490,7 @@ preprocess again under a new derivative name.
   its own path, so that it still runs when the project moves.
   `recipe_to_dict` and `recipe_from_dict` give a recipe as JSON holds
   it, and back, without loss.
-- `behapy.workbench.summaries` makes what the views of event extraction
-  draw, as frames: the events per recording and type, the mean and
-  standard error of the traces per type, the traces of one type one row
-  per event, the mean trace per recording, and the templates of one type
-  one row per recording or group. `template_top` gives what is on top
-  of a fit, per type: the template of all recordings, or the mean and
-  standard error of the templates of the recordings or groups;
-  `template_panels` the templates of one type at each level of the fit,
-  from the top grouping level down to the recordings, each row with the
-  group it belongs to in the level above. `template_fit` places the templates of
-  a fit on the trace of one recording as the fit places them: the
-  constant of the recording plus the template of each event, or, with
-  the scales of the events, the constant of each cluster plus each
-  template times its scale.
+- `behapy.workbench.summaries` makes what the views of event extraction draw, as frames: the events per recording and type, the mean and standard error of the traces per type, the traces of one type one row per event, the mean trace per recording, the templates of one type one row per recording or group, and where the events fall around each other. `relative_onsets(events, span)` gives, for each event, the other events of its recording within a span around it, with their latency in seconds (the event itself left out), and `window_overlaps(events, windows)` the share of the events of each type whose window holds at least one event of each type, from one window for every type or one per type; the window editor of the desktop app draws and notes them. `template_top` gives what is on top of a fit, per type: the template of all recordings, or the mean and standard error of the templates of the recordings or groups; `template_panels` the templates of one type at each level of the fit, from the top grouping level down to the recordings, each row with the group it belongs to in the level above. `template_fit` places the templates of a fit on the trace of one recording as the fit places them: the constant of the recording plus the template of each event, or, with the scales of the events, the constant of each cluster plus each template times its scale.
 - `behapy.workbench.panels` says what a preview of a normalised
   recording draws, for the dashboard and the desktop app alike: the
   panels and their curves (`panel_curves`), the panels a method fills
@@ -535,68 +522,11 @@ preprocess again under a new derivative name.
 
 ### The desktop app (event extraction)
 
-- The event extraction tab runs the recipes of the workbench on a
-  derivative: the data (the derivative, the signal, dF/F or z, and the
-  error of `Derivative.dff` when the recordings were normalised with
-  different methods, with the choice to analyse them together), the recordings as a grid
-  of two recording levels (subjects by sessions, say), each recording
-  and each row or column checked to keep it or unchecked to leave it
-  out with its events and data, and the part of each recording
-  analysed, the whole or from one minute to another; the events and
-  their steps (the Events tab, below); the event-related
-  traces, shown as the mean per type with the standard error or the
-  standard deviation, over the events or over the means of units (the
-  recordings, or the values of a recording level such as the subjects,
-  each counted once), or the same for one type in each group of a
-  recording level (each session, say); as a heat map of the traces of
-  one type; or as the mean per recording; and the
-  templates with the scales of the events (held at zero or above, or
-  not): on top, the templates of the checked types in their colours (the template of all recordings, or
-  the mean and standard error of those of the recordings or groups),
-  and beside it a panel per level of the fit for the selected type, from
-  the groups of the top level down to the recordings, with the template
-  they belong to dashed; a click on a curve picks it, and what it pools
-  stands out in the panels to its right. Under them, the events placed
-  and skipped, the scales and their distribution, and what the fit
-  used. The forms of the runs fold away to give the views the width. A run takes
-  place in a worker process, with progress, the time left at its pace so
-  far, and cancel. The data and the saved analyses are panes one above
-  the other on the left; each tab of results on the right has the form of its run beside
-  the view. The event types of the templates are a table to check, of
-  the types after the steps, with All and None; a type that a step adds
-  comes checked. With "A window per event type", the table has the start
-  and the end of the window of each type, which is the window typed
-  above until it is changed. The traces or templates shown are greyed out, with a
-  note of what changed (the data, the events or the run form), once
-  they are not what a run with the choices of now would give.
-- The Events tab, first of the results, shows the events of every
-  recording as a raster, a row per recording and a lane per type of the
-  events files, long events as bands, rejected data hatched and the
-  recordings left out in grey, after any step. The event types of the
-  events files are checked to keep them, with their numbers of events.
-  The steps are cards that say what each does as a sentence ("For each
-  pel, the first mag after it, within 5 s → REWmag") and what it added
-  and took; one is added, edited, moved or removed in place, and a step
-  that fails says why on its card. A step is edited beside a preview: a
-  find step with the links it makes in one recording, the delays sorted,
-  their histogram (with a tolerance to drag) and the share found per
-  recording; a keep step with the data around each event, those kept
-  above the others, the mean of each and the response by what the
-  condition reads. Events are picked out by hand, by a drag or Alt and a
-  click, with a reason, and kept as a step on the types of the events
-  files, or a stretch of time is left out, events and data. Under the
-  raster, the types after the steps (the step that made each, their
-  numbers, whether the traces and the templates take them), the events
-  per recording, and where the events go, from the events files to the
-  runs, with a draft of the methods text to copy. With more than 40,000
-  events the steps run in a thread and the window answers at once.
-- Under the views, the trace of one recording (chosen in a list, or by a
-  click in the table of the recordings) is drawn with its events, as a
-  raster above the trace (a row per type) or as spans on it (the window
-  of the traces or templates shown, or the duration of each event), and
-  with the fit of the templates shown, each template scaled by its
-  event's fit or not. The events are those of the result shown, or
-  those after the steps when none is shown.
+- The event extraction tab runs the recipes of the workbench on a derivative: the data (the derivative, the signal, dF/F or z, and the error of `Derivative.dff` when the recordings were normalised with different methods, with the choice to analyse them together), the recordings as a grid of two recording levels (subjects by sessions, say), each recording and each row or column checked to keep it or unchecked to leave it out with its events and data, and the part of each recording analysed, the whole or from one minute to another; the events and their steps (the Events tab, below); the event-related traces, shown as the mean per type with the standard error or the standard deviation, over the events or over the means of units (the recordings, or the values of a recording level such as the subjects, each counted once), or the same for one type in each group of a recording level (each session, say); as a heat map of the traces of one type; or as the mean per recording; and the templates with the scales of the events (held at zero or above, or not): on top, the templates of the checked types in their colours (the template of all recordings, or the mean and standard error of those of the recordings or groups), and beside it a panel per level of the fit for the selected type, from the groups of the top level down to the recordings, with the template they belong to dashed; a click on a curve picks it, and what it pools stands out in the panels to its right. Under them, the events placed and skipped, the scales and their distribution, and what the fit used. The forms of the runs fold away to give the views the width. A run takes place in a worker process, with progress, the time left at its pace so far, and cancel. The data and the saved analyses are panes one above the other on the left; each tab of results on the right has the form of its run beside the view. The event types of the traces and of the templates are each a table of the types after the steps, with their windows (see below); a type that a step adds comes checked. The traces or templates shown are greyed out, with a note of what changed (the data, the events or the run form), once they are not what a run with the choices of now would give.
+- The Events tab, first of the results, shows the events of every recording as a raster, a row per recording and a lane per type of the events files, long events as bands, rejected data hatched and the recordings left out in grey, after any step. The event types of the events files are checked to keep them, with their numbers of events. The steps are cards that say what each does as a sentence ("For each pel, the first mag after it, within 5 s → REWmag") and what it added and took; one is added, edited, moved or removed in place, and a step that fails says why on its card. A step is edited beside a preview: a find step with the links it makes in one recording, the delays sorted, their histogram (with a tolerance to drag) and the share found per recording; a keep step with the data around each event, those kept above the others, the mean of each and the response by what the condition reads. Events are picked out by hand, by a drag or Alt and a click, with a reason, and kept as a step on the types of the events files, or a stretch of time is left out, events and data. Under the raster, the types after the steps (the step that made each, their numbers, whether the traces and the templates take them), the events per recording, and where the events go, from the events files to the runs, with a draft of the methods text to copy. With more than 40,000 events the steps run in a thread and the window answers at once.
+- The windows of the event types are set in a table in the form of the traces and in that of the templates, one for each, in place of the window typed as text and the "A window per event type" box: an "All types" row on top with the window of all types (and, for the traces with a method, the baseline of all types), then a row per type with its box, its colour and name, its number of events after the steps, the start and the end of its window (and of its baseline), and ↺. A type takes the window of all types until a value of its own is typed, which is shown bold, while one taken from all types is grey italic; ↺ gives it that of all types again. The recipe has one window while no checked type has its own (for the traces, while every type is checked too) and a window per checked type otherwise, and the same for the baselines; a recipe opened again gives the table back as it was made: a window per type makes its first the window of all types, every type in it one with its own and the others unchecked. Under the table: All, None, "Copy from the traces" (or the templates), "As text…" (the windows as text to copy or paste, `-1, 2` or `REWmag: -1, 2; pel: -0.5, 1.5`, the types not named unchecked) and "Edit the windows…".
+- "Edit the windows…" opens the window editor of the form beside the app (one for the traces and one for the templates, each a tool window that stays open while the app is used): a lane per type on one time axis, from 5 s before the event to 10 s after it or wider to hold every window, each named in the colour of its type with its number of events. In a lane, the window of the type is a region to drag, with solid edges when it is the type's own and dashed when it is that of all types; a drag gives the type its own window, its ends at whole samples of the data while "Snap to the samples" is checked, and a double click gives it the window of all types again. For the traces with a method the baseline is a hatched region to drag too. "Other events" draws where the events after the steps fall around the events of the lane's type, as bars stacked by type, per event and per second, on one scale for every lane; "Mean of the traces shown" draws the mean of the traces of the view of the traces for each type, dark inside its window and faint outside, greyed out when those traces are out of date; and "Show on the recording" draws the windows of the editor as spans on the trace of the recording under the views while it is open. The table of the form is beside the lanes, and under it the notes: each type whose windows hold an event of another type (or another event of its own) in 30% or more of its events, and the length of the longest window with its offsets at the sampling rate of the data (and the seconds per basis function, for templates with a basis). The editor and the form edit the same windows, so each follows the other as it changes. The lanes, the bars and the notes follow the light or dark mode of the app.
+- Under the views, the trace of one recording (chosen in a list, or by a click in the table of the recordings) is drawn with its events, as a raster above the trace (a row per type) or as spans on it (the windows of the window editor while it is open with "Show on the recording", else the window of the traces or templates shown, or the duration of each event), and with the fit of the templates shown, each template scaled by its event's fit or not. The events are those of the result shown, or those after the steps when none is shown.
 - A result is saved as an analysis of the project (`derivatives/<name>/`)
   or exported into a folder as parquet or CSV with `recipe.json` and a
   script that writes the tables there again. The saved analyses are

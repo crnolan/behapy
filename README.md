@@ -260,37 +260,8 @@ the import and event extraction.
   a derivative. A drag without Shift pans
   and the wheel zooms the time axis. The trace is drawn from a min/max
   pyramid, so recordings of millions of samples pan and zoom smoothly.
-- **Event extraction** runs on a derivative: the signal and `dff` or
-  `z`; the event types of the events files and the values of the
-  recording levels (subject, session and so on), each checked to keep it
-  or unchecked to leave it out (a value goes with its recordings, their
-  events and their data); the
-  events recipe, steps that rename event types by a recording
-  level, find events by the events around them (`find_events`), combine
-  types into a new one (`combine_events`) or keep some types, with the
-  events per recording and type after them; the event-related traces
-  (`extract_erts`), shown as the mean per type with the standard error
-  or deviation, over the events or over the means of recordings or of
-  subjects (or another recording level), or the same for one type in
-  each group of a recording level, such as each session (`mean_erts`);
-  as a heat map of the traces of one type; or as the mean per
-  recording; and the templates with the scales of the events
-  (`two_level_fit`), with one window for every event type or a window
-  per type set in the table of the types to fit: on top, the templates of the checked types (the
-  template of all recordings, or the mean and standard error of those of
-  the recordings or groups), and beside it a panel per level of the fit
-  for the selected type, down to the recordings, where a click on a
-  curve shows what it pools in the panels to its right; then the events
-  placed and skipped, and the scales with their distribution. Under them, the trace of one recording is drawn with
-  its events, as a raster above it or as spans on it, and with the fit
-  of the templates, each scaled by its event's fit or not. The data, the
-  events and the saved analyses are panes one above the other on the
-  left; on the right, the tab of the traces and the tab of the templates
-  each have the form of their run beside the view. The form of the
-  templates lists the event types after the steps to check those to fit;
-  a type that a step adds comes checked. A result is greyed out, with a
-  note of what changed, once the data, the events or its run form are
-  not those it ran with.
+- **Event extraction** runs on a derivative: the signal and `dff` or `z`; the event types of the events files and the values of the recording levels (subject, session and so on), each checked to keep it or unchecked to leave it out (a value goes with its recordings, their events and their data); the events recipe, steps that rename event types by a recording level, find events by the events around them (`find_events`), combine types into a new one (`combine_events`) or keep some types, with the events per recording and type after them; the event-related traces (`extract_erts`), shown as the mean per type with the standard error or deviation, over the events or over the means of recordings or of subjects (or another recording level), or the same for one type in each group of a recording level, such as each session (`mean_erts`); as a heat map of the traces of one type; or as the mean per recording; and the templates with the scales of the events (`two_level_fit`): on top, the templates of the checked types (the template of all recordings, or the mean and standard error of those of the recordings or groups), and beside it a panel per level of the fit for the selected type, down to the recordings, where a click on a curve shows what it pools in the panels to its right; then the events placed and skipped, and the scales with their distribution. Under them, the trace of one recording is drawn with its events, as a raster above it or as spans on it, and with the fit of the templates, each scaled by its event's fit or not. The data, the events and the saved analyses are panes one above the other on the left; on the right, the tab of the traces and the tab of the templates each have the form of their run beside the view. A result is greyed out, with a note of what changed, once the data, the events or its run form are not those it ran with.
+- **The windows of the event types**: the form of the traces and the form of the templates each list the event types after the steps, with their numbers of events, in a table: a box to check the types to run (a type that a step adds comes checked), and the start and the end of the window of each type (and, for the traces with a baseline method, of its baseline). Above the table is the window of all types: a type takes it until a value of its own is typed, which is shown bold (the values a type takes from all types are grey italic), and ↺ gives it that of all types again. The recipe gets one `(start, end)` while every type takes the window of all types, and a window per type otherwise. "Copy from the traces" (or the templates) takes the windows of the other form, and "As text…" gives the windows as text to copy or paste, `-1, 2` or `REWmag: -1, 2; pel: -0.5, 1.5` (the types not named are unchecked). "Edit the windows…" opens the window editor beside the app: a lane per type on one time axis, where the window of each type is dragged (its ends snap to the samples of the data) and a double click gives it the window of all types again; bars of where the other events fall around the events of the type, per event and per second; the mean of the traces shown, dark inside the window; notes of the windows that often hold an event of another type, and of the offsets of the longest window; and, while it is open, its windows as spans on the trace of the recording.
 
 The plots follow the light or dark mode of the system, and change when
 it does.
@@ -504,32 +475,8 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
   event on the template of its type, zero or above unless
   `non_negative=False`, and `two_level_fit` does both and returns a
   `TwoLevelFit`.
-- **`behapy.workbench`**: what the desktop app does, without a window,
-  on the names above only. `ProjectSession(root)` has the table
-  of the recordings and what each has for preprocessing, and opens a
-  recording as a `RecordingEditor`: its rejected intervals and their
-  marks, and its reference window, edited as the dashboard edits them and saved
-  at once, with undo, and a preview of what `preprocess` would store.
-  `JobPool` runs long calls in worker processes, with progress, logs and
-  cancel. `EventsRecipe`, `ErtRecipe` and `TemplateRecipe` hold the
-  arguments of an analysis: `run(derivative)` makes the calls, and
-  `to_script(derivative, output)` writes a script that makes the same
-  calls with behapy alone and gives the same tables to the last bit.
-  `save_analysis(derivative, result, name)` saves the tables as an
-  analysis with the recipe (`recipe_to_dict`, read back with
-  `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes
-  what the app draws of the traces and templates, as frames, and
-  `template_fit` the fit of the templates on the trace of a recording.
-  `ImportSession(root)` is the Import tab without a window: an import
-  profile edited with undo, the scan, the plan with its status, and the
-  import, as calls for a `JobPool`.
-- **`behapy.importers`**: the import of instrument data (see
-  Importing). `Profile` is an import profile, `scan_sources` reads the
-  headers of the sources, `plan_project` makes and checks the plan with
-  the status of each row, `run_import` writes it and `record_import`
-  saves its record; `import_project(dataset, profile)` does all of it.
-  An importer of another format subclasses `Importer` (`find`, `scan`,
-  `read`) and is registered with `register`.
+- **`behapy.workbench`**: what the desktop app does, without a window, on the names above only. `ProjectSession(root)` has the table of the recordings and what each has for preprocessing, and opens a recording as a `RecordingEditor`: its rejected intervals and their marks, and its reference window, edited as the dashboard edits them and saved at once, with undo, and a preview of what `preprocess` would store. `JobPool` runs long calls in worker processes, with progress, logs and cancel. `EventsRecipe`, `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis: `run(derivative)` makes the calls, and `to_script(derivative, output)` writes a script that makes the same calls with behapy alone and gives the same tables to the last bit. `save_analysis(derivative, result, name)` saves the tables as an analysis with the recipe (`recipe_to_dict`, read back with `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes what the app draws of the traces and templates, as frames, `template_fit` the fit of the templates on the trace of a recording, and `relative_onsets` and `window_overlaps` where the events fall around each other and how often the window of a type holds an event of another. `ImportSession(root)` is the Import tab without a window: an import profile edited with undo, the scan, the plan with its status, and the import, as calls for a `JobPool`.
+- **`behapy.importers`**: the import of instrument data (see Importing). `Profile` is an import profile, `scan_sources` reads the headers of the sources, `plan_project` makes and checks the plan with the status of each row, `run_import` writes it and `record_import` saves its record; `import_project(dataset, profile)` does all of it. An importer of another format subclasses `Importer` (`find`, `scan`, `read`) and is registered with `register`.
 - **`behapy.simulate`**: simulated recordings with a known truth, for
   testing a pipeline or an analysis. `simulate_events` draws the events
   of a schedule (`RandomRatio`, `RandomInterval`) with a variable
