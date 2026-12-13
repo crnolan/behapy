@@ -96,8 +96,9 @@ def get_events(
             ["event_id", "event_num"]
         )["offset"]
         merge_df = onsets.join(offsets, on=["event_id", "event_num"], how="left")
+        # (in seconds: a Timedelta is not made a float by astype)
         onsets["duration"] = (
-            (merge_df["offset"] - merge_df["timestamp"]).fillna(0).astype(float)
+            (merge_df["offset"] - merge_df["timestamp"]).dt.total_seconds().fillna(0.0)
         )
         df = (
             onsets[["timestamp", "duration", "event_id"]]
@@ -264,15 +265,16 @@ def events_to_bids(
         event_map: A dictionary mapping event indices to event names.
         postfix: A string to append to the filename before the extension.
     """
+    from .dataset import Dataset, RecordingId
+
     variables = parse_file(sourcefile)
     events = get_events(variables[timestamp_var], variables[event_var], event_map)
-    events_fn = (
-        bidsroot
-        / f"rawdata/sub-{subject}/ses-{session}/"
-        / f"sub-{subject}_ses-{session}_task-{task}_run-{run}_{postfix}.csv"
-    )
-    if events_fn.exists():
+    dataset = Dataset(bidsroot)
+    # the events belong to the run; the label is not part of their file
+    rec = RecordingId(subject, session, task, run, "events")
+    if dataset.events_path(rec, postfix).exists():
         logger.info(f"Events file already exists for {sourcefile}")
         return
-    events_fn.parent.mkdir(parents=True, exist_ok=True)
-    events.to_csv(events_fn, index=False, lineterminator="\n")
+    events = events.reset_index()
+    events["onset"] = pd.to_timedelta(events["onset"]).dt.total_seconds()
+    dataset.save_events(rec, events, name=postfix)

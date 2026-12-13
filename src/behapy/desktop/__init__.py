@@ -1,8 +1,9 @@
 """The desktop app of behapy: a Qt window on the workbench.
 
 ``python -m behapy.desktop [root]`` opens the app on a project folder:
-the preprocessing window (``PreprocessWindow``) and the event extraction
-window (``AnalysisWindow``) as two tabs of one window (``MainWindow``).
+the import window (``ImportWindow``), the preprocessing window
+(``PreprocessWindow``) and the event extraction window
+(``AnalysisWindow``) as three tabs of one window (``MainWindow``).
 It needs PySide6 and pyqtgraph. The app is a client of
 ``behapy.workbench`` and of the public API of behapy: it reads and
 writes every file of the project through ``Dataset`` (an export writes
@@ -16,12 +17,13 @@ import argparse
 import logging
 import sys
 
-__all__ = ["AnalysisWindow", "MainWindow", "PreprocessWindow", "TraceView", "main"]
+__all__ = ["AnalysisWindow", "ImportWindow", "MainWindow", "PreprocessWindow", "TraceView", "main"]
 
 # the windows import Qt, which ``main`` reports missing with the
 # command that installs it, so they are imported when first asked for
 _LAZY = {
     "AnalysisWindow": "analysis",
+    "ImportWindow": "importing",
     "MainWindow": "app",
     "PreprocessWindow": "window",
     "TraceView": "trace",

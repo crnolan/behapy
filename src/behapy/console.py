@@ -5,7 +5,10 @@
     behapy dashboard <root>
     behapy view <root> [<derivative>]
     behapy preprocess <root> [<derivative>] [--overwrite]
+    behapy import <root> [--profile NAME] [--dry-run] [--plan FILE]
+                  [--reimport-changed] [--overwrite]
     behapy tdt2bids <session_fn> <experiment_fn> <root> [--sourcedata-root DIR]
+                    [--overwrite]
     behapy medpc2csv <source_pattern> <output_path> <config_fn>
     behapy convert <root> [--apply] [--scripts PATH ...] [--report FILE]
     behapy --version
@@ -73,8 +76,14 @@ def tdt2bids(
     experiment_fn: str,
     bids_root: str,
     sourcedata_root: str | None = None,
-) -> None:
+    overwrite: bool = False,
+):
     """Convert TDT tanks into BIDS format.
+
+    The session map is read as the plan of an import
+    (``behapy.importers.plan_session_map``): it is checked against the
+    headers of its blocks before anything is written, and each file is
+    written with a record of its block and store.
 
     Args:
         session_fn: Map of the files to sessions
@@ -83,14 +92,35 @@ def tdt2bids(
         bids_root: Root path of the BIDS structure (data will be put in the
                    `rawdata` sub-folder of `bids_root`)
         sourcedata_root: Path to which the entries in the sessions file are
-                         relative; if None, the location of the sessions file
-                         is used.
-    """
-    from .tdt import convert_block, load_experiment_params, load_session_tank_map
+                         relative (a relative path is relative to the folder
+                         of the sessions file); if None, the location of the
+                         sessions file is used.
+        overwrite: Whether files that exist are replaced; without it they
+            are skipped.
 
-    session_df = load_session_tank_map(session_fn, sourcedata_root)
-    ep = load_experiment_params(experiment_fn)
-    convert_block(session_df, Path(bids_root), ep["event_names"], ep["invert_events"])
+    Returns:
+        The result of each row of the session map, in its order:
+        ``"written"``, ``"skipped"`` (its file exists), or ``"failed: "``
+        and why (a problem that the checks found, or an error).
+    """
+    import pandas as pd
+
+    from .dataset import Dataset
+    from .importers import plan_session_map, run_import
+    from .tdt import load_experiment_params
+
+    folder = Path(session_fn).resolve().parent
+    root = folder if sourcedata_root is None else folder / sourcedata_root
+    table = pd.read_csv(session_fn, dtype=str)
+    experiment = load_experiment_params(experiment_fn)
+    dataset = Dataset(bids_root)
+    profile, plan, status, sources = plan_session_map(dataset, table, experiment, root)
+    result = run_import(dataset, profile, plan, status, overwrite=overwrite, sources=sources)
+    results = pd.Series("skipped", index=plan.index, dtype=object)
+    problems = plan["problem"] != ""
+    results[problems] = "failed: " + plan.loc[problems, "problem"]
+    results.update(result.rows["result"])
+    return results
 
 
 def medpc2csv(source_pattern: str, output_path: str, config_fn: str) -> None:
@@ -270,8 +300,104 @@ def _run_desktop(args) -> int:
 
 
 def _run_tdt2bids(args) -> int:
-    tdt2bids(args.session_fn, args.experiment_fn, args.root, args.sourcedata_root)
-    return 0
+    results = tdt2bids(
+        args.session_fn, args.experiment_fn, args.root, args.sourcedata_root, args.overwrite
+    )
+    failed = results[results.str.startswith("failed")]
+    for row, result in failed.items():
+        print(f"Row {row + 2} of the map: {result}")
+    written = int((results == "written").sum())
+    skipped = int((results == "skipped").sum())
+    print(
+        f"{written} written, {skipped} skipped, {len(failed)} failed."
+        + (" (The skipped ones exist; --overwrite replaces them.)" if skipped else "")
+    )
+    return 1 if len(failed) else 0
+
+
+# How many rows of a plan the command lists, at most
+_LISTED = 20
+
+
+def _list_rows(title: str, rows, text) -> None:
+    if not len(rows):
+        return
+    print(f"{title}:")
+    for _, row in rows.head(_LISTED).iterrows():
+        print(f"  {text(row)}")
+    if len(rows) > _LISTED:
+        print(f"  ... and {len(rows) - _LISTED} more")
+
+
+def _where(row) -> str:
+    where = f"{row['source']}, store {row['store']}" if row["store"] else row["source"]
+    if row["kind"] == "stream":
+        what = (f"sub-{row['subject']} ses-{row['session']} label-{row['label']} "
+                f"channel {row['channel']}")
+    elif row["kind"]:
+        what = f"sub-{row['subject']} ses-{row['session']} events {row['events']}"
+    else:
+        what = ""
+    return f"{where} -> {what}" if what else where
+
+
+def _run_import(args) -> int:
+    from .dataset import Dataset
+    from .importers import (
+        STATUSES,
+        Profile,
+        plan_project,
+        record_import,
+        run_import,
+        scan_sources,
+        select,
+        source_root,
+    )
+
+    dataset = Dataset(_folder(args.root))
+    name = args.profile
+    if name is None:
+        names = dataset.import_profiles()
+        if len(names) != 1:
+            raise CommandError(
+                "The project has no import profile (etc/import/<name>.json); the "
+                "Import tab of the desktop app makes one." if not names else
+                f"The project has {len(names)} import profiles: give one with "
+                f"--profile ({', '.join(names)})."
+            )
+        name = names[0]
+    profile = Profile.from_dict(dataset.load_import_profile(name))
+    root = source_root(dataset, profile)
+    print(f"Scanning {root} ...")
+    sources = scan_sources(root, profile.format, profile.include)
+    plan, status = plan_project(dataset, profile, sources)
+    counts = status.value_counts()
+    summary = ", ".join(f"{counts[s]} {s}" for s in STATUSES if s in counts)
+    print(f"Profile '{name}': {len(plan)} rows from {len(sources)} sources"
+          + (f": {summary}." if summary else "."))
+    _list_rows("Problems (not imported)", plan[status == "problem"],
+               lambda row: f"{_where(row)}: {row['problem']}")
+    if args.plan:
+        plan.assign(status=status).to_csv(args.plan, index=False, lineterminator="\n")
+        print(f"The plan is in {args.plan}.")
+    chosen = select(plan, status, reimport_changed=args.reimport_changed,
+                    overwrite=args.overwrite)
+    _list_rows("Replaced", plan[chosen & (status != "new")],
+               lambda row: f"{_where(row)} ({status[row.name]})")
+    if args.dry_run:
+        print(f"{int(chosen.sum())} files would be written.")
+        return 1 if (status == "problem").any() else 0
+    result = run_import(
+        dataset, profile, plan, status, name=name, reimport_changed=args.reimport_changed,
+        overwrite=args.overwrite, sources={s.path: s for s in sources},
+    )
+    record = record_import(dataset, name, result)
+    _list_rows("Failed", result.rows[result.rows["result"].str.startswith("failed")],
+               lambda row: f"{_where(row)}: {row['result'][len('failed: '):]}")
+    left = status.isin(["imported", "exists", "source changed"]) & ~chosen
+    print(f"{result.written} written, {result.failed} failed, {int(left.sum())} left as they are."
+          + (f" The record is {record}." if record is not None else ""))
+    return 1 if result.failed or (status == "problem").any() else 0
 
 
 def _run_medpc2csv(args) -> int:
@@ -362,9 +488,40 @@ def _parser() -> argparse.ArgumentParser:
     sub.set_defaults(run=_run_preprocess)
 
     sub = commands.add_parser(
+        "import",
+        help="import instrument data into a project, with an import profile",
+        description=(
+            "Scan the sources of an import profile of the project "
+            "(etc/import/<name>.json), check the plan, and write what is new "
+            "into the rawdata folder. Files that exist are left as they are: "
+            "--reimport-changed replaces those whose source changed, "
+            "--overwrite every one. The exit status is 1 when a row has a "
+            "problem or failed."
+        ),
+    )
+    sub.add_argument("root", help="root folder of the project")
+    sub.add_argument(
+        "--profile", metavar="NAME",
+        help="name of the import profile (default: the only one of the project)",
+    )
+    sub.add_argument("--dry-run", action="store_true",
+                     help="check and report the plan, and write nothing")
+    sub.add_argument("--plan", metavar="FILE", help="write the checked plan to a CSV file")
+    sub.add_argument("--reimport-changed", action="store_true",
+                     help="import again the rows whose source changed since their import")
+    sub.add_argument("--overwrite", action="store_true",
+                     help="replace every file of the plan that exists")
+    sub.set_defaults(run=_run_import)
+
+    sub = commands.add_parser(
         "tdt2bids",
         help="convert TDT tanks into a project",
-        description="Convert TDT tanks into the rawdata folder of a project.",
+        description=(
+            "Convert TDT tanks into the rawdata folder of a project. The session "
+            "map is checked against the blocks before anything is written, and "
+            "files that exist are skipped unless --overwrite is given. The exit "
+            "status is 1 when a row failed."
+        ),
     )
     sub.add_argument("session_fn", help="CSV file with TDT session information")
     sub.add_argument("experiment_fn", help="JSON file with experiment details")
@@ -380,6 +537,8 @@ def _parser() -> argparse.ArgumentParser:
             "(default: the folder of the sessions file)"
         ),
     )
+    sub.add_argument("--overwrite", action="store_true",
+                     help="replace the files that exist (default: skip them)")
     sub.set_defaults(run=_run_tdt2bids)
 
     sub = commands.add_parser(

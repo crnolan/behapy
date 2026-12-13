@@ -54,7 +54,7 @@ __all__ = ["MODE_HELP", "PreprocessWindow", "legend_html"]
 logger = logging.getLogger(__name__)
 
 # what changed since a result was stored, in words
-_CHANGES = {"rejections": "rejected intervals", "config": "settings"}
+_CHANGES = {"rejections": "rejected intervals", "config": "settings", "raw": "raw data"}
 
 # The modes of the desktop app. The workbench has two more, those of the
 # dashboard that mark a step; here a selected interval is marked by keys.

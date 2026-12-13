@@ -70,11 +70,10 @@ def get_epoch_df(epoch, event_names=None, invert_events=False):
     else:
         # Pad event names to ensure we have 16 entries
         event_names = event_names + [str(i) for i in range(len(event_names), 16)]
-    bits = [list("{:016b}".format(x.astype(int))) for x in epoch.data]
+    bits = np.array([list("{:016b}".format(x.astype(int))) for x in epoch.data]).astype(int)
     if invert_events:
-        bits = ~np.array(bits).astype(bool)
-        bits = bits.astype(int)
-    bits = np.array(bits).astype(int)
+        # (the bits are made numbers first: every string, "0" too, is true)
+        bits = 1 - bits
     # Add a row of zeros to ensure all events have offsets
     bits = np.concatenate([bits, np.zeros_like(bits[:1, :])])
     onsets = np.concatenate([epoch.onset, epoch.onset[-1:]])
@@ -97,22 +96,60 @@ def get_epoch_df(epoch, event_names=None, invert_events=False):
     return df.set_index("onset")
 
 
+def _value_names(values) -> pd.Series:
+    """The values of an epoc as strings: whole numbers without ``.0``."""
+    values = pd.Series(np.asarray(values))
+    if pd.api.types.is_numeric_dtype(values) and np.all(np.mod(values, 1) == 0):
+        return values.astype(np.int64).astype(str)
+    return values.astype(str)
+
+
 def get_bounded_epoch_df(epoch, event_names=None):
+    """The events of an epoc store with onsets, offsets and values.
+
+    Args:
+        epoch: The epoc store of a TDT block.
+        event_names: A dict from a value (as a string, such as ``"1"``)
+            to the name of its events; a value without a name keeps its
+            value as its name. A list names the bits of a port word
+            (``get_epoch_df``), not the values of such a store: it is
+            ignored, with a warning. None keeps the values as names.
+
+    Returns:
+        A frame indexed by ``onset`` with the columns ``duration`` and
+        ``event_id``, sorted by onset.
+    """
     df = pd.DataFrame(
         {
             "onset": epoch.onset,
             "duration": epoch.offset - epoch.onset,
-            "event_id": epoch.data
+            "event_id": _value_names(epoch.data),
         }
     )
-    if event_names is not None:
-        df["event_id"] = df["event_id"].astype(int).astype(str)
-        df["event_id"] = df["event_id"].replace(event_names)
+    if isinstance(event_names, dict):
+        names = {str(key): value for key, value in event_names.items()}
+        df["event_id"] = df["event_id"].map(lambda value: names.get(value, value))
+    elif event_names is not None:
+        logger.warning(
+            "A list of event names names the bits of a port; the values of "
+            "an epoc store with offsets need a dict from value to name. "
+            "The values are kept as the names of the events."
+        )
     df = df.loc[:, ["onset", "duration", "event_id"]].sort_values(by="onset")
     return df.set_index("onset")
 
 
-def convert_stream(df, block, root, event_names=None, invert_events=False):
+def convert_stream(df, block, root, event_names=None, invert_events=False) -> str:
+    """Write one row of a session map from an open block.
+
+    Returns:
+        ``"written"``, or ``"skipped"`` for a row of an unknown type
+        (with a warning).
+
+    Raises:
+        KeyError: The store is not in the block, or the label of an
+            epoc row has no names in ``event_names``.
+    """
     info_msg = (
         "Creating raw data for subject {}, session {}, task {}, "
         "run {}, channel {}, reference {}, label {} "
@@ -142,65 +179,77 @@ def convert_stream(df, block, root, event_names=None, invert_events=False):
         str(df.subject), str(df.session), str(df.task), str(df.run), str(df.label)
     )
     if df.type in ["stream", "signal", "ratiometric", "isosbestic", "control"]:
-        data_fn = dataset.raw_path(rec, df.channel, "npy")
-        meta_fn = dataset.raw_path(rec, df.channel, "json")
-        data_fn.parent.mkdir(parents=True, exist_ok=True)
-        meta = {
-            "fs": block.streams[df.tdt_id].fs,
-            "start_time": block.streams[df.tdt_id].start_time,
-            "type": "signal" if df.type == "stream" else df.type,
-        }
-        if not df.isna().reference:
-            meta["reference"] = df.reference
-        np.save(data_fn, block.streams[df.tdt_id].data, allow_pickle=False)
-        with open(meta_fn, "w", newline="\n") as file:
-            json.dump(meta, file, indent=4)
+        stream = block.streams[df.tdt_id]
+        dataset.save_raw_channel(
+            rec, str(df.channel), stream.data, stream.fs,
+            start_time=stream.start_time,
+            channel_type="signal" if df.type == "stream" else df.type,
+            reference=None if pd.isna(df.reference) else df.reference,
+            overwrite=True,
+        )
+        return "written"
     elif df.type == "epoc":
         _event_names = event_names[df.label] if event_names else None
-        fn = dataset.events_path(rec, name=rec.label)
-        fn.parent.mkdir(parents=True, exist_ok=True)
         events_df = get_epoch_df(
             block.epocs[df.tdt_id], event_names=_event_names, invert_events=invert_events
         )
-        events_df.to_csv(fn, sep=",", na_rep="n/a", lineterminator="\n")
+        dataset.save_events(rec, events_df, name=rec.label, overwrite=True)
+        return "written"
     elif df.type == "bounded_epoc":
         _event_names = event_names[df.label] if event_names else None
-        fn = dataset.events_path(rec, name=rec.label)
-        fn.parent.mkdir(parents=True, exist_ok=True)
         events_df = get_bounded_epoch_df(
             block.epocs[df.tdt_id], event_names=_event_names
         )
-        events_df.to_csv(fn, sep=",", na_rep="n/a", lineterminator="\n")
+        dataset.save_events(rec, events_df, name=rec.label, overwrite=True)
+        return "written"
     else:
         logger.warning(
             "Unknown type {} for stream {}, skipping".format(df.type, df.tdt_id)
         )
-        return
+        return "skipped"
 
 
-def convert_block(df, root, event_names=None, invert_events=False):
-    blocks = df.block.unique()
-    if len(blocks) > 1:
-        df.groupby("block")[df.columns].apply(convert_block, root, event_names, invert_events)
-    else:
-        logger.info("Opening block {}".format(blocks[0]))
+def convert_block(df, root, event_names=None, invert_events=False) -> pd.Series:
+    """Write the rows of a session map, opening each block once.
+
+    A block that cannot be read fails all its rows; a row that fails
+    does not stop the other rows of its block.
+
+    Returns:
+        The result of each row, indexed as ``df``: ``"written"``,
+        ``"skipped"`` (a type that is not known), or ``"failed: "`` and
+        the reason, which is logged as an error too.
+    """
+    results = pd.Series("", index=df.index, dtype=object)
+    for block_path, rows in df.groupby("block", sort=False):
+        logger.info("Opening block {}".format(block_path))
+        if not Path(block_path).is_dir():
+            reason = (
+                f"there is no block at {block_path} (block paths are relative "
+                "to the folder given as the source data root, or to the "
+                "folder of the session map)"
+            )
+            logger.error("Cannot open block: %s", reason)
+            results[rows.index] = f"failed: {reason}"
+            continue
         try:
-            block = read_block(blocks[0])
-            df.apply(
-                convert_stream,
-                block=block,
-                root=root,
-                event_names=event_names,
-                invert_events=invert_events,
-                axis=1,
-            )
-        except FileNotFoundError:
-            logger.warn("Cannot open block at path {}".format(blocks[0]))
+            block = read_block(block_path)
         except Exception as e:
-            logger.error(
-                "Error reading block {}: {}".format(blocks[0], e),
-                exc_info=True,
-            )
+            logger.error("Error reading block {}: {}".format(block_path, e), exc_info=True)
+            results[rows.index] = f"failed: {e}"
+            continue
+        for index, row in rows.iterrows():
+            try:
+                results[index] = convert_stream(
+                    row, block, root, event_names=event_names, invert_events=invert_events
+                )
+            except Exception as e:
+                reason = f"{type(e).__name__}: {e}"
+                logger.error(
+                    "Error writing store %s of block %s: %s", row.tdt_id, block_path, reason
+                )
+                results[index] = f"failed: {reason}"
+    return results
 
 
 def generate_mapping(
@@ -240,8 +289,13 @@ def generate_mapping(
         task_map: Dictionary for remapping task IDs.
         run_map: Dictionary for remapping run IDs.
         stream_map: Dictionary for mapping TDT stream IDs to a tuple
-            containing a channel name and a label.
-        epoc_map: Dictionary for mapping TDT epoc IDs to label.
+            ``(type, channel, reference, label)``: the type of the
+            channel (``"signal"``, ``"isosbestic"``, ...), its name, the
+            name of its reference channel (``""`` for none) and the
+            recording site. A ``label`` group of ``filename_re``
+            replaces the label of the streams.
+        epoc_map: Dictionary for mapping TDT epoc IDs to the name of their
+            events file (usually ``"events"``).
 
     Returns:
         A pandas DataFrame with the following columns:
@@ -324,7 +378,9 @@ def generate_mapping(
             session_dict["tdt_id"].append(epoc)
             session_dict["channel"].append("events")
             session_dict["reference"].append("")
-            session_dict["label"].append(epoc_map[epoc] if label is None else label)
+            # the label of an epoc names its events file; a label from the
+            # file name is a recording site and is not used here
+            session_dict["label"].append(epoc_map[epoc])
 
     df = pd.DataFrame(
         session_dict,

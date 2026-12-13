@@ -421,8 +421,14 @@ class LineEndTests(unittest.TestCase):
             fn = root / "rawdata/sub-s1/ses-a/sub-s1_ses-a_task-t_run-1_events.csv"
             self.assertLF(fn, lines=6)
             events = pd.read_csv(fn)
-            self.assertEqual(list(events.columns), ["duration", "event_id"])
+            self.assertEqual(list(events.columns), ["onset", "duration", "event_id"])
             self.assertEqual(list(events["event_id"]), ["lp", "mag", "lp", "mag", "lp"])
+            # the onsets are kept, in seconds, as Dataset.load_events reads them
+            loaded = Dataset(root).load_events(RecordingId("s1", "a", "t", "1", "x"))
+            self.assertEqual(
+                list(loaded.index.get_level_values("onset").total_seconds()),
+                [1.5, 2.25, 10.0, 12.125, 20.0],
+            )
 
     def test_every_writer_of_text_names_the_line_end(self):
         # by the syntax tree of the package: to_csv with lineterminator,
@@ -484,7 +490,7 @@ class LineEndTests(unittest.TestCase):
             dataset = Dataset(root)
             for _, row in rows.iterrows():
                 tdt.convert_stream(row, block, root)
-            self.assertLF(dataset.raw_path(REC, "sig", "json"), lines=5)
+            self.assertLF(dataset.raw_path(REC, "sig", "json"), lines=6)
             for label, lines in (("ttl", 4), ("cam", 3)):
                 rec = RecordingId("s1", "a", "t", "1", label)
                 self.assertLF(dataset.events_path(rec, name=label), lines=lines)

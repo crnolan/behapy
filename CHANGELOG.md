@@ -470,7 +470,7 @@ preprocess again under a new derivative name.
 
 ### The desktop app (preprocessing)
 
-- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`) opens the desktop app, a Qt (PySide6) window on the workbench that needs PySide6 and pyqtgraph, with a tab for preprocessing and one for event extraction on the same project. Its plots follow the light or dark mode of the system, and change when it does. The preprocessing tab does what the dashboard does, on the same files: the table of the recordings with what each has for preprocessing (rejections file and intervals, settings, a problem with its config, and the method of each signal stored in the chosen derivative); the raw trace of the open recording, one plot per channel, downsampled as the dashboard draws it or at the full rate; two modes on the trace (Shift and a drag rejects, or sets the reference window; a double click removes an interval), a click that selects a rejected interval and keys on it (I and K mark its step instrument or keep, D takes the mark off, Delete removes it), saved at once, with undo and redo; the config of the project in a form made from `CONFIG_FIELDS`, saved as it changes, with a value the config refuses shown and not saved; the seconds rejected at the start of the recording (`reject_start_s`, drawn on the trace), and its reference window, typed or drawn, with what its settings file holds and the config it gets; a preview, made in a worker process, of what `preprocess` would store, in the panels of the dashboard linked to the trace's time axis, with the marks of a joint fit and its whole fit record in a tree (a recording that the chosen derivative stores opens with the stored result there, and the preview, stored or made, is greyed out with a note of what changed once it is no longer what `preprocess` would store); and preprocessing of the selected recordings, or of all, into a derivative in a worker, with progress, cancel and the counts at the end. The log of the window holds the warnings of its jobs.
+- `behapy desktop [<root>]` (or `python -m behapy.desktop [<root>]`) opens the desktop app, a Qt (PySide6) window on the workbench that needs PySide6 and pyqtgraph, with a tab for preprocessing and one for event extraction on the same project (and, first, one for the import; see Importing). Its plots follow the light or dark mode of the system, and change when it does. The preprocessing tab does what the dashboard does, on the same files: the table of the recordings with what each has for preprocessing (rejections file and intervals, settings, a problem with its config, and the method of each signal stored in the chosen derivative); the raw trace of the open recording, one plot per channel, downsampled as the dashboard draws it or at the full rate; two modes on the trace (Shift and a drag rejects, or sets the reference window; a double click removes an interval), a click that selects a rejected interval and keys on it (I and K mark its step instrument or keep, D takes the mark off, Delete removes it), saved at once, with undo and redo; the config of the project in a form made from `CONFIG_FIELDS`, saved as it changes, with a value the config refuses shown and not saved; the seconds rejected at the start of the recording (`reject_start_s`, drawn on the trace), and its reference window, typed or drawn, with what its settings file holds and the config it gets; a preview, made in a worker process, of what `preprocess` would store, in the panels of the dashboard linked to the trace's time axis, with the marks of a joint fit and its whole fit record in a tree (a recording that the chosen derivative stores opens with the stored result there, and the preview, stored or made, is greyed out with a note of what changed once it is no longer what `preprocess` would store); and preprocessing of the selected recordings, or of all, into a derivative in a worker, with progress, cancel and the counts at the end. The log of the window holds the warnings of its jobs.
 - The desktop app has the behapy logo, in a soft green app-icon version, as its window and taskbar icon. The logo files (SVG, PNG, ICO and ICNS) are in `docs/logo` of the repository.
 - The trace is drawn from a min/max pyramid of each channel, one (max,
   min) pair per bin of half a pixel to a pixel, aligned to the data, so
@@ -556,6 +556,107 @@ preprocess again under a new derivative name.
 - `write_recording` writes a simulation into a project folder that
   `Dataset` reads (raw channels, events, rejected intervals) and its
   truth into `derivatives/simulation-truth/`, read back with `load_truth`.
+
+### Importing
+
+- `behapy tdt2bids` ends with one line that counts the rows of the
+  session map written, skipped and failed, and exits with status 1 when
+  one failed. A row that fails no longer stops the other rows of its
+  block, and a block that cannot be read fails its rows with an error
+  that names the path it tried.
+- Port events with `invert_events` true were all read as 0, so no events
+  were written; they are read inverted now.
+- `tdt.generate_mapping`: a `label` group of `filename_re` gives the
+  label of the streams only. It renamed the events file of the epocs
+  too, which `Dataset.load_events` then did not read.
+- The values of an epoc store with offsets (`bounded_epoc`) are named by
+  a dict (`{"1": "frame"}`), and a value without a name is a whole
+  number (`1`, where it was `1.0`). A list of names, which names the
+  bits of a port, is ignored with a warning: it was passed to a pandas
+  call that changed nothing and is deprecated.
+- `medpc.events_to_bids` writes the onsets, in seconds, which it left
+  out, and takes the root as a string too.
+- `Dataset.save_raw(rec, raw)` and `Dataset.save_raw_channel(rec,
+  channel, samples, fs, ...)` write raw recordings, and
+  `Dataset.save_events(rec, events, name=...)` events files, as
+  `load_raw` and `load_events` read them; `tdt2bids`,
+  `medpc.events_to_bids`, the importers and `behapy.simulate` write
+  through them. Each file is written to a temporary file first. A name
+  that the listings cannot read back (with `_`, for one; see
+  `dataset.name_problem`) is refused, where it was written and then not
+  listed. With `source`, the JSON file of a channel, and a JSON file
+  beside an events file, record where the data came from
+  (`raw_sources`, `events_source`).
+- `Dataset.load_events(rec, name="sync")` reads another events file of
+  the run, such as the camera frames written as `<run stem>_sync.csv`;
+  `Dataset.events_names(rec)` lists the names a run has.
+- `preprocess` records a fingerprint of the raw files it read
+  (`Dataset.raw_fingerprint`), and `preprocessed_is_stale` returns
+  `"raw"` when they were written again with other data. The desktop app
+  greys out such a stored result, as it does when the settings changed.
+- `behapy import <root> [--profile NAME]` and the package
+  `behapy.importers` import instrument data with an import profile,
+  `etc/import/<name>.json` (`Dataset.import_profiles`,
+  `load_import_profile`, `save_import_profile`): the format, the folder
+  of the sources, what each store becomes, and a template for each name
+  (or one per box of a rig), with edits by hand kept by the path of the
+  source. A template is text with the values the scan found in braces:
+  the folders of the path (`{path.2}`, `{path.-1}`), the fields of the
+  header (`{Subject}`), the start (`{start:%Y%m%d}`), and their parts
+  split at `_ - .` and spaces (`{Subject.2}`, `{path.-1.1}`);
+  `short_ids` completes short subject IDs from the first box. The
+  sources are scanned (headers only), the plan is checked before
+  anything is written, and each row has a status: new, imported, source
+  changed, exists, skipped or problem. Only new rows are written unless
+  `--reimport-changed` or `--overwrite` is given; `--dry-run` and
+  `--plan FILE` report the plan. The rows of each import are saved as
+  `etc/import/<name>-<time>.csv`, in the form of a session map. The
+  formats are TDT blocks and the events of MedPC files.
+- `behapy tdt2bids` reads its session map as such a plan: it is checked
+  against the headers of the blocks first, files that exist are skipped
+  unless `--overwrite` is given (they were written again), each failed
+  row is named by its line in the map, and each file records its block
+  and store. A store of several channels failed (a 2-D array was
+  written as one channel); the map can choose one in a column
+  `tdt_channel`.
+- MedPC events can be moved onto the clock of the recording: `align`
+  pairs sync events seen by both devices, fits an offset and a drift,
+  and fails a run whose counts differ or whose fit misses a pair by more
+  than 0.05 s (`behapy.importers.align`).
+- `medpc.get_events` with an `offset_map` failed: the durations, as
+  Timedeltas, could not be made floats. They are seconds now.
+- `Dataset.create(root)` makes the folders of a new project.
+- `profile_from_map(..., keep_names=True)` keeps the names of each block
+  of a session map as edits, so that the plan of the profile gives the
+  rows of the map and the templates name the blocks that the map does
+  not have.
+- `behapy.workbench.ImportSession` is the import of a project without a
+  window: the profile edited with undo and redo (the roles of the
+  stores as rows of a table, the templates of the names, names typed in
+  by hand per source or box, edits of rows, rows and sources left out,
+  a profile made from a session map), the scan, the values each source
+  holds and their parts, the plan with its status, the names each
+  source gets, what an import would replace (with
+  the rejected intervals and the stored results that depend on it), a
+  preview of the channels of a recording, and the import, as calls for
+  the worker processes of a window.
+- The desktop app has an Import tab, the first of three, in four steps:
+  the source and its scan; the stores, each given its role in a table;
+  the names, as templates filled by clicking the parts of the values in
+  a table of what the scan found, with the names each source gets
+  below, typed in by hand for names the files and paths do not hold;
+  and the plan with the status of each row, its problems, edits by hand
+  (a double click on
+  a name, label, channel, type, reference or events file; a right click
+  to leave rows or sources out), and the channels of the selected
+  recording as recorded. The profile is written at every change, with
+  undo and redo; a profile can be made from a session map. The import
+  runs in a worker with progress and cancel; with *Overwrite*, the files
+  it replaces are listed first. *New project…* makes a project, and
+  *Open in Preprocessing* goes on to the recordings imported. The app
+  opens on the Import tab without a project, and on the preprocessing
+  tab with one; the preprocessing tab reads the recordings again when it
+  is shown.
 
 ### Known defects that stay
 

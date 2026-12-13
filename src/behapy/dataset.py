@@ -8,6 +8,8 @@ read and written through it, and every path is built here, from
 
     <root>/
       etc/preprocess.json                      the preprocess config
+      etc/import/<profile>.json                an import profile
+      etc/import/<profile>-<time>.csv          the plan of an import
       rawdata/sub-<subject>/ses-<session>/
         <run stem>_events.csv                  the events of a run
         fp/<stem>_channel-<channel>.npy|.json  a raw recording, per channel
@@ -41,6 +43,7 @@ the old format, is not read and is never written into.
 """
 from __future__ import annotations
 
+import datetime
 import enum
 import glob
 import hashlib
@@ -70,6 +73,8 @@ __all__ = [
     "Dataset",
     "RESERVED_DERIVATIVE",
     "FORMAT_VERSION",
+    "name_problem",
+    "PROFILE_RE",
 ]
 
 logger = logging.getLogger(__name__)
@@ -297,6 +302,59 @@ def _check_overrides(overrides, source: str) -> dict:
     except ValueError as e:
         raise ValueError(f"{source}: {e}") from None
     return {key: value for key, value in checked.items() if value != {}}
+
+
+# What a name of a recording, a channel or an events file cannot hold:
+# the listings split the names of files at "_", and the rest cannot be
+# in the name of a file on every system.
+_BAD_NAME_RE = re.compile(r'[_/\\\s<>:"|?*\x00-\x1f]')
+# The name of an import profile (etc/import/<name>.json)
+PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+# The bytes of the start and of the end of a raw file that its
+# fingerprint reads (Dataset.raw_fingerprint)
+_FINGERPRINT_BYTES = 65536
+
+
+def name_problem(value, what: str = "name") -> str:
+    """Why a value cannot be a name of a recording, a channel or an
+    events file, or ``""`` when it can.
+
+    A name is a non-empty string without ``_``, ``/``, ``\\``, white
+    space, control characters or any of ``<>:"|?*``. ``Dataset`` reads
+    names back from the names of files, which it splits at ``_``.
+
+    Args:
+        value: The name.
+        what: What the name is, for the message, such as ``"subject"``.
+    """
+    if not isinstance(value, str) or value == "":
+        return f"the {what} is empty"
+    bad = sorted(set(_BAD_NAME_RE.findall(value)))
+    if bad:
+        shown = ", ".join("white space" if c.isspace() else repr(c) for c in bad)
+        return f"the {what} {value!r} holds {shown}"
+    if value in (".", ".."):
+        return f"the {what} cannot be {value!r}"
+    return ""
+
+
+def _write_atomic(fn: Path, write) -> Path:
+    """Write a file through a temporary file beside it, which replaces it
+    once written; ``write(file)`` writes to the binary file."""
+    fn.parent.mkdir(parents=True, exist_ok=True)
+    tmp = fn.with_name(fn.name + ".tmp")
+    try:
+        with open(tmp, "wb") as file:
+            write(file)
+        tmp.replace(fn)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return fn
+
+
+def _json_bytes(data) -> bytes:
+    return (json.dumps(data, indent=4) + "\n").encode("utf-8")
 
 
 def _timedelta_index(data: pd.DataFrame) -> pd.DataFrame:
@@ -670,10 +728,287 @@ class Dataset:
         )
 
     # ------------------------------------------------------------------
+    # Writing raw recordings and events (the importers, behapy.simulate)
+
+    def _check_names(self, rec: RecordingId, channel: str | None = None) -> None:
+        problems = [name_problem(getattr(rec, level), level) for level in RecordingId.LEVELS]
+        if channel is not None:
+            problems.append(name_problem(channel, "channel"))
+        problems = [p for p in problems if p]
+        if problems:
+            raise ValueError(f"Recording {rec} cannot be written: {'; '.join(problems)}.")
+
+    def save_raw_channel(
+        self,
+        rec: RecordingId,
+        channel: str,
+        samples,
+        fs: float,
+        *,
+        start_time: float = 0.0,
+        channel_type: str = "signal",
+        reference: str | None = None,
+        source: dict | None = None,
+        overwrite: bool = False,
+    ) -> Path:
+        """Write one channel of a raw recording, as ``load_raw`` reads it.
+
+        The samples go to ``<stem>_channel-<channel>.npy`` with their
+        dtype, and a JSON file beside it holds ``fs``, ``start_time``,
+        ``type``, ``reference`` (when there is one) and ``source`` (when
+        given). Each file is written to a temporary file first, the JSON
+        file before the samples, so that a listing never finds a
+        channel without its JSON file.
+
+        Args:
+            rec: The recording.
+            channel: The name of the channel.
+            samples: A 1-D array.
+            fs: The sampling rate in Hz.
+            start_time: The time of the first sample in seconds, on the
+                clock of the recording.
+            channel_type: ``"signal"``, the type of a reference channel
+                (``"isosbestic"``, ``"control"``, ``"ratiometric"``), or
+                any other text for a channel that is neither.
+            reference: The channel that is the reference of this one.
+            source: Where the samples came from (see ``raw_sources``).
+            overwrite: Whether to replace the files of the channel.
+
+        Returns:
+            The path of the ``.npy`` file.
+
+        Raises:
+            ValueError: A name of the recording or the channel cannot be
+                read back from file names (``name_problem``), the samples
+                are not 1-D, ``fs`` is not a positive finite number, or
+                the recording is stored as one parquet file.
+            FileExistsError: The channel has a file and ``overwrite`` is
+                false.
+        """
+        self._check_names(rec, channel)
+        samples = np.asarray(samples)
+        if samples.ndim != 1:
+            raise ValueError(
+                f"The samples of channel {channel} of {rec} are not one row of "
+                f"numbers (shape {samples.shape})."
+            )
+        fs = float(fs)
+        if not (np.isfinite(fs) and fs > 0):
+            raise ValueError(f"The sampling rate of channel {channel} of {rec} is {fs}.")
+        if self.raw_path(rec).exists():
+            raise ValueError(
+                f"Recording {rec} is stored as one parquet file ({self.raw_path(rec)}); "
+                "a channel file beside it would not be read."
+            )
+        data_fn = self.raw_path(rec, channel, "npy")
+        meta_fn = self.raw_path(rec, channel, "json")
+        if not overwrite and (data_fn.exists() or meta_fn.exists()):
+            raise FileExistsError(f"Channel {channel} of recording {rec} exists ({data_fn}).")
+        meta = {"fs": fs, "start_time": float(start_time), "type": channel_type}
+        if reference is not None and reference != "":
+            meta["reference"] = reference
+        if source is not None:
+            meta["source"] = source
+        _write_atomic(meta_fn, lambda file: file.write(_json_bytes(meta)))
+        _write_atomic(data_fn, lambda file: np.save(file, samples, allow_pickle=False))
+        return data_fn
+
+    def save_raw(
+        self, rec: RecordingId, raw: Raw, *, sources: dict | None = None,
+        overwrite: bool = False,
+    ) -> list[Path]:
+        """Write the channels of a raw recording, one ``.npy`` and one JSON
+        file per channel (``save_raw_channel``).
+
+        Every channel is checked before the first file is written.
+
+        Args:
+            rec: The recording.
+            raw: Its channels. The start time is the first time of its
+                index.
+            sources: Channel name to where its samples came from.
+            overwrite: Whether to replace files of the channels.
+
+        Returns:
+            The paths of the ``.npy`` files, in the order of the columns.
+
+        Raises:
+            ValueError, FileExistsError: As ``save_raw_channel``, for
+                any channel, before anything is written.
+        """
+        for channel in raw.data.columns:
+            self._check_names(rec, str(channel))
+            if not overwrite and self.raw_path(rec, str(channel), "npy").exists():
+                raise FileExistsError(
+                    f"Channel {channel} of recording {rec} exists "
+                    f"({self.raw_path(rec, str(channel), 'npy')})."
+                )
+        start = 0.0
+        if len(raw.data.index):
+            first = raw.data.index[0]
+            start = first.total_seconds() if isinstance(first, pd.Timedelta) else float(first)
+        sources = sources or {}
+        return [
+            self.save_raw_channel(
+                rec, str(channel), raw.data[channel].to_numpy(), raw.fs,
+                start_time=start, channel_type=raw.types[channel],
+                reference=raw.references.get(channel), source=sources.get(channel),
+                overwrite=overwrite,
+            )
+            for channel in raw.data.columns
+        ]
+
+    def raw_sources(self, rec: RecordingId) -> dict:
+        """Where the channels of a raw recording came from.
+
+        Returns:
+            Channel name to the ``source`` that its JSON file holds (a
+            dict written by an importer: the format, the path of the
+            source, the store, when it was imported...), or None for a
+            channel written without one. Empty for a recording stored as
+            one parquet file, or without channels.
+        """
+        sources = {}
+        for channel, _ in self._channel_files(rec):
+            try:
+                with open(self.raw_path(rec, channel, "json"), "r", encoding="utf-8") as file:
+                    sources[channel] = json.load(file).get("source")
+            except (OSError, ValueError):
+                sources[channel] = None
+        return sources
+
+    def raw_fingerprint(self, rec: RecordingId) -> str:
+        """A fingerprint of the raw files of a recording, which changes
+        when they are written again with other data.
+
+        It is made of the name and the size of each file, all of a JSON
+        file, and the first and last 64 KiB of a file of samples, so that
+        it costs little for long recordings: a change that keeps the
+        size and both ends of every file is not seen. ``""`` when the
+        recording has no raw files.
+        """
+        files = []
+        if self.raw_path(rec).exists():
+            files = [self.raw_path(rec), self.raw_path(rec, ext="json")]
+        else:
+            for channel, fn in self._channel_files(rec):
+                files += [fn, self.raw_path(rec, channel, "json")]
+        if not files:
+            return ""
+        digest = hashlib.sha256()
+        for fn in files:
+            try:
+                size = fn.stat().st_size
+            except OSError:
+                digest.update(f"{fn.name}:missing;".encode())
+                continue
+            digest.update(f"{fn.name}:{size}:".encode())
+            with open(fn, "rb") as file:
+                if fn.suffix == ".json" or size <= 2 * _FINGERPRINT_BYTES:
+                    digest.update(file.read())
+                else:
+                    digest.update(file.read(_FINGERPRINT_BYTES))
+                    file.seek(-_FINGERPRINT_BYTES, 2)
+                    digest.update(file.read())
+        return digest.hexdigest()
+
+    def save_events(
+        self,
+        rec: RecordingId,
+        events: pd.DataFrame,
+        *,
+        name: str = "events",
+        source: dict | None = None,
+        overwrite: bool = False,
+    ) -> Path:
+        """Write the events file of the run of a recording.
+
+        The file is ``<run stem>_<name>.csv`` with the columns
+        ``onset`` (seconds), ``duration``, ``event_id`` and any other
+        column of ``events``, sorted by onset. ``load_events`` reads it.
+        With ``source``, a JSON file beside it (``<run stem>_<name>
+        .json``) holds where the events came from; without, such a file
+        is removed when the events file is replaced.
+
+        Args:
+            rec: A recording of the run.
+            events: The events: ``onset`` as a column or a level of the
+                index (a Timedelta or seconds), ``event_id`` as a column
+                or a level, and ``duration`` (0 when it is missing).
+            name: The name of the events file: ``"events"`` for the
+                events that ``load_events`` reads by default.
+            source: Where the events came from (``events_source``).
+            overwrite: Whether to replace the file.
+
+        Returns:
+            The path of the events file.
+
+        Raises:
+            ValueError: A name of the run, or ``name``, cannot be read
+                back from file names, or the events have no ``onset`` or
+                ``event_id``.
+            FileExistsError: The file exists and ``overwrite`` is false.
+        """
+        self._check_names(rec)
+        problem = name_problem(name, "name of the events file")
+        if problem:
+            raise ValueError(f"The events of {rec.run_stem} cannot be written: {problem}.")
+        fn = self.events_path(rec, name)
+        if fn.exists() and not overwrite:
+            raise FileExistsError(f"The events file {fn} exists.")
+        table = events.reset_index()
+        table = table.drop(columns=[c for c in table.columns if c in ("index", "level_0")])
+        missing = [c for c in ("onset", "event_id") if c not in table.columns]
+        if missing:
+            raise ValueError(
+                f"The events of {rec.run_stem} have no {' and no '.join(missing)}."
+            )
+        onset = table["onset"]
+        if pd.api.types.is_timedelta64_dtype(onset):
+            onset = onset.dt.total_seconds()
+        table["onset"] = onset.astype(float)
+        if "duration" not in table.columns:
+            table["duration"] = 0.0
+        columns = ["onset", "duration", "event_id"]
+        table = table[columns + [c for c in table.columns if c not in columns]]
+        table = table.sort_values("onset", kind="stable")
+        buffer = table.to_csv(index=False, na_rep="n/a", lineterminator="\n")
+        _write_atomic(fn, lambda file: file.write(buffer.encode("utf-8")))
+        sidecar = fn.with_suffix(".json")
+        if source is not None:
+            _write_atomic(sidecar, lambda file: file.write(_json_bytes({"source": source})))
+        elif sidecar.exists():
+            sidecar.unlink()
+        return fn
+
+    def events_source(self, rec: RecordingId, name: str = "events") -> dict | None:
+        """Where the events file of a run came from: the ``source`` of the
+        JSON file beside it, or None without one."""
+        sidecar = self.events_path(rec, name).with_suffix(".json")
+        try:
+            with open(sidecar, "r", encoding="utf-8") as file:
+                return json.load(file).get("source")
+        except (OSError, ValueError):
+            return None
+
+    def events_names(self, rec: RecordingId) -> list[str]:
+        """The names of the events files of the run of a recording, sorted:
+        ``"events"`` for the file that ``load_events`` reads by default,
+        and others such as ``"sync"``."""
+        prefix = f"{rec.run_stem}_"
+        folder = self.session_path(rec)
+        names = []
+        for fn in folder.glob(f"{glob.escape(prefix)}*.csv"):
+            name = fn.name[len(prefix):-len(".csv")]
+            if name and not name_problem(name):
+                names.append(name)
+        return sorted(names)
+
+    # ------------------------------------------------------------------
     # Events
 
-    def _load_run_events(self, rec: RecordingId) -> pd.DataFrame:
-        fn = self.events_path(rec)
+    def _load_run_events(self, rec: RecordingId, name: str = "events") -> pd.DataFrame:
+        fn = self.events_path(rec, name)
         if not fn.exists():
             raise FileNotFoundError(f"Events file {fn} does not exist")
         events = pd.read_csv(fn, index_col=0)
@@ -690,12 +1025,16 @@ class Dataset:
             )
         return events.sort_index()
 
-    def load_events(self, rec: RecordingId | None = None, **filters) -> pd.DataFrame:
+    def load_events(
+        self, rec: RecordingId | None = None, *, name: str = "events", **filters
+    ) -> pd.DataFrame:
         """Load the events of one run, or of every raw recording.
 
         Args:
             rec: A recording. Its events are those of its run; two
                 recordings of one run share the events file.
+            name: Which events file of the run: ``"events"``, or another
+                name that ``events_names`` lists, such as ``"sync"``.
             **filters: Without ``rec``: any of ``subject``, ``session``,
                 ``task``, ``run`` and ``label``, as for ``recordings``.
 
@@ -720,7 +1059,7 @@ class Dataset:
         if rec is not None:
             if filters:
                 raise TypeError("Give a recording or filters, not both.")
-            return self._load_run_events(rec)
+            return self._load_run_events(rec, name)
         recordings = self.recordings(**filters)
         if not recordings:
             selected = _filters(filters)
@@ -732,9 +1071,9 @@ class Dataset:
         files = {}
         events = {}
         for r in recordings:
-            fn = self.events_path(r)
+            fn = self.events_path(r, name)
             if fn not in files:
-                files[fn] = self._load_run_events(r)
+                files[fn] = self._load_run_events(r, name)
             events[astuple(r)] = files[fn]
         return pd.concat(events, names=RecordingId.LEVELS)
 
@@ -1298,6 +1637,8 @@ class Dataset:
             "config": pre.config,
             # the rejected intervals it used (preprocessed_is_stale)
             "rejections": _interval_list(intervals),
+            # the raw files it read (preprocessed_is_stale)
+            "raw": self.raw_fingerprint(rec),
         }
         data_fn.parent.mkdir(parents=True, exist_ok=True)
         self._describe(
@@ -1447,11 +1788,14 @@ class Dataset:
             ``preprocess`` would store now: ``"config"`` when the config
             of the project with the settings of the recording in it
             (``effective_config``) is not the one it was preprocessed
-            with, and ``"rejections"`` when the rejected intervals of the
-            recording are not those it used, or it has no rejections
+            with, ``"raw"`` when the raw files of the recording are not
+            those it read (``raw_fingerprint``: they were imported
+            again), and ``"rejections"`` when the rejected intervals of
+            the recording are not those it used, or it has no rejections
             file now. A result that an earlier version of behapy stored
             does not record its intervals: for it, a rejections file
-            written after it counts as a change.
+            written after it counts as a change. Nor does it record its
+            raw files, so for it a change of them is not seen.
 
         Raises:
             FileNotFoundError, ValueError: As ``load_preprocessed``.
@@ -1464,6 +1808,8 @@ class Dataset:
         config = json.loads(json.dumps(self.effective_config(rec).to_dict()))
         if config != meta.get("config"):
             changed.append("config")
+        if "raw" in meta and meta["raw"] != self.raw_fingerprint(rec):
+            changed.append("raw")
         intervals = self.load_rejections(rec)
         if intervals is None:
             changed.append("rejections")
@@ -1824,3 +2170,97 @@ class Dataset:
             rec for rec in now & set(saved) if self._fingerprint(rec, source) != saved[rec]
         }
         return sorted(changed)
+
+    # ------------------------------------------------------------------
+    # Import profiles and records (behapy.importers)
+
+    @classmethod
+    def create(cls, root) -> "Dataset":
+        """Make the folders of a new project, ``rawdata/`` and ``etc/``,
+        and its ``dataset_description.json``; a folder that is a project
+        already is kept as it is.
+
+        Raises:
+            FileExistsError: ``root`` is a file.
+        """
+        root = Path(root)
+        if root.exists() and not root.is_dir():
+            raise FileExistsError(f"{root} is a file, not a folder.")
+        for folder in ("rawdata", "etc"):
+            (root / folder).mkdir(parents=True, exist_ok=True)
+        description = root / _DESCRIPTION_FILE
+        if not description.exists():
+            data = {"Name": root.resolve().name, "BIDSVersion": _BIDS_VERSION,
+                    "DatasetType": "raw"}
+            _write_atomic(description, lambda file: file.write(_json_bytes(data)))
+        return cls(root)
+
+    def import_profile_path(self, name: str) -> Path:
+        """Path of an import profile, ``etc/import/<name>.json``.
+
+        Raises:
+            ValueError: The name is not letters, digits and ``-``,
+                starting with a letter or a digit.
+        """
+        if not isinstance(name, str) or not PROFILE_RE.fullmatch(name):
+            raise ValueError(
+                f"The name of an import profile is letters, digits and '-', starting "
+                f"with a letter or a digit, not {name!r}."
+            )
+        return self.root / "etc" / "import" / f"{name}.json"
+
+    def import_profiles(self) -> list[str]:
+        """The names of the import profiles of the project, sorted."""
+        folder = self.root / "etc" / "import"
+        if not folder.is_dir():
+            return []
+        return sorted(fn.stem for fn in folder.glob("*.json") if PROFILE_RE.fullmatch(fn.stem))
+
+    def load_import_profile(self, name: str) -> dict:
+        """The JSON data of an import profile
+        (``behapy.importers.Profile.from_dict`` reads it).
+
+        Raises:
+            FileNotFoundError: The project has no such profile.
+            ValueError: A bad name, or a file that is not a JSON object.
+        """
+        fn = self.import_profile_path(name)
+        if not fn.exists():
+            known = ", ".join(self.import_profiles()) or "none"
+            raise FileNotFoundError(
+                f"The project has no import profile {name!r} ({fn}); its profiles: {known}."
+            )
+        with open(fn, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        if not isinstance(data, dict):
+            raise ValueError(f"{fn} does not hold a JSON object.")
+        return data
+
+    def save_import_profile(self, name: str, data: dict) -> Path:
+        """Write an import profile from its JSON data
+        (``Profile.to_dict``)."""
+        fn = self.import_profile_path(name)
+        if not isinstance(data, dict):
+            raise TypeError(f"An import profile is a dict, not {type(data).__name__}.")
+        encoded = _json_bytes(data)
+        return _write_atomic(fn, lambda file: file.write(encoded))
+
+    def save_import_record(self, name: str, table: pd.DataFrame, when=None) -> Path:
+        """Write the plan of an import beside its profile, as
+        ``etc/import/<name>-<YYYYMMDD-HHMMSS>.csv`` (``-2``, ``-3``, ...
+        added when that file exists).
+
+        Args:
+            name: The name of the profile.
+            table: The rows, in the form of a session map.
+            when: The time of the import; now when None.
+        """
+        folder = self.import_profile_path(name).parent
+        stamp = (when or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+        fn = folder / f"{name}-{stamp}.csv"
+        count = 1
+        while fn.exists():
+            count += 1
+            fn = folder / f"{name}-{stamp}-{count}.csv"
+        data = table.to_csv(index=False, lineterminator="\n").encode("utf-8")
+        return _write_atomic(fn, lambda file: file.write(data))
