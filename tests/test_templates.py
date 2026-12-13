@@ -1823,7 +1823,7 @@ class NamesTests(unittest.TestCase):
             sorted([
                 "build_templates", "fit_event_scales", "two_level_fit", "event_weights",
                 "TemplateFit", "TwoLevelFit", "Group", "Shrink",
-                "bspline_basis", "raised_cosine_basis", "POOLING", "DEFAULT_LEVELS",
+                "bspline_basis", "raised_cosine_basis", "break_basis", "POOLING", "DEFAULT_LEVELS",
             ]),
         )
         for name in templates.__all__:

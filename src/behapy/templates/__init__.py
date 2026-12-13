@@ -32,8 +32,8 @@ The functions here are built on the solvers of
 memory independent of the amount of data. Those modules have their own
 conventions (``data.attrs["fs"]``, an ``event_id`` column, templates
 named ``beta`` with a level ``event``) and are reached under their own
-names; of them only ``bspline_basis`` and ``raised_cosine_basis`` are
-exported here, for the argument ``basis``.
+names; of them only ``bspline_basis``, ``raised_cosine_basis`` and
+``break_basis`` are exported here, for the argument ``basis``.
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ import pandas as pd
 from ..events import _checked_progress, check_events
 from . import pooling as _pl
 from . import solvers as _sv
-from .solvers import bspline_basis, raised_cosine_basis
+from .solvers import break_basis, bspline_basis, raised_cosine_basis
 
 __all__ = [
     "DEFAULT_LEVELS",
@@ -56,6 +56,7 @@ __all__ = [
     "Shrink",
     "TemplateFit",
     "TwoLevelFit",
+    "break_basis",
     "bspline_basis",
     "build_templates",
     "event_weights",
@@ -687,11 +688,13 @@ def build_templates(
             event window enter the fit. ``Shrink`` needs True.
         basis: Optional array of shape (number of offsets in the window,
             number of basis functions), used for every event type: the
-            template is ``basis @ coefficients`` (see ``bspline_basis``
-            and ``raised_cosine_basis``). With a window per event type,
-            a dict with one such array per event type fitted, each with
-            a row per offset of the window of its type. None fits one
-            free value per offset. Not available with ``Shrink``.
+            template is ``basis @ coefficients`` (see ``bspline_basis``,
+            ``raised_cosine_basis`` and ``break_basis``, the last for a
+            long event with a sharp onset or offset). With a window per
+            event type, a dict with one such array per event type
+            fitted, each with a row per offset of the window of its
+            type. None fits one free value per offset. Not available
+            with ``Shrink``.
         min_events: A template value is fitted only if more than this
             many valid samples of the pooled recordings have an event at
             its offset; other offsets are left out of the result. With a
