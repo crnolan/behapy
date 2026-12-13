@@ -22,6 +22,10 @@ analysis.
   each with the group it belongs to in the level above.
 - ``template_fit``: the fit of the templates, or of the scales of the
   events, on the trace of one recording.
+- ``relative_onsets``: for each event, where the other events of its
+  recording fall around it.
+- ``window_overlaps``: for each event type, the share of its events
+  whose window holds an event of each type.
 
 An offset of ``extract_erts`` is a number of samples; these give it in
 seconds, as ``offset_s``, which needs the sampling rate.
@@ -36,19 +40,21 @@ import numpy as np
 import pandas as pd
 
 from behapy.dataset import RecordingId
-from behapy.events import mean_erts
+from behapy.events import check_events, mean_erts
 
 __all__ = [
     "ert_matrix",
     "ert_recording_means",
     "ert_summary",
     "event_counts",
+    "relative_onsets",
     "TemplatePanel",
     "group_template_tables",
     "template_curves",
     "template_fit",
     "template_panels",
     "template_top",
+    "window_overlaps",
 ]
 
 LEVELS = list(RecordingId.LEVELS)
@@ -470,3 +476,159 @@ def template_fit(
         np.add.at(fit, at[inside], weights[i] * values[inside])
         base[at[inside]] = constants[i]
     return pd.Series((base + fit)[grid], index=trace.index, name="fit")
+
+
+def _span_ns(span, what: str) -> tuple:
+    """``(start, end)`` in seconds as whole nanoseconds; the end after
+    the start."""
+    try:
+        start, end = (float(v) for v in span)
+    except (TypeError, ValueError):
+        raise TypeError(f"{what} must be (start, end) in seconds, not {span!r}.") from None
+    if not end > start:
+        raise ValueError(f"{what} must end after it starts, not {span!r}.")
+    return int(round(start * 1e9)), int(round(end * 1e9))
+
+
+def _pairs(events: pd.DataFrame, start: int, end: int) -> tuple:
+    """The pairs of events of one recording in which the second starts
+    from ``start`` to ``end`` nanoseconds after the first, the end
+    excluded and the event itself left out: the positions in ``events``
+    of the first and of the second, and the time from the first to the
+    second in nanoseconds, in the order of the recordings, of the onsets
+    of the first and of the latencies."""
+    index = events.index
+    empty = np.array([], dtype=np.int64)
+    if len(index) == 0:
+        return empty, empty, empty
+    onsets = _nanoseconds(pd.Index(index.get_level_values("onset")))
+    levels = [name for name in index.names if name not in ("onset", "event_id")]
+    if levels:
+        codes, uniques = pd.factorize(index.droplevel(["onset", "event_id"]))
+        n_recordings = len(uniques)
+    else:
+        codes, n_recordings = np.zeros(len(index), dtype=np.int64), 1
+    # the events of each recording, by onset
+    order = np.lexsort((onsets, codes))
+    bounds = np.searchsorted(codes[order], np.arange(n_recordings + 1))
+    first, second, latency = [], [], []
+    for k in range(n_recordings):
+        rows = order[bounds[k]:bounds[k + 1]]
+        t = onsets[rows]
+        lo = np.searchsorted(t, t + start, "left")
+        hi = np.searchsorted(t, t + end, "left")
+        counts = hi - lo
+        total = int(counts.sum())
+        if total == 0:
+            continue
+        ref = np.repeat(np.arange(len(t)), counts)
+        other = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts) + np.repeat(lo, counts)
+        keep = other != ref
+        first.append(rows[ref[keep]])
+        second.append(rows[other[keep]])
+        latency.append(t[other[keep]] - t[ref[keep]])
+    if not first:
+        return empty, empty, empty
+    return np.concatenate(first), np.concatenate(second), np.concatenate(latency)
+
+
+def relative_onsets(events: pd.DataFrame, span=(-5.0, 10.0)) -> pd.DataFrame:
+    """Where the other events of a recording fall around each event.
+
+    For each event, the onsets of the other events of the same recording
+    from ``start`` to ``end`` seconds of its onset: one row per pair of
+    the event and another event. An event of another recording is never
+    in the span, however close in time. The event itself is left out by
+    its position, so that another event of the same type at the same
+    onset is counted.
+
+    Args:
+        events: An events frame, indexed by the recording levels (none
+            for one recording), ``onset`` and ``event_id``.
+        span: ``(start, end)`` in seconds from the onset of an event; the
+            start is in the span and the end is not.
+
+    Returns:
+        Indexed by ``event``, the position in ``events`` of the event
+        whose span it is; the columns ``event_id`` (its type), ``other``
+        (the type of the other event), both categoricals of the sorted
+        types of ``events``, and ``latency``, the onset of the other
+        event from that of the event in seconds. The rows are in the
+        order of the recordings, of the onsets of the events, and of the
+        latencies.
+
+    Raises:
+        ValueError: If ``events`` is not an events frame, or ``span``
+            does not end after it starts.
+    """
+    check_events(events)
+    start, end = _span_ns(span, "The span")
+    first, second, latency = _pairs(events, start, end)
+    ids = events.index.get_level_values("event_id")
+    types = sorted(set(ids))
+    codes = pd.Categorical(ids, categories=types).codes
+    return pd.DataFrame(
+        {
+            "event_id": pd.Categorical.from_codes(codes[first], categories=types),
+            "other": pd.Categorical.from_codes(codes[second], categories=types),
+            "latency": latency / 1e9,
+        },
+        index=pd.Index(first, name="event"),
+    )
+
+
+def window_overlaps(events: pd.DataFrame, windows) -> pd.DataFrame:
+    """How often the window of an event holds an event of another type.
+
+    The window of an event is that of its type, from its onset: an
+    event of the same recording whose onset is in it, from the start to
+    the end (the end excluded), is held. The event itself is not; another
+    event of the same type is.
+
+    Args:
+        events: An events frame, indexed by the recording levels (none
+            for one recording), ``onset`` and ``event_id``.
+        windows: The window ``(start, end)`` in seconds of each event
+            type, in a dict keyed by ``event_id``; one pair is the window
+            of every type of ``events``.
+
+    Returns:
+        Indexed by ``event_id`` (each type of ``windows``, in its order)
+        and ``other`` (each type of ``events``, sorted); the columns
+        ``n``, the number of events of the type, and ``share``, the
+        share of them whose window holds at least one event of the other
+        type (NaN for a type without events).
+
+    Raises:
+        ValueError: If ``events`` is not an events frame, or a window
+            does not end after it starts.
+    """
+    check_events(events)
+    ids = events.index.get_level_values("event_id")
+    types = sorted(set(ids))
+    if not isinstance(windows, dict):
+        windows = {name: windows for name in types}
+    bounds = {name: _span_ns(w, f"The window of {name!r}") for name, w in windows.items()}
+    codes = pd.Categorical(ids, categories=types).codes.astype(np.int64)
+    n_types = len(types)
+    if bounds:
+        first, second, latency = _pairs(
+            events, min(a for a, _ in bounds.values()), max(b for _, b in bounds.values())
+        )
+    else:
+        first = second = latency = np.array([], dtype=np.int64)
+    rows = []
+    for name, (start, end) in bounds.items():
+        n = int((ids == name).sum())
+        held = np.zeros(n_types, dtype=np.int64)
+        if n and name in types:
+            inside = (codes[first] == types.index(name)) & (latency >= start) & (latency < end)
+            # each event counted once per other type
+            pairs = np.unique(first[inside] * n_types + codes[second[inside]])
+            held = np.bincount(pairs % n_types, minlength=n_types)
+        for k, other in enumerate(types):
+            rows.append((name, other, n, held[k] / n if n else np.nan))
+    frame = pd.DataFrame(rows, columns=["event_id", "other", "n", "share"])
+    frame["n"] = frame["n"].astype(np.int64)
+    frame["share"] = frame["share"].astype(float)
+    return frame.set_index(["event_id", "other"])

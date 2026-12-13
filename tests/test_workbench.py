@@ -1643,6 +1643,150 @@ class SummariesTests(unittest.TestCase):
         np.testing.assert_array_equal(top["mean"].to_numpy(), [9.0, 10.0])
 
 
+def _events_frame(rows, levels=("subject", "session")):
+    """An events frame of ``(*levels, onset in s, event_id)`` rows, in
+    their order."""
+    index = pd.MultiIndex.from_tuples(
+        [(*row[:-2], pd.to_timedelta(row[-2], unit="s"), row[-1]) for row in rows],
+        names=[*levels, "onset", "event_id"],
+    )
+    return pd.DataFrame({"duration": 0.1}, index=index)
+
+
+def _simulated_events(seed=1, recordings=2, duration=900.0):
+    """Presses and the rewards they earn, each 0.5 to 1.5 s after its
+    press, from the simulator: one session per subject."""
+    from behapy.simulate import RandomRatio, simulate_events
+
+    rng = np.random.default_rng(seed)
+    parts = []
+    for k in range(recordings):
+        events = simulate_events(RandomRatio(5), duration, rng)
+        events["subject"] = f"s{k}"
+        parts.append(events)
+    events = pd.concat(parts)
+    events["onset"] = pd.to_timedelta(events["onset"], unit="s")
+    return events.set_index(["subject", "onset", "event_id"])[["duration"]]
+
+
+class WindowSummariesTests(unittest.TestCase):
+    """Where the events fall around each other: ``relative_onsets`` and
+    ``window_overlaps``, against loops over the events."""
+
+    # two recordings of one subject and one of another; in s1/a two y at
+    # the same onset, and an x 1 s before them
+    ROWS = [
+        ("s1", "a", 0.0, "x"),
+        ("s1", "a", 1.0, "y"),
+        ("s1", "a", 1.0, "y"),
+        ("s1", "a", 3.0, "x"),
+        ("s1", "b", 1.5, "y"),
+        ("s2", "a", 0.5, "y"),
+    ]
+
+    def test_the_other_events_of_each_event(self):
+        events = _events_frame(self.ROWS)
+        found = summaries.relative_onsets(events, (-1.0, 2.0))
+        self.assertEqual(found.index.name, "event")
+        self.assertEqual(list(found.columns), ["event_id", "other", "latency"])
+        self.assertEqual(list(found["event_id"].cat.categories), ["x", "y"])
+        # the x at 3 s is 2 s after the y: the end of the span is out;
+        # the x at 0 is 1 s before them: its start is in; each y holds
+        # the other one at the same onset, not itself; the y of s1/b,
+        # 0.5 s from those of s1/a, is of another recording
+        self.assertEqual(
+            [(int(i), e, o, l) for i, (e, o, l) in zip(found.index, found.itertuples(index=False))],
+            [(0, "x", "y", 1.0), (0, "x", "y", 1.0),
+             (1, "y", "x", -1.0), (1, "y", "y", 0.0),
+             (2, "y", "x", -1.0), (2, "y", "y", 0.0)],
+        )
+        # a span that starts after the onset holds none of the same onset
+        later = summaries.relative_onsets(events, (0.5, 2.0))
+        self.assertEqual(list(later.index), [0, 0])
+        # one recording without recording levels
+        one = _events_frame([row[2:] for row in self.ROWS[:4]], levels=())
+        pd.testing.assert_frame_equal(
+            summaries.relative_onsets(one, (-1.0, 2.0)), found, check_exact=True
+        )
+
+    def test_relative_onsets_of_simulated_sessions(self):
+        events = _simulated_events()
+        span = (-2.0, 3.0)
+        found = summaries.relative_onsets(events, span)
+        onsets = fp.index_seconds(events.index.get_level_values("onset"))
+        subjects = events.index.get_level_values("subject")
+        ids = events.index.get_level_values("event_id")
+        expected = sorted(
+            (i, ids[i], ids[j], onsets[j] - onsets[i])
+            for i in range(len(events)) for j in range(len(events))
+            if i != j and subjects[i] == subjects[j] and span[0] <= onsets[j] - onsets[i] < span[1]
+        )
+        got = sorted(
+            (int(i), e, o, l) for i, (e, o, l) in zip(found.index, found.itertuples(index=False))
+        )
+        self.assertEqual(len(got), len(expected))
+        for a, b in zip(got, expected):
+            self.assertEqual(a[:3], b[:3])
+            self.assertAlmostEqual(a[3], b[3], places=6)
+        # every reward is 0.5 to 1.5 s after the press that earned it
+        rewards = found[found["event_id"] == "reward"]
+        before = rewards[(rewards["other"] == "press") & (rewards["latency"] < 0)]
+        self.assertEqual(before.index.nunique(), (ids == "reward").sum())
+
+    def test_the_share_of_windows_that_hold_another_type(self):
+        events = _events_frame(self.ROWS)
+        shares = summaries.window_overlaps(events, {"x": (0.0, 1.0), "y": (0.0, 2.0), "z": (0.0, 1.0)})
+        self.assertEqual(shares.index.names, ["event_id", "other"])
+        self.assertEqual(list(shares.columns), ["n", "share"])
+        # the y 1 s after the x at 0 is at the end of its window: out; the
+        # two y at the same onset hold each other, the two others nothing;
+        # a type without events has no share
+        self.assertEqual(
+            [(e, o, int(n)) for (e, o), n in shares["n"].items()],
+            [("x", "x", 2), ("x", "y", 2), ("y", "x", 4), ("y", "y", 4), ("z", "x", 0), ("z", "y", 0)],
+        )
+        np.testing.assert_array_equal(shares["share"].to_numpy(), [0.0, 0.0, 0.0, 0.5, np.nan, np.nan])
+        # the start of a window is in it
+        shares = summaries.window_overlaps(events, {"y": (-1.0, 0.5)})
+        self.assertEqual(shares.loc[("y", "x"), "share"], 0.5)
+        # one window for every type
+        pd.testing.assert_frame_equal(
+            summaries.window_overlaps(events, (0.0, 2.0)),
+            summaries.window_overlaps(events, {"x": (0.0, 2.0), "y": (0.0, 2.0)}),
+        )
+        with self.assertRaisesRegex(ValueError, "The window of 'y' must end after it starts"):
+            summaries.window_overlaps(events, {"y": (1.0, 1.0)})
+        with self.assertRaisesRegex(ValueError, "The span must end after it starts"):
+            summaries.relative_onsets(events, (2.0, -1.0))
+        # no events
+        self.assertEqual(len(summaries.relative_onsets(events.iloc[:0])), 0)
+        self.assertEqual(len(summaries.window_overlaps(events.iloc[:0], {"y": (0.0, 1.0)})), 0)
+
+    def test_window_overlaps_of_simulated_sessions(self):
+        events = _simulated_events()
+        ids = events.index.get_level_values("event_id")
+        onsets = fp.index_seconds(events.index.get_level_values("onset"))
+        subjects = events.index.get_level_values("subject")
+        windows = {"reward": (-1.5, 0.0), "press": (-0.5, 1.0)}
+        shares = summaries.window_overlaps(events, windows)
+        for (name, other), (n, share) in shares.iterrows():
+            own = np.flatnonzero(ids == name)
+            a, b = windows[name]
+            held = [
+                any(
+                    j != i and subjects[j] == subjects[i] and ids[j] == other
+                    and a <= onsets[j] - onsets[i] < b
+                    for j in range(len(events))
+                )
+                for i in own
+            ]
+            self.assertEqual(n, len(own))
+            self.assertAlmostEqual(share, np.mean(held), places=12)
+        # the press that earned it is 0.5 to 1.5 s before every reward
+        self.assertEqual(shares.loc[("reward", "press"), "share"], 1.0)
+        self.assertGreater(shares.loc[("press", "reward"), "share"], 0.0)
+
+
 class TemplateFitTests(unittest.TestCase):
     """The fit of the templates on the trace of one recording, on a trace
     made of known templates: the fits of the core give it back."""
