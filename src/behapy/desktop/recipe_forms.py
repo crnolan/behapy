@@ -967,6 +967,9 @@ class WindowTable(QtWidgets.QWidget):
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        # the table is as wide as its columns (_fit_height), so it never
+        # scrolls sideways
+        self.table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(_TYPE, QtWidgets.QHeaderView.ResizeMode.Stretch)
         for column in range(1, len(_HEADERS)):
@@ -1195,9 +1198,12 @@ class WindowTable(QtWidgets.QWidget):
                if not self.model.has_events(n)]
             + [self.fontMetrics().horizontalAdvance(n) for n in self.model.rows()]
         )
+        # the columns as wide as their contents ask, which the header
+        # gives them only once it is laid out
+        header = self.table.horizontalHeader()
         width = min(names, 200) + 60 + sum(
-            self.table.columnWidth(column) for column in range(1, len(_HEADERS))
-            if not self.table.isColumnHidden(column)
+            max(self.table.sizeHintForColumn(column), header.sectionSizeHint(column))
+            for column in range(1, len(_HEADERS)) if not self.table.isColumnHidden(column)
         )
         scroll = self.table.verticalScrollBar().sizeHint().width() if self.table.rowCount() > 8 else 0
         self.table.setMinimumWidth(width + scroll + 2 * self.table.frameWidth())
