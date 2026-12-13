@@ -1097,3 +1097,179 @@ class TestMeanErts(unittest.TestCase):
             E.mean_erts(self.erts, unit="subject", by=["subject"])
         with self.assertRaisesRegex(ValueError, "offset"):
             E.mean_erts(self.erts.droplevel("offset"))
+
+
+def _cs_sessions():
+    """Events of two recordings: a CS of 20 s with a trial number, and
+    presses, pellets and magazine entries."""
+    rows = []
+    for subject in ("s1", "s2"):
+        for t, e, d, trial in [
+            (10, "CS", 20, 1), (12, "lp", 0, np.nan), (13, "pel", 0, np.nan),
+            (14, "mag", 0, np.nan), (40, "lp", 0, np.nan), (50, "CS", 20, 2),
+            (55, "lp", 0, np.nan), (80, "mag", 0, np.nan),
+        ]:
+            rows.append((subject, *REC[1:], pd.to_timedelta(t, "s"), e, d, trial))
+    frame = pd.DataFrame(rows, columns=[*LEVELS, "onset", "event_id", "duration", "trial"])
+    return frame.set_index([*LEVELS, "onset", "event_id"]).sort_index()
+
+
+def _found(events, subject="s1"):
+    """(onset in s, type) of the events of one recording."""
+    one = events.xs(subject, level="subject").reset_index()
+    return list(zip(one["onset"].dt.total_seconds(), one["event_id"]))
+
+
+class TestKeepEvents(unittest.TestCase):
+    def setUp(self):
+        self.events = _cs_sessions()
+
+    def test_a_column_of_the_events_file_splits_a_type(self):
+        events = E.keep_events(self.events, "CS", "trial <= 1", name="CS_early", others="CS_late")
+        self.assertEqual(
+            _found(events),
+            [(10, "CS_early"), (12, "lp"), (13, "pel"), (14, "mag"), (40, "lp"),
+             (50, "CS_late"), (55, "lp"), (80, "mag")],
+        )
+        # without others, those that do not meet it are left out
+        events = E.keep_events(self.events, "CS", "trial <= 1")
+        self.assertEqual([e for e in _found(events) if e[1] == "CS"], [(10, "CS")])
+        # with keep, the types stay and the events found are added
+        events = E.keep_events(self.events, "CS", "trial == 2", name="CS2", keep=True)
+        self.assertEqual(
+            [e for e in _found(events) if e[1].startswith("CS")],
+            [(10, "CS"), (50, "CS"), (50, "CS2")],
+        )
+
+    def test_the_names_it_reads(self):
+        values = E.event_values(self.events, "lp")
+        self.assertEqual(list(values["number"]), [1, 2, 3, 1, 2, 3])
+        self.assertEqual(list(values["count"]), [3] * 6)
+        self.assertEqual(list(values["onset"]), [12.0, 40.0, 55.0] * 2)
+        events = E.keep_events(
+            self.events, "lp", 'subject in ("s2",) and number >= 2 and onset < 50'
+        )
+        self.assertEqual([e for e in _found(events, "s2") if e[1] == "lp"], [(40, "lp")])
+        self.assertEqual([e for e in _found(events) if e[1] == "lp"], [])
+        # ~, |, & and not
+        same = E.keep_events(self.events, "lp", '~(subject == "s1") & (number >= 2) & (onset < 50)')
+        pd.testing.assert_frame_equal(same, events)
+
+    def test_the_delays_and_during(self):
+        events = E.keep_events(self.events, "lp", 'after("pel") <= 3', name="lp_pel", others="lp_other")
+        self.assertEqual(
+            [e for e in _found(events) if e[1].startswith("lp")],
+            [(12, "lp_pel"), (40, "lp_other"), (55, "lp_other")],
+        )
+        # NaN, where none follows, meets no comparison, and not turns it
+        events = E.keep_events(self.events, "lp", 'not before("mag") < 30')
+        self.assertEqual([e for e in _found(events) if e[1] == "lp"], [(12, "lp"), (55, "lp")])
+        # an event of a type named does not find itself
+        events = E.keep_events(self.events, "lp", 'after("lp", "pel") < 20')
+        self.assertEqual([e for e in _found(events) if e[1] == "lp"], [(12, "lp"), (40, "lp")])
+        events = E.keep_events(self.events, "lp", 'during("CS")', name="lp_cs", others="lp_iti")
+        self.assertEqual(
+            [e for e in _found(events) if e[1].startswith("lp")],
+            [(12, "lp_cs"), (40, "lp_iti"), (55, "lp_cs")],
+        )
+        # the end of an event is not in it
+        events = E.keep_events(self.events, "mag", 'during("CS")')
+        self.assertEqual([e for e in _found(events) if e[1] == "mag"], [(14, "mag")])
+
+    def test_one_recording_and_no_event_of_the_types(self):
+        one = _events([1, 2, 5], ["a", "b", "a"])
+        kept = E.keep_events(one, "a", 'after("b") < 2')
+        self.assertEqual(list(kept.index.get_level_values("event_id")), ["a", "b"])
+        pd.testing.assert_frame_equal(E.keep_events(one, "c", "onset > 1"), one)
+
+    def test_what_it_refuses(self):
+        for where in ("onset +", "colour > 1", "onset + 1", '__import__("os")', "onset.real > 1",
+                      'after(1) < 2', "", 'lp < 2', "trial in 3", "subject > 1"):
+            with self.subTest(where=where), self.assertRaises(ValueError):
+                E.keep_events(self.events, "lp", where)
+        with self.assertRaises(ValueError):
+            E.keep_events(self.events, [], "onset > 1")
+        with self.assertRaisesRegex(ValueError, "give name"):
+            E.keep_events(self.events, "lp", "onset > 1", keep=True)
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            E.keep_events(self.events, "lp", "onset > 1", name="lp", keep=True)
+        self.assertEqual(E.condition_names('after("pel") < 2 and trial > 1'), (("trial",), ("pel",)))
+        E.check_condition("onset > 1")
+        with self.assertRaises(ValueError):
+            E.check_condition("open('x')")
+
+
+class TestEventEnds(unittest.TestCase):
+    def test_the_end_of_each_event(self):
+        events = _cs_sessions()
+        ends = E.event_ends(events, "CS", "CS_off")
+        found = [e for e in _found(ends) if e[1].startswith("CS")]
+        self.assertEqual(found, [(10, "CS"), (30, "CS_off"), (50, "CS"), (70, "CS_off")])
+        off = ends.xs("CS_off", level="event_id")
+        self.assertEqual(list(off["duration"]), [0.0] * 4)
+        self.assertEqual(list(off["trial"]), [1.0, 2.0] * 2)
+        replaced = E.event_ends(events, "CS", "CS", keep=False)
+        self.assertEqual([e for e in _found(replaced) if e[1] == "CS"], [(30, "CS"), (70, "CS")])
+        # one recording; a duration NaN has no end
+        one = _events([1, 2], ["a", "a"], duration=[np.nan, 1.5])
+        with self.assertLogs("behapy.events", "WARNING"):
+            ends = E.event_ends(one, "a", "a_end")
+        self.assertEqual(list(ends.index.get_level_values("onset").total_seconds()), [1.0, 2.0, 3.5])
+        with self.assertRaises(ValueError):
+            E.event_ends(events, "CS", "CS")
+        with self.assertRaises(ValueError):
+            E.event_ends(events.drop(columns="duration"), "CS", "end")
+
+
+class TestLeaveOut(unittest.TestCase):
+    def test_events_picked_by_hand(self):
+        events = _cs_sessions()
+        s1 = ("s1", *REC[1:])
+        out = E.leave_out_events(events, [(s1, "lp", [12.0, 40.0], "stuck"), (s1, "mag", 14.0)])
+        self.assertEqual([e for e in _found(out) if e[1] in ("lp", "mag")], [(55, "lp"), (80, "mag")])
+        self.assertEqual(len(out.xs("s2", level="subject")), 8)
+        # within a microsecond, as an onset read back from a float
+        out = E.leave_out_events(events, [(s1, "lp", [12.0000004])])
+        self.assertEqual(len(out), len(events) - 1)
+        with self.assertRaisesRegex(ValueError, "1 picked events are not in the events"):
+            E.leave_out_events(events, [(s1, "lp", [12.5])])
+        with self.assertLogs("behapy.events", "WARNING"):
+            out = E.leave_out_events(events, [(s1, "lp", [12.5, 12.0])], missing="warn")
+        self.assertEqual(len(out), len(events) - 1)
+        pd.testing.assert_frame_equal(
+            E.leave_out_events(events, [(s1, "x", [1.0])], missing="ignore"), events
+        )
+        with self.assertRaises(ValueError):
+            E.leave_out_events(events, [(("s1",), "lp", [12.0])])
+        with self.assertRaises(ValueError):
+            E.leave_out_events(events, [("lp", 12.0)])
+        # one recording without names
+        one = _events([1, 2], ["a", "b"])
+        self.assertEqual(len(E.leave_out_events(one, [((), "a", 1.0)])), 1)
+
+    def test_stretches_of_events_and_of_data(self):
+        events = _cs_sessions()
+        s2 = ("s2", *REC[1:])
+        out = E.leave_out_stretches(events, [(s2, 0, 45, "asleep")])
+        self.assertEqual(_found(out, "s2"), [(50, "CS"), (55, "lp"), (80, "mag")])
+        self.assertEqual(len(out.xs("s1", level="subject")), 8)
+        out = E.leave_out_stretches(events, keep=(11, 60))
+        self.assertEqual(_found(out), [(12, "lp"), (13, "pel"), (14, "mag"), (40, "lp"), (50, "CS"), (55, "lp")])
+        out = E.leave_out_stretches(events, [(None, 12, 14)])
+        self.assertEqual(len(out), len(events) - 4)
+        index = pd.MultiIndex.from_tuples(
+            [(*key, pd.to_timedelta(t, "s")) for key in (("s1", *REC[1:]), s2) for t in range(0, 100, 10)],
+            names=[*LEVELS, "time"],
+        )
+        data = pd.Series(np.arange(20.0), index=index, name="dff")
+        cut = E.leave_out_stretches(data, [(s2, 20, 50)], keep=(None, 85))
+        self.assertEqual(
+            np.flatnonzero(np.isnan(cut.to_numpy())).tolist(), [9, 12, 13, 14, 19]
+        )
+        frame = E.leave_out_stretches(data.to_frame(), [(s2, 20, 50)])
+        self.assertEqual(int(frame["dff"].isna().sum()), 3)
+        self.assertIs(E.leave_out_stretches(data, []), data)
+        with self.assertRaises(ValueError):
+            E.leave_out_stretches(data, [(s2, 20)])
+        with self.assertRaises(ValueError):
+            E.leave_out_stretches(data.reset_index("time", drop=True), [(s2, 20, 30)])

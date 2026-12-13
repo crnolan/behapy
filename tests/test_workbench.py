@@ -38,10 +38,13 @@ from behapy.workbench import (
     PROGRESS,
     CombineTypes,
     ErtRecipe,
+    EventEnds,
     EventsRecipe,
     FindEvents,
     JobPool,
     JobState,
+    KeepEvents,
+    LeaveOutEvents,
     Marks,
     Mode,
     ProjectSession,
@@ -104,6 +107,13 @@ def _write_events(root, rec, seed, n=120):
         {"duration": 0.1, "event_id": rng.choice(TYPES, n)},
         index=pd.Index(onsets, name="onset"),
     ).to_csv(fn)
+
+
+def _events_of(seed, n=120):
+    """The onsets and types that ``_write_events`` writes for ``seed``."""
+    rng = np.random.default_rng(100 + seed)
+    onsets = np.sort(rng.uniform(5.0, 290.0, n)).round(2)
+    return onsets, rng.choice(TYPES, n)
 
 
 def _project(root, recordings=(REC,), rejections=((50.0, 53.0),), config=SEQUENTIAL,
@@ -671,6 +681,33 @@ STEPS = (
     SelectTypes(["REWmag", "NOREWmag", "first_ipsilp", "chain_ipsilp", "pel"]),
 )
 EVENTS = EventsRecipe(STEPS)
+
+
+def _picks():
+    """Two magazine entries of REC and a pellet of REC2, picked by hand."""
+    onsets, types = _events_of(0)
+    onsets2, types2 = _events_of(1)
+    return (
+        (astuple(REC), "mag", tuple(onsets[types == "mag"][:2]), "beam broken by the tail"),
+        (astuple(REC2), "pel", (float(onsets2[types2 == "pel"][3]),), ""),
+    )
+
+
+# picked by hand, kept by a condition, and the ends of long events
+KEPT = EventsRecipe([
+    LeaveOutEvents(_picks()),
+    *STEPS[:2],
+    KeepEvents("pel", 'after("REWmag") <= 1.5', name="pel_fast", others="pel_slow"),
+    KeepEvents(["ipsilp", "contralp"], 'onset < 150 and number <= 10 and label in ("RDMS",)'),
+    KeepEvents("NOREWmag", 'during("pel_slow") or before("pel_slow") > 20', name="far", keep=True),
+    EventEnds("pel_slow", "pel_slow_end"),
+])
+# a recording left out alone, stretches of time and a time range
+CUT = EventsRecipe(
+    STEPS, exclude_recordings=[REC2],
+    exclude_stretches=[(astuple(REC), 100.0, 150.0, "asleep"), (None, 200.0, 210.0, "")],
+    time_range=(10.0, 280.0),
+)
 RECIPES = {
     "events": EVENTS,
     # the latency of a magazine entry from the pellet before it, in bins
@@ -727,6 +764,13 @@ RECIPES = {
     "shrink_per_type": TemplateRecipe(
         "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)},
         pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0), events=EVENTS,
+    ),
+    "events_kept": KEPT,
+    "erts_kept": ErtRecipe("sig", (-1.0, 2.0), events=KEPT),
+    "erts_cut": ErtRecipe("sig", (-1.0, 2.0), events=CUT),
+    "templates_cut": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling="all", min_events=1,
+        events=EventsRecipe(STEPS[:2], exclude_stretches=CUT.exclude_stretches, time_range=(10.0, None)),
     ),
 }
 
@@ -934,7 +978,10 @@ class RecipeTests(unittest.TestCase):
                     "baseline_window": None, "quantity": "dff", "mixed_methods": "raise",
                     "events": {
                         "type": "EventsRecipe",
-                        "args": {"steps": [], "exclude_types": [], "exclude_levels": []},
+                        "args": {
+                            "steps": [], "exclude_types": [], "exclude_levels": [],
+                            "exclude_recordings": [], "exclude_stretches": [], "time_range": None,
+                        },
                     },
                 },
             },
@@ -1045,6 +1092,86 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("from behapy.events import combine_events, find_events", script)
         self.assertIn("combine_events(", script)
 
+    def test_events_picked_kept_and_ended(self):
+        from behapy.events import event_ends, keep_events, leave_out_events
+
+        events = self.pre.events
+        picks = _picks()
+        expected = leave_out_events(events, picks)
+        # two magazine entries of REC share the onset 9.18 s: both go
+        self.assertEqual(len(expected), len(events) - 4)
+        expected = EventsRecipe(STEPS[:2]).apply(expected)
+        expected = keep_events(expected, "pel", 'after("REWmag") <= 1.5', name="pel_fast", others="pel_slow")
+        expected = keep_events(
+            expected, ["ipsilp", "contralp"], 'onset < 150 and number <= 10 and label in ("RDMS",)'
+        )
+        expected = keep_events(
+            expected, "NOREWmag", 'during("pel_slow") or before("pel_slow") > 20', name="far", keep=True
+        )
+        expected = event_ends(expected, "pel_slow", "pel_slow_end")
+        got = KEPT.run(self.pre)
+        pd.testing.assert_frame_equal(got, expected, check_exact=True)
+        counts = got.index.get_level_values("event_id").value_counts()
+        for name in ("pel_fast", "pel_slow", "far", "pel_slow_end"):
+            self.assertGreater(counts.get(name, 0), 0, name)
+        self.assertNotIn("pel", counts)
+        self.assertEqual(counts["pel_slow"], counts["pel_slow_end"])
+        presses = got.loc[got.index.get_level_values("event_id").isin(["ipsilp", "contralp"])]
+        self.assertEqual(set(presses.index.get_level_values("label")), {"RDMS"})
+        script = KEPT.to_script(self.pre)
+        self.assertIn(
+            "from behapy.events import event_ends, find_events, keep_events, leave_out_events", script
+        )
+        self.assertIn("picks_1 = [", script)
+        self.assertIn("events = leave_out_events(events, picks_1)", script)
+        # a pick that matches no event makes the step fail and say so
+        moved = LeaveOutEvents([(astuple(REC), "mag", 1.234, "")])
+        with self.assertRaisesRegex(ValueError, "not in the events"):
+            EventsRecipe([moved]).run(self.pre)
+        self.assertEqual(moved.picks, ((astuple(REC), "mag", (1.234,), ""),))
+        self.assertEqual(LeaveOutEvents(picks).n_events, 3)
+        self.assertEqual(LeaveOutEvents([(REC, "mag", [2.0, 1.0])]).picks[0][:3], (astuple(REC), "mag", (1.0, 2.0)))
+
+    def test_recordings_and_stretches_left_out(self):
+        recipe = CUT
+        self.assertEqual(recipe.exclude_recordings, (astuple(REC2),))
+        self.assertEqual(recipe.exclude_stretches[0], (None, 200.0, 210.0, ""))
+        kept = recipe.kept(self.pre)
+        self.assertEqual(set(kept.recordings.index.get_level_values("subject")), {"s1"})
+        self.assertEqual(
+            EventsRecipe(exclude_recordings=[astuple(REC2)]).kept(self.pre).recordings.index.tolist(),
+            self.pre.without(subject="s2").recordings.index.tolist(),
+        )
+        events = recipe.run(self.pre)
+        seconds = events.index.get_level_values("onset").total_seconds()
+        self.assertTrue(((seconds >= 10) & (seconds < 280)).all())
+        self.assertFalse(((seconds >= 100) & (seconds < 150)).any())
+        self.assertFalse(((seconds >= 200) & (seconds < 210)).any())
+        erts = RECIPES["erts_cut"].run(self.pre)
+        self.assertEqual(set(erts.index.get_level_values("subject")), {"s1"})
+        times = erts.index.get_level_values("time").total_seconds()
+        values = erts.iloc[:, 0].to_numpy()
+        self.assertTrue(np.isnan(values[(times >= 100) & (times < 150)]).all())
+        self.assertTrue(np.isfinite(values[(times >= 60) & (times < 90)]).all())
+        script = RECIPES["erts_cut"].to_script(self.pre)
+        self.assertIn("pre = pre.without(('s2', 'a', 't', '1', 'LDMS'))", script)
+        self.assertIn("data = leave_out_stretches(data, STRETCHES, keep=(10.0, 280.0))", script)
+        self.assertIn("events = leave_out_stretches(events, STRETCHES, keep=(10.0, 280.0))", script)
+        fit = RECIPES["templates_cut"].run(self.pre)
+        self.assertGreater(len(fit.fit.templates), 0)
+        for bad in (
+            dict(exclude_recordings=[("s1", "a")]),
+            dict(exclude_recordings=["s1"]),
+            dict(exclude_stretches=[(REC, 10.0)]),
+            dict(time_range=5.0),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                EventsRecipe(**bad)
+        for bad in (dict(exclude_stretches=[(REC, 10.0, 5.0)]), dict(time_range=(5.0, 1.0))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                EventsRecipe(**bad)
+        self.assertIsNone(EventsRecipe(time_range=(None, None)).time_range)
+
     def test_the_values_are_checked_and_kept_as_given(self):
         self.assertEqual(
             FindEvents(["mag"], "pel", reject=["x"], tolerance=np.float64(2), concatenate_as="m"),
@@ -1065,6 +1192,15 @@ class RecipeTests(unittest.TestCase):
             lambda: CombineTypes([], "rew"),
             lambda: CombineTypes(["pel"], ""),
             lambda: CombineTypes(["pel", "suc"], "pel"),
+            lambda: KeepEvents([], "onset > 1"),
+            lambda: KeepEvents("pel", "onset >"),
+            lambda: KeepEvents("pel", "os.system(1)"),
+            lambda: KeepEvents("pel", "onset > 1", keep=True),
+            lambda: KeepEvents("pel", "onset > 1", name="pel", keep=True),
+            lambda: KeepEvents("pel", "onset > 1", name=""),
+            lambda: EventEnds("CS", "CS"),
+            lambda: EventEnds([], "end"),
+            lambda: LeaveOutEvents([(astuple(REC), "pel", ())]),
             lambda: ErtRecipe("sig", (-1, 2), quantity="raw"),
             lambda: ErtRecipe("sig", (-1, 2), method="mean"),
             lambda: ErtRecipe("sig", (-1, 2), mixed_methods="sometimes"),
@@ -1078,6 +1214,9 @@ class RecipeTests(unittest.TestCase):
             lambda: ErtRecipe("sig", -1),
             lambda: EventsRecipe([find_events]),
             lambda: SelectTypes([1, 2]),
+            lambda: KeepEvents("pel", 1),
+            lambda: LeaveOutEvents([("s1", "pel", 1.0)]),
+            lambda: LeaveOutEvents([(astuple(REC), 1, 1.0)]),
         ):
             with self.assertRaises(TypeError):
                 make()
@@ -1668,7 +1807,8 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(
             sorted(workbench.__all__),
             sorted([
-                "PROGRESS", "BatchResult", "CombineTypes", "ErtRecipe", "EventsRecipe", "FindEvents",
+                "PROGRESS", "BatchResult", "CombineTypes", "ErtRecipe", "EventEnds", "EventsRecipe",
+                "FindEvents", "KeepEvents", "LeaveOutEvents",
                 "ImportSession", "Job", "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
                 "RecordingEditor", "Relabel", "SelectTypes", "TemplateRecipe",
                 "preprocess_recordings", "recipe_from_dict", "recipe_to_dict",

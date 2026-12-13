@@ -13,8 +13,14 @@ last bit.
   (``exclude_types``), changed by its steps in order: ``Relabel`` (rename event types by the value of a recording
   level, as ``examples/analyse.py`` does by recording site),
   ``FindEvents`` (``behapy.events.find_events``), ``CombineTypes`` (a
-  new type made of the events of several, ``behapy.events.combine_events``)
-  and ``SelectTypes``.
+  new type made of the events of several, ``behapy.events.combine_events``),
+  ``KeepEvents`` (the events that meet a condition,
+  ``behapy.events.keep_events``), ``EventEnds`` (an event at the end of
+  each long one, ``behapy.events.event_ends``), ``LeaveOutEvents``
+  (events picked by hand, ``behapy.events.leave_out_events``) and
+  ``SelectTypes``. Single recordings can be left out too
+  (``exclude_recordings``), and stretches of time, of the events and of
+  the data (``exclude_stretches`` and ``time_range``).
 - ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
   one signal, with the events of its events recipe.
 - ``TemplateRecipe``: ``behapy.templates.two_level_fit`` (the templates
@@ -43,7 +49,16 @@ import pandas as pd
 from behapy import __version__
 from behapy.containers import Derivative
 from behapy.dataset import RecordingId
-from behapy.events import combine_events, extract_erts, find_events
+from behapy.events import (
+    check_condition,
+    combine_events,
+    event_ends,
+    extract_erts,
+    find_events,
+    keep_events,
+    leave_out_events,
+    leave_out_stretches,
+)
 from behapy.templates import (
     Group,
     Shrink,
@@ -55,9 +70,13 @@ from behapy.templates import (
 
 __all__ = [
     "BASES",
+    "CombineTypes",
+    "EventEnds",
     "EventsRecipe",
     "ErtRecipe",
     "FindEvents",
+    "KeepEvents",
+    "LeaveOutEvents",
     "QUANTITIES",
     "Relabel",
     "SelectTypes",
@@ -161,6 +180,42 @@ def _level_pairs(value) -> tuple:
             raise TypeError(f"The value of {name} left out must be a string, not {v!r}.")
         pairs.append((name, v))
     return tuple(sorted(set(pairs)))
+
+
+def _recording(value, what: str) -> tuple:
+    """A recording as the five strings of its names."""
+    from dataclasses import astuple
+
+    key = astuple(value) if isinstance(value, RecordingId) else value
+    if (
+        not isinstance(key, (tuple, list)) or len(key) != len(RecordingId.LEVELS)
+        or not all(isinstance(v, str) for v in key)
+    ):
+        raise TypeError(
+            f"{what} names a recording by the five strings of its names "
+            f"({', '.join(RecordingId.LEVELS)}), not {value!r}."
+        )
+    return tuple(key)
+
+
+def _stretches(value) -> tuple:
+    """Stretches left out as ``(recording or None, start, end, reason)``,
+    sorted."""
+    out = []
+    for stretch in value:
+        if not isinstance(stretch, (tuple, list)) or len(stretch) not in (3, 4):
+            raise TypeError(
+                "A stretch left out is (recording, start, end) or (recording, start, "
+                f"end, reason), not {stretch!r}."
+            )
+        recording, start, end = stretch[:3]
+        reason = str(stretch[3]) if len(stretch) == 4 else ""
+        recording = None if recording is None else _recording(recording, "A stretch")
+        start, end = _number(start, "The start of a stretch"), _number(end, "The end of a stretch")
+        if not end > start:
+            raise ValueError(f"A stretch must end after it starts, not {stretch!r}.")
+        out.append((recording, start, end, reason))
+    return tuple(sorted(out, key=lambda s: (s[0] is not None, s[0] or (), s[1], s[2], s[3])))
 
 
 def _set(obj, **values):
@@ -373,7 +428,169 @@ class SelectTypes:
         ]
 
 
-STEPS = (Relabel, FindEvents, CombineTypes, SelectTypes)
+@dataclass(frozen=True)
+class KeepEvents:
+    """``behapy.events.keep_events``: the events of some types that meet a
+    condition, named, such as ``KeepEvents("CS", "1 <= trial <= 4",
+    name="CS_early", others="CS_late")``.
+
+    Attributes:
+        types: The event types whose events are tested.
+        where: The condition, as ``keep_events`` reads it.
+        name: The new type of the events that meet it; None keeps their
+            type.
+        others: The new type of the others; None leaves them out.
+        keep: Whether the events of ``types`` stay as they are too.
+    """
+
+    types: tuple
+    where: str
+    name: str | None = None
+    others: str | None = None
+    keep: bool = False
+
+    def __post_init__(self):
+        types = _names(self.types, "types")
+        if not types:
+            raise ValueError("types must name at least one event type.")
+        if not isinstance(self.where, str):
+            raise TypeError(f"where must be a condition as text, not {self.where!r}.")
+        check_condition(self.where)
+        for attribute in ("name", "others"):
+            value = getattr(self, attribute)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(
+                    f"{attribute} must be the name of an event type or None, not {value!r}."
+                )
+        if self.keep and self.name is None:
+            raise ValueError("With keep, the events found are added as a new type: give name.")
+        if self.keep and (self.name in types or self.others in types):
+            raise ValueError(
+                "With keep, the new types must not be one of the types tested, or their "
+                "events would be repeated."
+            )
+        _set(self, types=types, where=self.where.strip(), keep=bool(self.keep))
+
+    def _keywords(self) -> dict:
+        keywords = {}
+        if self.name is not None:
+            keywords["name"] = self.name
+        if self.others is not None:
+            keywords["others"] = self.others
+        if self.keep:
+            keywords["keep"] = True
+        return keywords
+
+    def _types(self):
+        return self.types[0] if len(self.types) == 1 else list(self.types)
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        return keep_events(events, self._types(), self.where, **self._keywords())
+
+    def code(self, n: int) -> list:
+        keywords = {k: _literal(v) for k, v in self._keywords().items()}
+        return _call(
+            "events", "keep_events",
+            ["events", _literal(self._types()), _literal(self.where)], keywords,
+        )
+
+
+@dataclass(frozen=True)
+class EventEnds:
+    """``behapy.events.event_ends``: an event at the end of each event of
+    some types, such as ``EventEnds("CS", "CS_off")``.
+
+    Attributes:
+        types: The event types whose ends are found.
+        name: The type of the new events.
+        keep: Whether the events of ``types`` stay.
+    """
+
+    types: tuple
+    name: str
+    keep: bool = True
+
+    def __post_init__(self):
+        types = _names(self.types, "types")
+        if not types:
+            raise ValueError("types must name at least one event type.")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"name must be the name of an event type, not {self.name!r}.")
+        if self.keep and self.name in types:
+            raise ValueError(
+                f"{self.name!r} is one of the types, so the events and their ends would "
+                "share a type: give another name."
+            )
+        _set(self, types=types, keep=bool(self.keep))
+
+    def _arguments(self) -> tuple:
+        types = self.types[0] if len(self.types) == 1 else list(self.types)
+        return types, ({} if self.keep else {"keep": False})
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        types, keywords = self._arguments()
+        return event_ends(events, types, self.name, **keywords)
+
+    def code(self, n: int) -> list:
+        types, keywords = self._arguments()
+        return _call(
+            "events", "event_ends", ["events", _literal(types), _literal(self.name)],
+            {k: _literal(v) for k, v in keywords.items()},
+        )
+
+
+@dataclass(frozen=True)
+class LeaveOutEvents:
+    """``behapy.events.leave_out_events``: events picked by hand, left out.
+
+    Attributes:
+        picks: Each ``(recording, event_id, onsets, reason)``: the
+            recording as the five strings of its names, the type, the
+            onsets in seconds (sorted) and why, as text. A pick that no
+            longer matches an event makes the step fail and say so.
+    """
+
+    picks: tuple = ()
+
+    def __post_init__(self):
+        picks = []
+        for pick in self.picks:
+            if not isinstance(pick, (tuple, list)) or len(pick) not in (3, 4):
+                raise TypeError(
+                    f"A pick is (recording, event_id, onsets, reason), not {pick!r}."
+                )
+            recording, event_id, onsets = pick[:3]
+            if not isinstance(event_id, str) or not event_id:
+                raise TypeError(f"The type of a pick must be a name, not {event_id!r}.")
+            onsets = (onsets,) if isinstance(onsets, numbers.Real) else tuple(onsets)
+            onsets = tuple(sorted(_number(t, "An onset of a pick") for t in onsets))
+            if not onsets:
+                raise ValueError(f"A pick holds at least one onset: {pick!r}.")
+            reason = str(pick[3]) if len(pick) == 4 else ""
+            picks.append((_recording(recording, "A pick"), event_id, onsets, reason))
+        _set(self, picks=tuple(picks))
+
+    @property
+    def n_events(self) -> int:
+        """The onsets picked."""
+        return sum(len(p[2]) for p in self.picks)
+
+    def apply(self, events: pd.DataFrame) -> pd.DataFrame:
+        return leave_out_events(events, self.picks)
+
+    def code(self, n: int) -> list:
+        lines = ["# events picked by hand: (recording, type, onsets in s, reason)", f"picks_{n} = ["]
+        lines += [f"    {_literal(pick)}," for pick in self.picks]
+        lines += ["]", f"events = leave_out_events(events, picks_{n})"]
+        return lines
+
+
+STEPS = (Relabel, FindEvents, CombineTypes, KeepEvents, EventEnds, LeaveOutEvents, SelectTypes)
+# the function of behapy.events that each step calls, for the imports of a script
+_STEP_FUNCTIONS = {
+    FindEvents: "find_events", CombineTypes: "combine_events", KeepEvents: "keep_events",
+    EventEnds: "event_ends", LeaveOutEvents: "leave_out_events",
+}
 
 
 def _check_whole(derivative: Derivative) -> None:
@@ -503,7 +720,9 @@ class EventsRecipe(_Script):
     """The events of a derivative, changed by steps in order.
 
     Attributes:
-        steps: ``Relabel``, ``FindEvents`` and ``SelectTypes`` steps.
+        steps: The steps: ``Relabel``, ``FindEvents``, ``CombineTypes``,
+            ``KeepEvents``, ``EventEnds``, ``LeaveOutEvents`` and
+            ``SelectTypes``.
         exclude_types: Event types of the events files whose events are
             left out before the steps, sorted. A name that the events do
             not hold leaves out nothing.
@@ -514,11 +733,26 @@ class EventsRecipe(_Script):
             left out: its events here, and its data in the ``ErtRecipe``
             or ``TemplateRecipe`` that has these events
             (``Derivative.without``).
+        exclude_recordings: Recordings left out one by one, each as the
+            five strings of its names (or a ``RecordingId``), sorted: as
+            with ``exclude_levels``, its events and its data.
+        exclude_stretches: Stretches of time left out, each
+            ``(recording, start, end, reason)``: the recording as the
+            five strings of its names, or None for every recording, and
+            start and end in seconds. Their events are left out before
+            the steps, and their data in the runs
+            (``behapy.events.leave_out_stretches``).
+        time_range: ``(start, end)`` in seconds of each recording that is
+            analysed, either end None; what lies outside is left out as
+            a stretch is. None analyses the whole of each recording.
     """
 
     steps: tuple = ()
     exclude_types: tuple = ()
     exclude_levels: tuple = ()
+    exclude_recordings: tuple = ()
+    exclude_stretches: tuple = ()
+    time_range: tuple | None = None
 
     def __post_init__(self):
         steps = tuple(self.steps)
@@ -526,8 +760,25 @@ class EventsRecipe(_Script):
             if not isinstance(step, STEPS):
                 raise TypeError(f"A step of an events recipe is one of {[s.__name__ for s in STEPS]}, not {step!r}.")
         excluded = tuple(sorted(set(_names(self.exclude_types, "exclude_types"))))
+        recordings = tuple(sorted({_recording(r, "exclude_recordings") for r in self.exclude_recordings}))
+        time_range = self.time_range
+        if time_range is not None:
+            try:
+                start, end = time_range
+            except (TypeError, ValueError):
+                raise TypeError(
+                    f"time_range must be (start, end) in seconds, not {time_range!r}."
+                ) from None
+            start = None if start is None else _number(start, "The start of time_range")
+            end = None if end is None else _number(end, "The end of time_range")
+            if start is not None and end is not None and not end > start:
+                raise ValueError(f"time_range must end after it starts, not {time_range!r}.")
+            time_range = None if start is None and end is None else (start, end)
         _set(self, steps=steps, exclude_types=excluded,
-             exclude_levels=_level_pairs(self.exclude_levels))
+             exclude_levels=_level_pairs(self.exclude_levels),
+             exclude_recordings=recordings,
+             exclude_stretches=_stretches(self.exclude_stretches),
+             time_range=time_range)
 
     def levels(self) -> dict:
         """``exclude_levels`` as the arguments of ``Derivative.without``."""
@@ -538,7 +789,27 @@ class EventsRecipe(_Script):
 
     def kept(self, derivative: Derivative) -> Derivative:
         """The derivative without the recordings left out."""
-        return derivative.without(**self.levels()) if self.exclude_levels else derivative
+        if not (self.exclude_levels or self.exclude_recordings):
+            return derivative
+        return derivative.without(*self.exclude_recordings, **self.levels())
+
+    def cuts_time(self) -> bool:
+        """Whether stretches of time are left out."""
+        return bool(self.exclude_stretches) or self.time_range is not None
+
+    def cut(self, frame):
+        """Events or data without the stretches of time left out
+        (``leave_out_stretches``)."""
+        if not self.cuts_time():
+            return frame
+        return leave_out_stretches(frame, self.exclude_stretches, keep=self.time_range)
+
+    def _cut_code(self, target: str) -> list:
+        """The line that leaves the stretches out of ``target``."""
+        if not self.cuts_time():
+            return []
+        keep = "" if self.time_range is None else f", keep={_literal(self.time_range)}"
+        return [f"{target} = leave_out_stretches({target}, STRETCHES{keep})"]
 
     @property
     def title(self) -> str:
@@ -549,8 +820,14 @@ class EventsRecipe(_Script):
         each step in turn."""
         for name, value in self.exclude_levels:
             events = events.loc[events.index.get_level_values(name) != value]
+        if self.exclude_recordings and len(events):
+            names = pd.MultiIndex.from_arrays(
+                [events.index.get_level_values(n) for n in RecordingId.LEVELS]
+            )
+            events = events.loc[~np.asarray(names.isin(list(self.exclude_recordings)))]
         if self.exclude_types:
             events = events.loc[~events.index.get_level_values("event_id").isin(self.exclude_types)]
+        events = self.cut(events)
         for step in self.steps:
             events = step.apply(events)
         return events
@@ -563,16 +840,18 @@ class EventsRecipe(_Script):
         return {"events": events}
 
     def _imports(self) -> dict:
-        names = {
-            name for cls, name in ((FindEvents, "find_events"), (CombineTypes, "combine_events"))
-            if any(isinstance(step, cls) for step in self.steps)
-        }
+        names = {_STEP_FUNCTIONS[type(step)] for step in self.steps if type(step) in _STEP_FUNCTIONS}
+        if self.cuts_time():
+            names.add("leave_out_stretches")
         return {"behapy.events": names} if names else {}
 
     def _lines(self) -> list:
         lines = []
-        if self.exclude_levels:
-            arguments = ", ".join(f"{name}={_literal(tuple(values))}" for name, values in self.levels().items())
+        if self.exclude_levels or self.exclude_recordings:
+            arguments = ", ".join([
+                *(_literal(r) for r in self.exclude_recordings),
+                *(f"{name}={_literal(tuple(values))}" for name, values in self.levels().items()),
+            ])
             lines += ["# the recordings left out, with their events", f"pre = pre.without({arguments})"]
         lines += ["events = pre.events"]
         if self.exclude_types:
@@ -582,6 +861,15 @@ class EventsRecipe(_Script):
                 f'    ~events.index.get_level_values("event_id").isin({_literal(self.exclude_types)})',
                 "]",
             ]
+        if self.cuts_time():
+            lines += [
+                "# the stretches of time left out, of the events and of the data:",
+                "# (recording or None for every one, start s, end s, reason)",
+                "STRETCHES = [",
+                *(f"    {_literal(stretch)}," for stretch in self.exclude_stretches),
+                "]",
+                *self._cut_code("events"),
+            ]
         for n, step in enumerate(self.steps, start=1):
             lines += step.code(n)
         return lines
@@ -590,10 +878,11 @@ class EventsRecipe(_Script):
         return [("events", "events")]
 
 
-def _data_lines(signal: str, quantity: str, mixed_methods: str) -> list:
+def _data_lines(signal: str, quantity: str, mixed_methods: str, events: EventsRecipe) -> list:
     return [
         f"SIGNAL = {_literal(signal)}",
         f"data = pre.{quantity}(SIGNAL, mixed_methods={_literal(mixed_methods)})",
+        *events._cut_code("data"),
         "fs = pre.fs(SIGNAL)",
     ]
 
@@ -668,7 +957,7 @@ class ErtRecipe(_Script):
         """
         # without the recordings that the events recipe leaves out
         derivative = self.events.kept(derivative)
-        data = _data(derivative, self.signal, self.quantity, self.mixed_methods)
+        data = self.events.cut(_data(derivative, self.signal, self.quantity, self.mixed_methods))
         events = self.events.run(derivative)
         return extract_erts(
             data, events, **self._keywords(), progress=progress, fs=derivative.fs(self.signal)
@@ -688,7 +977,7 @@ class ErtRecipe(_Script):
         return [
             *self.events._lines(),
             "",
-            *_data_lines(self.signal, self.quantity, self.mixed_methods),
+            *_data_lines(self.signal, self.quantity, self.mixed_methods, self.events),
             "",
             *_call("erts", "extract_erts", ["data", "events"], {**keywords, "fs": "fs"}),
         ]
@@ -792,7 +1081,7 @@ class TemplateRecipe(_Script):
         """
         # without the recordings that the events recipe leaves out
         derivative = self.events.kept(derivative)
-        data = _data(derivative, self.signal, self.quantity, self.mixed_methods)
+        data = self.events.cut(_data(derivative, self.signal, self.quantity, self.mixed_methods))
         fs = derivative.fs(self.signal)
         events = self.events.run(derivative)
         return two_level_fit(
@@ -840,7 +1129,7 @@ class TemplateRecipe(_Script):
         lines = [
             *self.events._lines(),
             "",
-            *_data_lines(self.signal, self.quantity, self.mixed_methods),
+            *_data_lines(self.signal, self.quantity, self.mixed_methods, self.events),
             "",
         ]
         basis = "None"
