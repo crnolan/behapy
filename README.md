@@ -1,4 +1,9 @@
-# behapy
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/crnolan/behapy/dev/docs/logo/png/behapy-logo-dark-h256.png">
+    <img alt="behapy" src="https://raw.githubusercontent.com/crnolan/behapy/dev/docs/logo/png/behapy-logo-h256.png" height="80">
+  </picture>
+</h1>
 
 Fibre photometry preprocessing and analysis for behavioural neuroscience:
 raw recordings in a BIDS-like project folder, rejected intervals and

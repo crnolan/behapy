@@ -59,11 +59,14 @@ def main(argv=None) -> int:
         )
         return 1
     from .app import MainWindow
+    from .icon import app_icon, set_app_id
 
     logging.getLogger("behapy").setLevel(logging.INFO)
     logging.captureWarnings(True)
+    set_app_id()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     app.setApplicationName("behapy")
+    app.setWindowIcon(app_icon())
     pg.setConfigOptions(antialias=False)
     window = MainWindow(args.root)
     window.show()

@@ -48,3 +48,7 @@ behapy = "behapy.console:main"
 [project.urls]
 "Homepage" = "https://github.com/crnolan/behapy"
 "Bug Tracker" = "https://github.com/crnolan/behapy/issues"
+
+[tool.setuptools.package-data]
+# the icon of the desktop app
+"behapy.desktop" = ["resources/*.png", "resources/*.ico"]
