@@ -2,7 +2,7 @@
 
 The logo is "happy raster", in navy. Its hex face has two eyes made of raster ticks (events across trials) and a smile that is the averaged trace, with a transient curling each corner up. The wordmark is Fraunces SemiBold, converted to outlines, so no font needs to be installed.
 
-The app icon is a softer version of the same face for places that sit among other apps, such as the Windows taskbar, the Start menu and the macOS Dock: a rounded green hex with a gentle gradient, a soft highlight and a drop shadow, with the eyes and smile in navy. It is drawn at three levels of detail so that it stays clean when small: eyes of 3, 4 and 3 raster ticks from 72 px up, fewer and thicker ticks (2, 3 and 2) from 40 px, and a solid rounded eye below that. The navy hex stays the logo for the README, the docs and anything printed.
+The app icon is a softer version of the same face for places that sit among other apps, such as the Windows taskbar, the Start menu and the macOS Dock: a rounded green hex with a gentle gradient, a soft highlight and a small drop shadow, with the eyes and smile in navy. The hex fills its square from top to bottom, as Windows app icons do, so it looks as big as the other icons in the taskbar. It is drawn at three levels of detail so that it stays clean when small: eyes of 3, 4 and 3 raster ticks from 72 px up, fewer and thicker ticks (2, 3 and 2) from 40 px, and a solid rounded eye below that. The navy hex stays the logo for the README, the docs and anything printed.
 
 ## Which file to use
 
