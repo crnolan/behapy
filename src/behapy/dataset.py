@@ -61,7 +61,7 @@ from intervaltree import IntervalTree
 
 from . import __version__
 from . import config as _config
-from .containers import Analysis, Derivative, OldFormatError, Preprocessed, Raw
+from .containers import Analysis, Derivative, OldFormatError, Preprocessed, Raw, concat_by_key
 from .fp.io import downsample
 from .fp.normalise import normalise
 from .fp.rejection import interval_steps, merge_kinds, reject
@@ -1075,7 +1075,7 @@ class Dataset:
             if fn not in files:
                 files[fn] = self._load_run_events(r, name)
             events[astuple(r)] = files[fn]
-        return pd.concat(events, names=RecordingId.LEVELS)
+        return concat_by_key(events, RecordingId.LEVELS)
 
     # ------------------------------------------------------------------
     # The hand-made inputs to preprocessing
@@ -1842,7 +1842,7 @@ class Dataset:
             else:
                 events[astuple(rec)] = files[fn]
         if events:
-            return pd.concat(events, names=RecordingId.LEVELS)
+            return concat_by_key(events, RecordingId.LEVELS)
         index = pd.MultiIndex.from_arrays(
             [pd.Index([], dtype=object) for _ in RecordingId.LEVELS]
             + [pd.to_timedelta([]), pd.Index([], dtype=object)],

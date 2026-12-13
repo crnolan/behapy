@@ -1286,3 +1286,17 @@ class TestFindEventsWithColumns(unittest.TestCase):
         )
         without = E.find_events(events[["duration"]], "mag", "pel", concatenate_as="REWmag")
         pd.testing.assert_index_equal(found.index, without.index)
+
+
+class TestConditionTable(unittest.TestCase):
+    def test_what_a_condition_reads(self):
+        events = _cs_sessions()
+        table = E.condition_table(events, "pel", 'after("mag") <= 2 and onset > 5')
+        pel = events.xs("pel", level="event_id", drop_level=False)
+        self.assertEqual(len(table), len(pel))
+        self.assertEqual(list(table.columns), ["onset", 'after("mag")', "meets"])
+        kept = E.keep_events(events, "pel", 'after("mag") <= 2 and onset > 5', name="fast")
+        self.assertEqual(int(table["meets"].sum()), (kept.index.get_level_values("event_id") == "fast").sum())
+        self.assertTrue((table["onset"] > 0).all())
+        with self.assertRaisesRegex(ValueError, "speed"):
+            E.condition_table(events, "pel", "speed > 1")

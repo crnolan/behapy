@@ -53,6 +53,35 @@ class OldFormatError(ValueError):
     """
 
 
+def concat_by_key(frames: dict, names) -> pd.DataFrame:
+    """``pd.concat(frames, names=names)`` for frames that share the names
+    of their index: the keys of ``frames`` become the first levels.
+
+    pandas joins the levels of the frames one frame at a time, and for a
+    level of times it infers a frequency on each join: seconds for the
+    events of a few hundred recordings. Here the index is made once.
+    """
+    keys = list(frames)
+    names = list(names)
+    if not keys:
+        raise ValueError("No objects to concatenate")
+    first = frames[keys[0]]
+    inner = list(first.index.names)
+    if any(list(f.index.names) != inner for f in frames.values()) or None in inner:
+        return pd.concat(frames, names=names)
+    flat = pd.concat([f.reset_index() for f in frames.values()], ignore_index=True)
+    lengths = [len(f) for f in frames.values()]
+    outer = []
+    for i in range(len(names)):
+        values = np.empty(len(keys), dtype=object)
+        values[:] = [k[i] if isinstance(k, tuple) else k for k in keys]
+        outer.append(np.repeat(values, lengths))
+    index = pd.MultiIndex.from_arrays(
+        [*outer, *(flat[n] for n in inner)], names=[*names, *inner]
+    )
+    return flat.drop(columns=inner).set_axis(index, axis=0)
+
+
 def _checked_fs(fs) -> float:
     is_number = isinstance(fs, numbers.Real) and not isinstance(fs, bool)
     if not is_number or not math.isfinite(fs) or fs <= 0:

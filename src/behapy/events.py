@@ -607,6 +607,79 @@ def event_values(events: pd.DataFrame, types: str | Iterable[str] | None = None)
     return frame
 
 
+def _condition_inputs(events: pd.DataFrame, of_types: np.ndarray, condition: "_Condition"):
+    """What a condition reads, for the events of ``of_types``: their
+    positions, the values of the names it reads, and of the calls."""
+    ids = events.index.get_level_values("event_id")
+    values = event_values(events)
+    columns = {c: values[c].to_numpy() for c in values.columns}
+    for level in _recording_names(events):
+        columns[level] = np.asarray(events.index.get_level_values(level), dtype=object)
+    unknown = condition.names() - set(columns) - {"True", "False"}
+    if unknown:
+        raise ValueError(
+            f"where reads {', '.join(map(repr, sorted(unknown)))}, which the events do not "
+            f"have; it can read {', '.join(sorted(columns))}"
+        )
+    codes = _recording_codes(events)
+    onsets = columns["onset"]
+    calls = {}
+    for function, names in condition.calls():
+        targets = np.asarray(ids.isin(names))
+        if function == "during":
+            calls[(function, names)] = _during(onsets, columns["duration"], codes, targets)
+        else:
+            calls[(function, names)] = _delays(onsets, codes, targets, targets, function)
+    rows = np.flatnonzero(of_types)
+    return (
+        rows,
+        {k: v[rows] for k, v in columns.items()},
+        {k: v[rows] for k, v in calls.items()},
+    )
+
+
+def _call_text(function: str, names: tuple) -> str:
+    inner = ", ".join(f'"{n}"' for n in names)
+    return f"{function}({inner})"
+
+
+def condition_table(events: pd.DataFrame, types: str | Iterable[str], where: str) -> pd.DataFrame:
+    """What a condition of ``keep_events`` reads of each event of some
+    types, and whether it meets it.
+
+    Args:
+        events: An events frame (see ``check_events``).
+        types: The event types whose events are tested.
+        where: The condition, as ``keep_events`` takes it.
+
+    Returns:
+        A frame with the index of the events of ``types``: a column for
+        each name that ``where`` reads (``onset``, ``number``, a column
+        of the events, a recording name), one for each call, named as it
+        is written (``after("mag")``, in seconds; ``during("CS")``, True
+        or False), and ``meets``.
+
+    Raises:
+        ValueError: As ``keep_events`` does.
+    """
+    check_events(events)
+    types = [types] if isinstance(types, str) else list(types)
+    condition = _Condition(where)
+    of_types = np.asarray(events.index.get_level_values("event_id").isin(types))
+    rows, columns, calls = _condition_inputs(events, of_types, condition)
+    table = pd.DataFrame(index=events.index[rows])
+    for name in sorted(condition.names() - {"True", "False"}):
+        table[name] = columns[name]
+    for (function, names), values in calls.items():
+        table[_call_text(function, names)] = values
+    if len(rows):
+        meets = condition.evaluate(columns, calls)
+        table["meets"] = np.broadcast_to(meets, (len(rows),)).copy()
+    else:
+        table["meets"] = np.zeros(0, dtype=bool)
+    return table
+
+
 def keep_events(
     events: pd.DataFrame,
     types: str | Iterable[str],
@@ -682,31 +755,8 @@ def keep_events(
         # a condition that cannot be read is still refused
         condition.calls()
         return events.sort_index()
-    values = event_values(events)
-    columns = {c: values[c].to_numpy() for c in values.columns}
-    for level in _recording_names(events):
-        columns[level] = np.asarray(events.index.get_level_values(level), dtype=object)
-    unknown = condition.names() - set(columns) - {"True", "False"}
-    if unknown:
-        raise ValueError(
-            f"where reads {', '.join(map(repr, sorted(unknown)))}, which the events do not "
-            f"have; it can read {', '.join(sorted(columns))}"
-        )
-    codes = _recording_codes(events)
-    onsets = columns["onset"]
-    calls = {}
-    for function, names in condition.calls():
-        targets = np.asarray(ids.isin(names))
-        if function == "during":
-            calls[(function, names)] = _during(onsets, columns["duration"], codes, targets)
-        else:
-            own = targets
-            calls[(function, names)] = _delays(onsets, codes, own, targets, function)
-    rows = np.flatnonzero(of_types)
-    meets = condition.evaluate(
-        {k: v[rows] for k, v in columns.items()},
-        {k: v[rows] for k, v in calls.items()},
-    )
+    rows, columns, calls = _condition_inputs(events, of_types, condition)
+    meets = condition.evaluate(columns, calls)
     if meets.shape != (len(rows),):
         meets = np.broadcast_to(meets, (len(rows),)).copy()
     found = np.zeros(len(events), dtype=bool)

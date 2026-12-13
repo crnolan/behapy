@@ -23,17 +23,19 @@ of the app shows can be made, and checked, without one.
   events matched in each recording.
 - ``event_rows``: the samples of the data around events, one row per
   event, for heat maps and means.
+- ``raster_layers``: what the session raster draws: the events of each
+  type after a step in rows and lanes, those that are gone in grey, the
+  rejected data and the time left out.
 """
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
 
 from behapy.dataset import RecordingId
-from behapy.events import event_values
 
 from .recipes import (
     CombineTypes,
@@ -47,13 +49,18 @@ from .recipes import (
 )
 
 __all__ = [
+    "LONG_S",
     "Origin",
+    "RasterLayers",
     "Trail",
     "accounting",
     "event_rows",
     "find_preview",
+    "group_picks",
     "in_intervals",
+    "map_picks",
     "methods_text",
+    "raster_layers",
     "rejected_intervals",
     "step_changes",
     "step_trail",
@@ -658,3 +665,283 @@ def event_rows(data: dict, fs: float, events: pd.DataFrame, window) -> np.ndarra
         block[inside] = values[at[inside]]
         out[rows] = block
     return out
+
+
+# ----------------------------------------------------------------------
+# The session raster
+
+
+# A type whose events last this long (the median, in seconds) is drawn as
+# bands behind the others rather than as ticks in a lane
+LONG_S = 5.0
+
+
+@dataclass
+class RasterLayers:
+    """What the session raster draws, in seconds and in rows.
+
+    Row ``i`` of ``keys`` spans ``y0[i]`` to ``y0[i] + 1``; a lane of a
+    row spans the part of it that ``lanes`` gives.
+
+    Attributes:
+        keys: The recordings drawn, as the tuples of their names, top to
+            bottom.
+        y0: The top of the row of each.
+        lanes: Lane name to ``(top, bottom)`` within a row (0 to 1): a
+            lane for each type of the events files whose events are
+            short, which holds the types made from it.
+        lane_of: Event type to its lane.
+        ticks: Type to ``(onset, top, bottom, row)`` arrays of its short
+            events after the steps shown.
+        spans: Type to ``(start, end, top, bottom, row)`` arrays of its
+            long events, drawn behind the ticks.
+        grey_ticks, grey_spans: The same, of the events of the events
+            files that are not there after the steps (left out with their
+            recording, their type, a stretch of time or a step).
+        rejected: ``(start, end, top, bottom, row)`` of the rejected data.
+        cut: ``(start, end, top, bottom, row)`` of the stretches of time
+            left out by the recipe and of the time outside its range.
+        left_out: The rows of the recordings left out.
+        end: The end of the latest event or interval, in seconds.
+    """
+
+    keys: list
+    y0: np.ndarray
+    lanes: dict
+    lane_of: dict
+    ticks: dict
+    spans: dict
+    grey_ticks: tuple
+    grey_spans: tuple
+    rejected: tuple
+    cut: tuple
+    left_out: np.ndarray
+    end: float
+
+
+def _root(name: str, origins: dict, seen=None) -> str:
+    """The type of the events files that a type was made from."""
+    seen = set() if seen is None else seen
+    origin = origins.get(name)
+    if origin is None or origin.source is None or name in seen:
+        return name
+    seen.add(name)
+    return _root(origin.source, origins, seen)
+
+
+def map_picks(picks, frame: pd.DataFrame | None, origins: dict) -> tuple:
+    """Events picked in one view, as the events of another frame.
+
+    An event picked after the steps may be of a type that a step made
+    (``REWmag``); a step that leaves it out earlier takes the event of
+    its input at the same onset (``mag``).
+
+    Args:
+        picks: ``(recording, type, onset)`` each: the recording as the
+            tuple of its five names and the onset in seconds.
+        frame: The events the picks are taken from (the input of the step
+            that leaves them out), or None.
+        origins: Where each type comes from (``type_origins``).
+
+    Returns:
+        The picks as ``(recording, type, onset)`` of ``frame``, and those
+        that ``frame`` has no event for. Of several events at the onset,
+        one of the same type is taken, then the only one, then one whose
+        type the picked type was made from.
+    """
+    picks = [(tuple(rec), name, float(t)) for rec, name, t in picks]
+    if frame is None or not len(frame):
+        return [], picks
+    recs = frame.index.droplevel([n for n in frame.index.names if n not in LEVELS]).reorder_levels(LEVELS)
+    seconds = _seconds(frame)
+    names = np.asarray(frame.index.get_level_values("event_id"))
+    keys = pd.MultiIndex.from_tuples([p[0] for p in picks], names=LEVELS)
+    codes = keys.unique()
+    rec_code = codes.get_indexer(recs)
+    mapped, missing = [], []
+    for (rec, name, t), code in zip(picks, codes.get_indexer(keys)):
+        at = np.flatnonzero((rec_code == code) & (np.abs(seconds - t) < 1e-6))
+        here = list(dict.fromkeys(names[at]))
+        chain, n = [], name
+        while n in origins and origins[n].source is not None and n not in chain:
+            chain.append(n)
+            n = origins[n].source
+        chain.append(n)
+        if name in here:
+            mapped.append((rec, name, t))
+        elif len(here) == 1:
+            mapped.append((rec, here[0], t))
+        elif any(c in here for c in chain):
+            mapped.append((rec, next(c for c in chain if c in here), t))
+        else:
+            missing.append((rec, name, t))
+    return mapped, missing
+
+
+def group_picks(picks, reason: str = "") -> list:
+    """``(recording, type, onset)`` picks as the picks of a
+    ``LeaveOutEvents`` step: one per recording and type, with ``reason``."""
+    grouped = {}
+    for rec, name, t in picks:
+        grouped.setdefault((tuple(rec), name), set()).add(float(t))
+    return [(rec, name, tuple(sorted(onsets)), reason) for (rec, name), onsets in sorted(grouped.items())]
+
+
+def _long_types(events: pd.DataFrame, long_s: float) -> set:
+    if events is None or not len(events) or "duration" not in events:
+        return set()
+    medians = events["duration"].groupby(level="event_id").median()
+    return set(medians.index[medians.to_numpy() >= long_s])
+
+
+def _rows_of(events: pd.DataFrame, index: pd.MultiIndex) -> np.ndarray:
+    """The row of the recording of each event in ``index`` (of the
+    recordings drawn), or -1."""
+    if not len(events):
+        return np.zeros(0, dtype=np.int64)
+    names = events.index.droplevel([n for n in events.index.names if n not in LEVELS])
+    return index.get_indexer(names.reorder_levels(LEVELS)).astype(np.int64)
+
+
+def _in_events(events: pd.DataFrame, other: pd.DataFrame, index: pd.MultiIndex) -> np.ndarray:
+    """Whether each event has an event of ``other`` in its recording at
+    its onset."""
+    rows, other_rows = _rows_of(events, index) + 1, _rows_of(other, index) + 1
+    ns = events.index.get_level_values("onset").asi8
+    other_ns = other.index.get_level_values("onset").asi8
+    low = min(ns.min(initial=0), other_ns.min(initial=0))
+    span = int(max(ns.max(initial=0), other_ns.max(initial=0)) - low) + 1
+    if span * (len(index) + 2) < 2 ** 62:
+        return np.isin(rows * span + (ns - low), other_rows * span + (other_ns - low))
+    return np.asarray(pd.MultiIndex.from_arrays([rows, ns]).isin(pd.MultiIndex.from_arrays([other_rows, other_ns])))
+
+
+def raster_layers(
+    keys,
+    y0,
+    raw: pd.DataFrame,
+    shown: pd.DataFrame | None,
+    origins: dict,
+    *,
+    rejected: dict | None = None,
+    recipe: EventsRecipe | None = None,
+    left_out=(),
+    long_s: float = LONG_S,
+) -> RasterLayers:
+    """The layers of the session raster.
+
+    Args:
+        keys: The recordings, as the tuples of their names, in the order
+            of the rows.
+        y0: The top of the row of each.
+        raw: The events of the events files of all the recordings.
+        shown: The events after the steps shown, or None when a step
+            before them fails.
+        origins: Where each type comes from (``type_origins``).
+        rejected: The rejected intervals (``rejected_intervals``).
+        recipe: The events recipe, for its stretches and time range.
+        left_out: The recordings left out, as tuples of their names.
+        long_s: The median duration from which a type is drawn as bands.
+    """
+    keys = [tuple(k) for k in keys]
+    y0 = np.asarray(y0, dtype=float)
+    codes = {key: i for i, key in enumerate(keys)}
+    index = pd.MultiIndex.from_tuples(keys, names=LEVELS) if keys else pd.MultiIndex.from_arrays(
+        [[]] * len(LEVELS), names=LEVELS)
+    long_raw = _long_types(raw, long_s)
+    long_shown = _long_types(shown, long_s)
+    shown_types = sorted(set(shown.index.get_level_values("event_id"))) if shown is not None and len(shown) else []
+    raw_types = sorted(set(raw.index.get_level_values("event_id"))) if len(raw) else []
+    lane_of = {}
+    for name in raw_types:
+        if name not in long_raw:
+            lane_of[name] = name
+    for name in shown_types:
+        if name not in long_shown:
+            lane_of[name] = _root(name, origins)
+    names = sorted(set(lane_of.values()))
+    n = max(len(names), 1)
+    margin = 0.08
+    height = (1 - 2 * margin) / n
+    lanes = {name: (margin + k * height + 0.12 * height, margin + (k + 1) * height - 0.12 * height)
+             for k, name in enumerate(names)}
+    end = 0.0
+
+    def points(frame, name):
+        rows = _rows_of(frame, index)
+        ok = rows >= 0
+        on = _seconds(frame)[ok]
+        rows = rows[ok]
+        top, bottom = lanes[lane_of[name]]
+        return on, y0[rows] + top, y0[rows] + bottom, rows
+
+    def bands(frame):
+        rows = _rows_of(frame, index)
+        ok = rows >= 0
+        on = _seconds(frame)[ok]
+        rows = rows[ok]
+        duration = np.nan_to_num(frame["duration"].to_numpy(dtype=float)[ok]) if "duration" in frame else 0 * on
+        return on, on + duration, y0[rows] + 0.03, y0[rows] + 0.97, rows
+
+    ticks, spans = {}, {}
+    if shown is not None and len(shown):
+        type_codes, uniques = pd.factorize(shown.index.get_level_values("event_id"))
+        for k, name in enumerate(uniques):
+            frame = shown.iloc[np.flatnonzero(type_codes == k)]
+            if name in long_shown:
+                spans[name] = bands(frame)
+                if len(spans[name][1]):
+                    end = max(end, float(spans[name][1].max()))
+            else:
+                ticks[name] = points(frame, name)
+                if len(ticks[name][0]):
+                    end = max(end, float(ticks[name][0].max()))
+    # the events of the events files that the steps shown do not hold
+    gone = raw
+    if shown is not None and len(shown) and len(raw):
+        gone = raw.iloc[np.flatnonzero(~_in_events(raw, shown, index))]
+    empty4 = tuple(np.zeros(0) for _ in range(4))
+    empty5 = tuple(np.zeros(0) for _ in range(5))
+    grey_ticks, grey_spans = empty4, empty5
+    if len(gone):
+        ids = gone.index.get_level_values("event_id")
+        long_mask = np.asarray(ids.isin(sorted(long_raw)))
+        type_codes, uniques = pd.factorize(ids)
+        parts = [points(gone.iloc[np.flatnonzero(type_codes == k)], name)
+                 for k, name in enumerate(uniques) if name not in long_raw]
+        if parts:
+            grey_ticks = tuple(np.concatenate([p[i] for p in parts]) for i in range(4))
+        if long_mask.any():
+            grey_spans = bands(gone.iloc[np.flatnonzero(long_mask)])
+        if len(raw):
+            end = max(end, float(_seconds(raw).max()))
+    rej = empty5
+    if rejected:
+        parts = [(s[:, 0], s[:, 1], np.full(len(s), y0[codes[k]]), np.full(len(s), y0[codes[k]] + 1.0),
+                  np.full(len(s), codes[k])) for k, s in rejected.items() if k in codes and len(s)]
+        if parts:
+            rej = tuple(np.concatenate([p[i] for p in parts]) for i in range(5))
+            end = max(end, float(rej[1].max()))
+    cut = empty5
+    if recipe is not None:
+        boxes = []
+        for rec, a, b, _ in recipe.exclude_stretches:
+            rows = range(len(keys)) if rec is None else [codes[tuple(rec)]] if tuple(rec) in codes else []
+            boxes += [(a, b, r) for r in rows]
+        if recipe.time_range is not None:
+            start, stop = recipe.time_range
+            for r in range(len(keys)):
+                if start is not None and start > 0:
+                    boxes.append((0.0, start, r))
+                if stop is not None:
+                    boxes.append((stop, np.inf, r))
+        if boxes:
+            a, b, r = (np.array(v) for v in zip(*boxes))
+            r = r.astype(int)
+            cut = (a.astype(float), b.astype(float), y0[r], y0[r] + 1.0, r)
+    out = np.array([codes[tuple(k)] for k in left_out if tuple(k) in codes], dtype=int)
+    if len(cut[1]):
+        finite = cut[1][np.isfinite(cut[1])]
+        if len(finite):
+            end = max(end, float(finite.max()))
+    return RasterLayers(keys, y0, lanes, lane_of, ticks, spans, grey_ticks, grey_spans, rej, cut, out, end)

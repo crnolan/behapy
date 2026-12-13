@@ -1413,6 +1413,32 @@ class EventStepsTests(unittest.TestCase):
         np.testing.assert_array_equal(in_intervals(events, spans), [True, False, False, False])
         np.testing.assert_array_equal(in_intervals(events, spans, (-0.1, 0.1)), [True, False, True, False])
 
+    def test_events_picked_after_the_steps_as_those_before(self):
+        from behapy.workbench.event_steps import group_picks, map_picks, step_trail, type_origins
+
+        trail = step_trail(KEPT, self.pre.events)
+        origins = type_origins(trail, KEPT.steps)
+        last = trail.last
+        rew = last.xs("REWmag", level="event_id", drop_level=False).iloc[:2]
+        picks = [
+            (tuple(i[:5]), i[6], i[5].total_seconds()) for i in rew.index
+        ] + [(astuple(REC), "pel_fast", 1e6)]
+        # before the steps, a REWmag event is the mag event at its onset
+        mapped, missing = map_picks(picks, trail.after(0), origins)
+        self.assertEqual([p[1] for p in mapped], ["mag", "mag"])
+        self.assertEqual([p[2] for p in mapped], [p[2] for p in picks[:2]])
+        self.assertEqual(missing, [picks[2]])
+        # after the steps, each is itself
+        mapped, missing = map_picks(picks[:2], last, origins)
+        self.assertEqual(mapped, picks[:2])
+        grouped = group_picks([*mapped, mapped[0]], "slept")
+        rec = picks[0][0]
+        self.assertEqual(grouped[0][:2], (rec, "REWmag"))
+        self.assertEqual(grouped[0][3], "slept")
+        self.assertEqual(sum(len(g[2]) for g in grouped), 2)
+        kept = LeaveOutEvents(grouped).apply(last)
+        self.assertEqual(len(kept), len(last) - 2)
+
 
 class SummariesTests(unittest.TestCase):
     """What the views of event extraction draw, against pandas by hand."""
