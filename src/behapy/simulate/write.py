@@ -130,6 +130,9 @@ def load_truth(root, rec: RecordingId) -> Tuple[pd.DataFrame, dict]:
     """
     meta = json.loads(_truth_path(root, rec, "json").read_text(encoding="utf-8"))
     meta["responses"] = pd.DataFrame(meta["responses"])
+    if isinstance(meta.get("seed_entropy"), list):
+        # the entropy of a SeedSequence made from a sequence of numbers
+        meta["seed_entropy"] = tuple(meta["seed_entropy"])
     with np.load(_truth_path(root, rec, "npz")) as z:
         columns = {k: z[k] for k in z.files}
     n = len(next(iter(columns.values()))) if columns else 0

@@ -232,9 +232,20 @@ class RecordingSpec:
     meta: Dict[str, Any] = field(default_factory=dict)
 
 
-def _streams(seed: Union[int, np.random.SeedSequence, None]) -> Tuple[Dict[str, np.random.Generator], np.random.SeedSequence]:
+def _streams(seed: Union[int, Sequence[int], np.random.SeedSequence, None]) -> Tuple[Dict[str, np.random.Generator], np.random.SeedSequence]:
     ss = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
-    return {name: np.random.default_rng(child) for name, child in zip(_STREAMS, ss.spawn(len(_STREAMS)))}, ss
+    # The streams are spawned from a copy, so that one SeedSequence gives the same streams
+    # however often it is used, and the caller's is not advanced.
+    base = np.random.SeedSequence(ss.entropy, spawn_key=ss.spawn_key, pool_size=ss.pool_size)
+    return {name: np.random.default_rng(child) for name, child in zip(_STREAMS, base.spawn(len(_STREAMS)))}, ss
+
+
+def _seed_entropy(ss: np.random.SeedSequence) -> Union[int, Tuple[int, ...]]:
+    """The entropy of ``ss``: an int, or a tuple of ints for a SeedSequence made from a
+    sequence of numbers."""
+    if isinstance(ss.entropy, (int, np.integer)):
+        return int(ss.entropy)
+    return tuple(int(x) for x in ss.entropy)
 
 
 def _dropout_factor(t: np.ndarray, dropouts: Sequence[Dropout]) -> np.ndarray:
@@ -306,16 +317,22 @@ class Simulation:
             factor) and any modulation covariates.
         spec: The specification that was simulated.
         seed_entropy: The entropy of the ``numpy.random.SeedSequence``
-            that drew every random component. For a seed given as a
-            number or None, ``simulate_recording(spec, events,
-            seed=seed_entropy)`` repeats the recording.
+            that drew every random component: an int, or a tuple of ints
+            when the seed was a sequence of numbers or a SeedSequence
+            made from one. For a seed given as a number, a sequence of
+            numbers, None, or a SeedSequence that is not a child of
+            ``spawn``, ``simulate_recording(spec, events,
+            seed=seed_entropy)`` repeats the recording. A child of
+            ``spawn`` has the entropy of its parent and a spawn key: its
+            recording is repeated by passing the same SeedSequence, or
+            one made with the same entropy and ``spawn_key``.
     """
 
     raw: Raw
     truth: Optional[pd.DataFrame]
     responses: pd.DataFrame
     spec: RecordingSpec
-    seed_entropy: int
+    seed_entropy: Union[int, Tuple[int, ...]]
 
     def __repr__(self):
         return (f"Simulation({len(self.raw.data)} samples at {self.raw.fs:g} Hz, "
@@ -325,8 +342,9 @@ class Simulation:
 def simulate_recording(
     spec: RecordingSpec,
     events: Optional[pd.DataFrame] = None,
-    seed: Union[int, np.random.SeedSequence, None] = None,
+    seed: Union[int, Sequence[int], np.random.SeedSequence, None] = None,
     truth: bool = True,
+    exact_onsets: bool = False,
 ) -> Simulation:
     """Simulate one recording.
 
@@ -334,8 +352,18 @@ def simulate_recording(
         spec: Recording specification.
         events: Events table (``onset``, ``event_id``; seconds from the
             recording start) driving the sensor responses, or None.
-        seed: Seed for all random components.
+        seed: Seed for all random components: a number, a sequence of
+            numbers, a ``numpy.random.SeedSequence`` or None. The same
+            seed gives the same recording, also when it is one
+            SeedSequence used again.
         truth: Keep the ground truth.
+        exact_onsets: If True, each response is the kernel evaluated at
+            the exact times after its onset, as a signal simulated at a
+            high rate and decimated would have it; use it to simulate
+            directly at an analysis rate. If False (the default), each
+            response starts at the sample nearest its onset, an error of
+            up to half a sample (about 31 ms at 15.9 Hz). See
+            ``sensor_signal``.
 
     Returns:
         A ``Simulation``: the channels as a ``Raw``, the ground truth,
@@ -355,7 +383,7 @@ def simulate_recording(
         light &= t < spec.light_off
     t_light = t - spec.light_on
 
-    s, responses = sensor_signal(spec.sensor, events, n, fs, rng["sensor"])
+    s, responses = sensor_signal(spec.sensor, events, n, fs, rng["sensor"], exact_onsets=exact_onsets)
 
     sh = spec.shared
     if sh.artefact is not None:
@@ -418,4 +446,4 @@ def simulate_recording(
     if truth:
         table = pd.DataFrame({"dff": s, **tr, "shared": D, "light": light}, index=index.copy())
     return Simulation(raw=raw, truth=table, responses=responses, spec=spec,
-                      seed_entropy=int(ss.entropy))
+                      seed_entropy=_seed_entropy(ss))
