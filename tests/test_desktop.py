@@ -45,6 +45,7 @@ from behapy.desktop.icon import ICON_SIZES, app_icon, set_app_id  # noqa: E402
 from behapy.desktop.recipe_forms import (  # noqa: E402
     BASE_END,
     BASE_START,
+    CHECK_TYPES,
     END,
     RESET,
     START,
@@ -758,6 +759,12 @@ def _run(w: AnalysisWindow, kind: str):
     return job
 
 
+def _cut_every_type(w: AnalysisWindow) -> None:
+    """Check every event type in the form of the ERTs, whose types are
+    opt-in."""
+    w.ert_form.event_types.all_button.click()
+
+
 def test_the_forms_give_the_recipes_back(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
@@ -858,6 +865,7 @@ def test_the_event_types_left_out(analysis, tmp_path):
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(events))
     assert "llp" not in w._types_before(0) and "rlp" in w._types_before(0)
     # the runs take it, and so does the trace of a recording
+    _cut_every_type(w)
     assert w.recipe("erts").events == recipe
     drawn, expected = _raster(
         w.recording_view, events.xs(astuple(REC), level=list(RecordingId.LEVELS)),
@@ -985,6 +993,7 @@ def test_the_events_tab(analysis, tmp_path):
     # saved with an analysis, and opened again with it
     w.set_time_range((30.0, None))
     w.leave_out_stretches([(None, 200.0, 210.0, "")])
+    _cut_every_type(w)
     saved = w.recipe("erts")
     saved.save_analysis(pre, saved.run(pre), "cut")
     w.set_events_recipe(EventsRecipe())
@@ -1079,6 +1088,7 @@ def test_the_recordings_left_out(analysis, tmp_path):
     assert table.item(1, 0).text() == "out"
     view = w.recording_view
     assert [view.recording.itemData(i) for i in range(view.recording.count())] == [REC]
+    _cut_every_type(w)
     job = _run(w, "erts")
     assert job.state is JobState.DONE
     erts = w.shown["tables"]["erts"]
@@ -1113,6 +1123,7 @@ def test_recordings_of_different_methods(analysis, tmp_path):
         tmp_path, overrides={REC2: {"normalisation": {"isosbestic": "debleach"}}}
     )
     w = analysis(tmp_path)
+    _cut_every_type(w)
     assert set(pre.recordings["method"]) == {"sequential", "debleach"}
     with pytest.raises(ValueError) as caught:
         pre.dff("sig")
@@ -1156,6 +1167,7 @@ def test_the_means_over_units_and_by_groups(analysis, tmp_path):
     w = analysis(tmp_path)
     for step in STEPS:
         w.add_step(step)
+    _cut_every_type(w)
     assert _run(w, "erts").state is JobState.DONE
     view = w.ert_view
     erts = w.shown["tables"]["erts"]
@@ -1203,9 +1215,11 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     dataset = pre.dataset
     w = analysis(tmp_path)
-    # with a raw type left out, which the saved recipe keeps
+    # with a raw type left out, which the saved recipe keeps; the types
+    # cut are those checked
     recipe = dataclasses.replace(
-        RECIPES["erts_per_type"], events=type(EVENTS)(STEPS, exclude_types=["rlp"])
+        RECIPES["erts_per_type"], events=type(EVENTS)(STEPS, exclude_types=["rlp"]),
+        event_types=("REWmag", "pel"),
     )
     for step in STEPS:
         w.add_step(step)
@@ -1259,6 +1273,7 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     other = analysis(tmp_path)
     assert other.open_analysis("ana")
     assert other.recipe("erts") == recipe
+    assert other.ert_form.checks.checked() == ["REWmag", "pel"]
     assert other.excluded_types == {"rlp"}
     boxes = other.events_tab.types_card.boxes
     assert not boxes["rlp"].isChecked() and boxes["llp"].isChecked()
@@ -1267,6 +1282,79 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     assert sorted(other.ert_view.mean_curves) == ["REWmag", "pel"]
     assert not other.save_button.isEnabled()
     assert other.export_button.isEnabled()
+
+
+def test_the_event_types_of_the_erts_are_opt_in(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    types = ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
+    traces, fitted = w.ert_form.event_types, w.template_form.event_types
+    view, panels = w.ert_view, w.ert_view.panels
+    # the tab of the event-related transients: its types come unchecked,
+    # those of the templates checked
+    assert w.results.tabText(w.results.indexOf(w.ert_tab)) == "Event-related transients"
+    assert traces.checks.rows() == types and traces.checks.checked() == []
+    assert not traces.checks.comes_checked and fitted.checks.comes_checked
+    assert fitted.checks.checked() == types
+    assert w._traced_fitted() == (set(), None)
+    # none to cut: the run says so, and the views show a hint, not plots
+    assert w.run_erts_button.text() == CHECK_TYPES and not w.run_erts_button.isEnabled()
+    assert not w.run("erts") and CHECK_TYPES in w.state.text()
+    assert view.stack.currentWidget() is view.hint
+    assert view.hint.text() == f"{CHECK_TYPES}, in the table of the form beside, then run the ERTs."
+    assert traces.hint.text().startswith(f"{CHECK_TYPES}: none is checked.")
+    w.show_windows()
+    assert view.stack.currentWidget() is panels and panels.panels == {}
+    assert panels.empty.isVisibleTo(panels) and panels.empty_text().startswith(CHECK_TYPES)
+    # two checked: a panel each, the run says so, the Events tab marks them
+    _check(traces, "pel")
+    _check(traces, "REWmag")
+    assert list(panels.panels) == ["REWmag", "pel"] and not panels.empty.isVisibleTo(panels)
+    assert w.run_erts_button.text() == "Run the ERTs" and w.run_erts_button.isEnabled()
+    assert w._traced_fitted() == ({"REWmag", "pel"}, None)
+    table = w.events_tab.types_table
+    column = [table.horizontalHeaderItem(j).text() for j in range(table.columnCount())].index("ERTs")
+    marks = {table.item(i, 0).text(): table.item(i, column).text() for i in range(table.rowCount())}
+    assert {name for name, mark in marks.items() if mark} == {"REWmag", "pel"}
+    # the run cuts them alone, with one window for both
+    recipe = w.recipe("erts")
+    assert recipe.event_types == ("REWmag", "pel") and recipe.window == (-1.0, 2.0)
+    assert _run(w, "erts").state is JobState.DONE
+    erts = w.shown["tables"]["erts"]
+    pd.testing.assert_frame_equal(erts, recipe.run(pre), check_exact=True)
+    assert set(erts.index.get_level_values("event_id")) == {"REWmag", "pel"}
+    assert w.script.toPlainText() == recipe.to_script(pre)
+    assert sorted(panels.curves) == ["REWmag", "pel"]
+    view.show.setCurrentIndex(0)
+    assert view.stack.currentWidget() is view.mean_plot and sorted(view.mean_curves) == ["REWmag", "pel"]
+    # another type checked: its panel, without a curve until a run
+    _check(traces, "NOREWmag")
+    assert list(panels.panels) == ["NOREWmag", "REWmag", "pel"]
+    assert w.stale_changes("erts") == ["form"]
+    _check(traces, "NOREWmag", False)
+    assert w.stale_changes("erts") == []
+    # a type that a step adds comes unchecked here and checked there
+    w.add_step(CombineTypes(["REWmag", "NOREWmag"], "mag_any"))
+    assert "mag_any" in traces.checks.rows() and not traces.checks.is_checked("mag_any")
+    assert fitted.checks.is_checked("mag_any")
+    assert w.recipe("erts").event_types == ("REWmag", "pel")
+    w.remove_step(len(w.steps) - 1)
+    # the project read again keeps the checks; opened again, none is checked
+    w.refresh()
+    assert traces.checks.checked() == ["REWmag", "pel"]
+    assert w.save_analysis("two")
+    w.wait_for_analyses()
+    w.open_project(tmp_path)
+    assert w.steps == [] and traces.checks.rows() == ["llp", "mag", "pel", "rlp"]
+    assert traces.checks.checked() == [] and fitted.checks.checked() == traces.checks.rows()
+    assert w.run_erts_button.text() == CHECK_TYPES
+    # a saved analysis opened: exactly its types checked, its recipe back
+    assert w.open_analysis("two")
+    assert traces.checks.checked() == ["REWmag", "pel"]
+    assert w.recipe("erts") == recipe
+    assert list(panels.panels) == ["REWmag", "pel"]
 
 
 def test_the_top_of_templates_of_groups_and_of_all(qtbot):
@@ -1449,7 +1537,7 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
     types = ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
     # the table of the traces edits the windows: the window of all types
     # above it, a box per value, ↺, "As text…"; that of the templates
-    # shows them, with "Set them on the traces…"
+    # shows them, with "Set them on the ERTs…"
     assert traces.is_editable() and not fitted.is_editable()
     assert traces.all_row.isVisibleTo(traces) and not fitted.all_row.isVisibleTo(fitted)
     assert isinstance(traces.box("pel", START), QtWidgets.QDoubleSpinBox)
@@ -1457,8 +1545,13 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
     assert not traces.table.isColumnHidden(RESET) and fitted.table.isColumnHidden(RESET)
     assert traces.text_button.isVisibleTo(traces) and not fitted.text_button.isVisibleTo(fitted)
     assert fitted.traces_button.isVisibleTo(fitted) and not traces.traces_button.isVisibleTo(traces)
-    assert "use the windows of the traces" in fitted.note.text()
+    assert fitted.traces_button.text() == "Set them on the ERTs…"
+    assert "use the windows of the ERTs" in fitted.note.text()
     assert fitted.hint.text().startswith("Check boxes: the types fitted. Basis:")
+    # the types of the ERTs are opt-in; those of the templates come checked
+    assert traces.checks.checked() == [] and fitted.checks.checked() == types
+    assert traces.hint.text().startswith(f"{CHECK_TYPES}: none is checked.")
+    traces.all_button.click()
     # one window for every type: every value is that of all types, grey
     # italic, and both recipes have one window
     assert traces.table.isColumnHidden(BASE_START) and not traces.baseline_row.isVisibleTo(traces)
@@ -1486,6 +1579,7 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
     assert w.recipe("erts").window == every
     _check(traces, "first_ipsilp", False)
     assert "first_ipsilp" not in w.recipe("erts").window
+    assert w.recipe("erts").event_types == tuple(n for n in types if n != "first_ipsilp")
     assert "first_ipsilp" in w.recipe("templates").event_types
     # a type that the traces do not cut keeps its window editable there,
     # as the templates take it
@@ -1529,7 +1623,7 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
         other.add_step(step)
     other.template_form.set_recipe(recipe)
     assert other.recipe("templates") == recipe
-    assert other.recipe("erts").window == {
+    assert _windows_shown(other.ert_form) == {
         "NOREWmag": (0.0, 1.0), "REWmag": (-1.0, 2.0), "chain_ipsilp": (-1.0, 2.0),
         "first_ipsilp": (-1.0, 2.0), "pel": (-0.5, 1.5),
     }
@@ -1552,6 +1646,7 @@ def test_a_window_of_a_type_changed_greys_both_runs_out(analysis, tmp_path):
     form.min_events.setValue(1)
     form.event_types.set_names(["REWmag", "pel"])
     traces = w.ert_form.event_types
+    traces.all_button.click()
     traces.box("pel", START).setValue(-0.5)
     assert _run(w, "templates").state is JobState.DONE
     assert _run(w, "erts").state is JobState.DONE
@@ -1595,13 +1690,16 @@ def test_the_windows_of_the_types_and_the_values_of_the_forms(qtbot):
     assert model.rows() == ["a", "b", "c"] and windows.count("a") == 3 and changes
     # one window for every type: pairs, and event_types None
     assert model.template_values() == {"window": (-1.0, 2.0), "event_types": None}
-    assert model.trace_values(None) == {"window": (-1.0, 2.0), "method": None, "baseline_window": None}
+    assert model.trace_values(None) == {
+        "window": (-1.0, 2.0), "method": None, "baseline_window": None, "event_types": None,
+    }
     assert model.trace_values("z")["baseline_window"] == (-1.0, 0.0)
-    # a type unchecked: the templates name the others, and the traces
-    # take a window per type, which is how they leave a type out
+    # a type unchecked: both runs name the others, with one window still
     model.set_checked("b", False)
     assert model.template_values() == {"window": (-1.0, 2.0), "event_types": ("a", "c")}
-    assert model.trace_values(None)["window"] == {"a": (-1.0, 2.0), "c": (-1.0, 2.0)}
+    assert model.trace_values(None) == {
+        "window": (-1.0, 2.0), "method": None, "baseline_window": None, "event_types": ("a", "c"),
+    }
     model.set_checked("b", True)
     # a type with its own window: a dict, and event_types None while
     # every type is checked in the order of the names
@@ -1632,6 +1730,7 @@ def test_the_windows_of_the_types_and_the_values_of_the_forms(qtbot):
     assert values == {
         "window": (-2.0, 3.0), "method": "baseline",
         "baseline_window": {"a": (-0.5, 0.0), "b": (-1.0, 0.0), "c": (-1.0, 0.0)},
+        "event_types": None,
     }
     assert model.trace_values(None)["baseline_window"] is None
     assert model.trace_values(None, keep_baseline=True)["baseline_window"] == values["baseline_window"]
@@ -1657,7 +1756,7 @@ def test_the_windows_of_the_types_and_the_values_of_the_forms(qtbot):
     model.check_all(False)
     with pytest.raises(ValueError, match="Check at least one event type to fit"):
         model.template_values()
-    with pytest.raises(ValueError, match="Check at least one event type"):
+    with pytest.raises(ValueError, match=f"{CHECK_TYPES}: none is checked"):
         model.trace_values(None)
     model.check_all(True)
     # a recipe given to one run puts its windows into those of both
@@ -1675,6 +1774,35 @@ def test_the_windows_of_the_types_and_the_values_of_the_forms(qtbot):
     windows.set_types(["a", "b", "e"])
     assert model.rows() == ["a", "b", "e"] and model.checked() == ["a", "e"]
     assert windows.own_window("c") == (0.0, 2.0)
+    # the traces: their types are opt-in, a type new to the table comes
+    # unchecked, and one checked keeps its check while it is gone
+    opt_in = TypeChecks(windows, checked=False)
+    assert not opt_in.comes_checked and model.comes_checked
+    assert opt_in.rows() == ["a", "b", "e"] and opt_in.checked() == []
+    with pytest.raises(ValueError, match=f"{CHECK_TYPES}: none is checked"):
+        opt_in.trace_values(None)
+    opt_in.set_checked("e", True)
+    assert opt_in.trace_values(None) == {
+        "window": (0.5, 1.5), "method": None, "baseline_window": None, "event_types": ("e",),
+    }
+    windows.set_types(["a", "b", "f"])
+    assert opt_in.checked() == [] and model.checked() == ["a", "f"]
+    windows.set_types(["a", "b", "e", "f"])
+    assert opt_in.checked() == ["e"]
+    # every type checked is every type: event_types None
+    opt_in.check_all(True)
+    assert opt_in.trace_values(None)["event_types"] is None
+    # reset: none is checked, as in another derivative
+    opt_in.reset()
+    assert opt_in.checked() == [] and opt_in.rows() == ["a", "b", "e", "f"]
+    # a recipe given back checks exactly its types, in their order
+    opt_in.set_trace_recipe((-1.0, 2.0), None, ("f", "a"))
+    assert opt_in.checked() == ["f", "a"]
+    assert opt_in.trace_values(None) == {
+        "window": (-1.0, 2.0), "method": None, "baseline_window": None, "event_types": ("f", "a"),
+    }
+    opt_in.set_trace_recipe((-1.0, 2.0), None)
+    assert opt_in.checked() == ["a", "b", "e", "f"] and opt_in.trace_values(None)["event_types"] is None
 
 
 def test_the_recipes_given_back_by_the_windows_of_the_types(qtbot):
@@ -1682,7 +1810,8 @@ def test_the_recipes_given_back_by_the_windows_of_the_types(qtbot):
     for name, recipe in RECIPES.items():
         if not hasattr(recipe, "window"):
             continue
-        model = TypeChecks()
+        # the types of the traces are opt-in; those of the templates not
+        model = TypeChecks(checked=isinstance(recipe, TemplateRecipe))
         model.windows.set_types(types)
         if isinstance(recipe, TemplateRecipe):
             model.set_template_recipe(recipe.window, recipe.event_types)
@@ -1690,12 +1819,17 @@ def test_the_recipes_given_back_by_the_windows_of_the_types(qtbot):
                 "window": recipe.window, "event_types": recipe.event_types,
             }, name
         else:
-            model.set_trace_recipe(recipe.window, recipe.baseline_window)
+            model.set_trace_recipe(recipe.window, recipe.baseline_window, recipe.event_types)
             keep = recipe.method is None and recipe.baseline_window is not None
             assert model.trace_values(recipe.method, keep_baseline=keep) == {
                 "window": recipe.window, "method": recipe.method,
-                "baseline_window": recipe.baseline_window,
+                "baseline_window": recipe.baseline_window, "event_types": recipe.event_types,
             }, name
+            # exactly its types checked, or every type
+            expected = types if recipe.event_types is None and not isinstance(recipe.window, dict) else (
+                list(recipe.event_types or recipe.window)
+            )
+            assert model.checked() == expected, name
         # a dict: the window of all types is its first; every type in it
         # has its own, and the others are unchecked
         if isinstance(recipe.window, dict):
@@ -2082,10 +2216,18 @@ def test_the_window_panels_of_simulated_presses_and_rewards(qtbot):
     assert checks.windows.own_window("reward") is None
     assert tuple(panel.region.getRegion()) == checks.windows.window()
     assert _pen_style(panel) == QtCore.Qt.PenStyle.DashLine
-    # a type that the run does not take: marked so, still set here
+    # a type that the run does not take has no panel; with none, a hint
+    assert not panels.empty.isVisibleTo(panels) and panels.empty_text() == ""
     checks.set_checked("reward", False)
-    assert "not in the traces" in panel.title.text
-    assert panel.region.movable
+    assert list(panels.panels) == ["press"]
+    checks.set_checked("press", False)
+    assert panels.panels == {} and panels.rows() == []
+    assert panels.empty.isVisibleTo(panels) and not panels.scroll.isVisibleTo(panels)
+    assert panels.empty.text() == panels.empty_text()
+    assert panels.empty_text().startswith(f"{CHECK_TYPES}, in the table of the form beside")
+    checks.set_checked("press", True)
+    assert list(panels.panels) == ["press"] and not panels.empty.isVisibleTo(panels)
+    assert panels.panels["press"].region.movable
     # the curves given, greyed out of date while the windows are not
     curves = {"press": [
         window_panels.Curve("session 1", np.array([-1.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.5]),
@@ -2144,9 +2286,13 @@ def test_the_windows_on_the_traces_in_the_app(analysis, qtbot, tmp_path):
     assert view.windows_mode() == "means" and view.stack.currentWidget() is panels
     assert not view.event_type.isVisibleTo(view) and view.only.isVisibleTo(view)
     assert (view.unit_label.text(), view.group_label.text()) == ("Mean over", "Curves per")
+    # the types are opt-in: no panel but a hint until one is checked
+    assert panels.rows() == [] and panels.panels == {} and panels.empty.isVisibleTo(panels)
+    traces.all_button.click()
+    assert not panels.empty.isVisibleTo(panels)
     assert panels.rows() == traces.checks.rows() == sorted(counts)
     assert panels.snap.text() == "Snap to the samples (10 Hz)"
-    assert "No traces yet" in panels.info.text()
+    assert "No ERTs yet" in panels.info.text()
     for name, n in counts.items():
         assert f"{n} events" in panels.panels[name].title.text
     # a window dragged: both forms change, at whole samples
@@ -2171,11 +2317,12 @@ def test_the_windows_on_the_traces_in_the_app(analysis, qtbot, tmp_path):
     panel.region.setRegion((0.5, 1.5))
     np.testing.assert_allclose(rec.spans["pel"].spans, np.c_[pel + 0.5, pel + 1.5])
     assert rec.windows == traces.checks.windows_of_checked()
-    # a type that the traces do not cut has no span
+    # a type that the ERTs do not cut has no span, and no panel
     _check(traces, "pel", False)
     assert "pel" not in rec.spans
-    assert "not in the traces" in panel.title.text
+    assert "pel" not in panels.panels and "REWmag" in panels.panels
     _check(traces, "pel", True)
+    assert panels.panels["pel"].region.getRegion() == (0.5, 1.5)
     # "Show on the recording" off: the spans of the events' durations
     panels.on_recording.setChecked(False)
     assert rec.windows is None
@@ -2490,6 +2637,7 @@ def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
     light = themes.LIGHT
     assert not themes.is_dark() and not theme.dark
     assert drawn() == ("#ffffff", "#ffffff", light.foreground, light.foreground, light.trace, light.ink)
+    _cut_every_type(w)
     w.show_windows()
     panels = w.ert_view.panels
 
@@ -2624,6 +2772,12 @@ def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
     assert job.state is JobState.FAILED
     assert "failed: NotImplementedError" in w.state.text()
     assert w.shown is None
+    # no type checked to cut: the run of the ERTs says so, and nothing
+    # runs
+    assert w.run_erts_button.text() == CHECK_TYPES and not w.run_erts_button.isEnabled()
+    assert not w.run("erts") and CHECK_TYPES in w.state.text()
+    _cut_every_type(w)
+    assert w.run_erts_button.text() == "Run the ERTs" and w.run_erts_button.isEnabled()
     # a value that the form refuses is shown, and nothing runs
     w.ert_form.event_types.all_end.setValue(-2.0)
     assert not w.run("erts")

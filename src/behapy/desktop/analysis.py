@@ -4,15 +4,17 @@ It runs the recipes of ``behapy.workbench`` on a derivative of the
 project: the data (a derivative, a signal, ``dff`` or ``z``, and whether
 recordings normalised with different methods may be analysed together),
 the events recipe (its steps, with the events of each type per
-recording after them), the event-related traces (``extract_erts``) and
-the templates with the scales of the events (``two_level_fit``). The
-traces and the templates have one set of windows of the event types
-(``TypeWindows``), edited in the form of the traces or dragged on the
-panels of the view of the traces, and each run its own checks of the
-types it takes. The traces are cut wider than their windows, to be seen
-past them, and are saved and exported cut to their windows. Under the
-views, the trace of a recording is drawn with its events and the fit of
-the templates shown, or the windows being set. A run takes place in a
+recording after them), the event-related transients (ERTs,
+``extract_erts``) and the templates with the scales of the events
+(``two_level_fit``). The ERTs and the templates have one set of windows
+of the event types (``TypeWindows``), edited in the form of the ERTs or
+dragged on the panels of their view, and each run its own checks of the
+types it takes: those of the ERTs are opt-in, unchecked until checked,
+and a panel is drawn per type checked. The traces are cut wider than
+their windows, to be seen past them, and are saved and exported cut to
+their windows. Under the views, the trace of a recording is drawn with
+its events and the fit of the templates shown, or the windows being
+set. A run takes place in a
 worker process (``JobPool``), with progress and cancel.
 A result is shown in its views, greyed out once the data, the events or
 its run form are not those it ran with; it is saved as an analysis of the project
@@ -61,7 +63,7 @@ from behapy.workbench.summaries import event_counts, template_fit
 
 from . import export as _export
 from .events_tab import EventsTab, RecordingsGrid, keep_summary
-from .recipe_forms import ErtForm, TemplateForm, TypeWindows, names_text
+from .recipe_forms import CHECK_TYPES, ErtForm, TemplateForm, TypeWindows, names_text
 from .theme import error_style, theme
 from .views import ErtView, RecordingView, TemplateView, type_color
 from .widgets import FrameModel, LogPane, QtLogHandler
@@ -132,7 +134,9 @@ def _windows(recipe, types: list) -> dict | None:
 # what changed since a result drawn ran, in words
 _STALE_WHAT = {"data": "data", "events": "events", "form": "run form"}
 # the views and the runs of the kinds of results
-_RUN_NAMES = {"erts": "traces", "templates": "templates"}
+_RUN_NAMES = {"erts": "ERTs", "templates": "templates"}
+# the buttons of the runs
+_RUN_TEXTS = {"erts": "Run the ERTs", "templates": "Run the templates"}
 
 
 def _duration(seconds: float) -> str:
@@ -311,6 +315,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._view_windows = (None, [])
         # whether the trace of a recording shows the windows being set
         self._spans_shown = False
+        # the project and the derivative whose types the ERTs check: another
+        # starts with none checked
+        self._checks_source = None
+        # what the Events tab shows of the types that the runs take: the
+        # types taken, and the events they were shown with
+        self._taken_shown = None
+        self._taken_of = None
         self._build()
         # a view is greyed out once what its result ran with changes
         self.ert_form.changed.connect(self.update_stale)
@@ -381,10 +392,15 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.ert_view.recording_changed.connect(self._windows_on_recording_changed)
         self.template_form.event_types.traces_requested.connect(self.show_windows)
         self.run_forms: list = []
-        self.ert_tab = self._result_tab(self.ert_view, self.ert_form, "erts", "Run the traces")
+        self.ert_tab = self._result_tab(self.ert_view, self.ert_form, "erts", _RUN_TEXTS["erts"])
         self.template_tab = self._result_tab(
-            self.template_view, self.template_form, "templates", "Run the templates"
+            self.template_view, self.template_form, "templates", _RUN_TEXTS["templates"]
         )
+        # the run of the ERTs says when no type is checked to cut, and the
+        # Events tab which types the runs take
+        self.ert_form.checks.changed.connect(self._update_actions)
+        for form in (self.ert_form, self.template_form):
+            form.checks.changed.connect(lambda: self._show_taken())
         self.events_tab = EventsTab(self)
         self.step_list = self.events_tab.step_list
         self.events_message = self.events_tab.events_message
@@ -392,7 +408,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.counts_table = self.events_tab.counts_table
         self.results = QtWidgets.QTabWidget()
         self.results.addTab(self.events_tab, "Events")
-        self.results.addTab(self.ert_tab, "Event-related traces")
+        self.results.addTab(self.ert_tab, "Event-related transients")
         self.results.addTab(self.template_tab, "Templates")
         self.results.addTab(self.script, "Script")
         # the forms of the runs fold away, to give the views the width
@@ -644,6 +660,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.time_range = None
         self._set_time_fields()
         self._trail = None
+        # a project opened: the types of the ERTs are opt-in again, as they
+        # are not when the project is read again
+        self._checks_source = None
         self.cancel_edit()
         self._show(None)
         self.refresh()
@@ -689,6 +708,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._raw_counts = {}
         self.cancel_edit()
         name = self.derivative_box.currentText()
+        source = (None if self.dataset is None else str(self.dataset.root), name)
+        if source != self._checks_source:
+            # the types of another derivative are opt-in for the ERTs again
+            self._checks_source = source
+            self.ert_form.checks.reset()
         signal = self.signal_box.currentText()
         self.signal_box.blockSignals(True)
         self.signal_box.clear()
@@ -1035,13 +1059,32 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         return colors_of
 
     def _traced_fitted(self) -> tuple:
-        """The types the traces take and the templates fit, each None when
-        it is every type."""
+        """The types the ERTs cut and the templates fit, each None when it
+        is every type."""
         def taken(checks) -> set | None:
             checked = set(checks.checked())
             return None if checked >= set(checks.windows.types()) else checked
 
         return taken(self.ert_form.checks), taken(self.template_form.checks)
+
+    def _show_taken(self, recipe=None, trail=None, counts=None) -> None:
+        """Show in the Events tab the types that the ERTs cut and the
+        templates fit, when they changed: with the events shown, or
+        those of the last call."""
+        if recipe is not None:
+            self._taken_of = (recipe, trail, counts)
+        if self._taken_of is None or self.derivative is None:
+            return
+        taken = self._traced_fitted()
+        if taken == self._taken_shown:
+            return
+        self._taken_shown = taken
+        recipe, trail, counts = self._taken_of
+        traced, fitted = taken
+        n_kept = self._n_recordings(self.derivative) - len(self._left_out())
+        tab = self.events_tab
+        tab.set_types_table(trail, self._origins, self._colors, n_kept, traced, fitted, counts=counts)
+        tab.set_accounting(self.derivative, recipe, trail, self._origins, self._rejected, traced, fitted)
 
     # the events of a derivative with more events than this go through the
     # steps in a thread, so that the window answers meanwhile
@@ -1051,6 +1094,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """Run the steps, and show them with the events after each."""
         tab = self.events_tab
         self._events_now = None
+        self._taken_of = None
         if self.derivative is None:
             self._trail = None
             self._trail_job = None
@@ -1148,11 +1192,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if list(counts.columns) != columns:
             self.counts_table.resizeColumnsToContents()
         self._show_grid(counts)
-        traced, fitted = self._traced_fitted()
-        n_kept = self._n_recordings(self.derivative) - len(self._left_out())
-        tab.set_types_table(trail, self._origins, colors_of, n_kept, traced, fitted, counts=counts)
+        self._taken_shown = None
+        self._show_taken(recipe, trail, counts)
         tab.set_stretches(recipe.exclude_stretches)
-        tab.set_accounting(self.derivative, recipe, trail, self._origins, self._rejected, traced, fitted)
         self.redraw_raster()
         self._feed_panels(events=True)
         logger.debug(f"The events shown in {time.perf_counter() - started:.2f} s.")
@@ -1832,7 +1874,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """Save the result of the last run as an analysis of the project."""
         shown = self.shown
         if shown is None or shown["result"] is None:
-            self._save_message("Run the traces or the templates first.", error=True)
+            self._save_message("Run the ERTs or the templates first.", error=True)
             return False
         name = (name if name is not None else self.name.text()).strip()
         if not name:
@@ -1972,13 +2014,25 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # The workers
 
+    def unchecked_erts(self) -> bool:
+        """Whether the ERTs have event types to cut and none is checked."""
+        checks = self.ert_form.checks
+        return bool(checks.windows.types()) and not checks.checked()
+
     def _update_actions(self) -> None:
         running = self.job is not None and not self.job[0].finished
         ready = self.derivative is not None
         for kind in _KINDS:
             button = getattr(self, f"run_{kind}_button", None)
-            if button is not None:
-                button.setEnabled(ready and not running)
+            if button is None:
+                continue
+            # the run of the ERTs says why it cannot run
+            none = kind == "erts" and ready and self.unchecked_erts()
+            button.setText(CHECK_TYPES if none else _RUN_TEXTS[kind])
+            button.setToolTip(
+                "Check the types in the table above; each is cut around its events" if none else ""
+            )
+            button.setEnabled(ready and not running and not none)
         self.cancel_button.setEnabled(running)
         shown = getattr(self, "shown", None)
         self.save_button.setEnabled(shown is not None and shown["result"] is not None)

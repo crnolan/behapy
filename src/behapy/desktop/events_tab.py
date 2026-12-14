@@ -1184,7 +1184,7 @@ class EventsTab(QtWidgets.QWidget):
         # the tables
         self.types_table = QtWidgets.QTableWidget(0, 7)
         self.types_table.setHorizontalHeaderLabels(
-            ["Type", "Made by", "Events", "Per recording", "Recordings with none", "Traces", "Templates"]
+            ["Type", "Made by", "Events", "Per recording", "Recordings with none", "ERTs", "Templates"]
         )
         self.types_table.verticalHeader().setVisible(False)
         self.types_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)

@@ -1,4 +1,4 @@
-"""The views of event extraction: the event-related traces, the
+"""The views of event extraction: the event-related transients (ERTs), the
 templates with their event scales, and the trace of one recording with
 its events and the fit of the templates.
 
@@ -28,12 +28,13 @@ from behapy.workbench.summaries import (
     template_top,
 )
 
+from .recipe_forms import CHECK_TYPES
 from .theme import PALETTE, STALE_OPACITY, colors, error_style, restyle, type_color
 from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
 from .window_panels import Curve, HeatRows, WindowPanels, sequence_colors
 
-__all__ = ["ErtView", "RecordingView", "TemplateView", "type_color"]
+__all__ = ["ErtView", "NO_ERTS", "RecordingView", "TemplateView", "type_color"]
 
 _PALETTE = PALETTE
 _GREY = (150, 150, 150, 110)
@@ -54,6 +55,8 @@ _RECORDING = "recording"
 _SPREADS = {"SEM": "sem", "SD": "sd"}
 # the group of no recording level: one curve, or the rows in their order
 _NO_GROUP = ""
+# what the view of the ERTs says before a run
+NO_ERTS = "No ERTs yet: run the event-related transients."
 
 
 def _unit_word(unit, n: int = 2) -> str:
@@ -108,7 +111,7 @@ def _row_name(key) -> str:
 
 
 class ErtView(QtWidgets.QWidget):
-    """The event-related traces: the mean and its spread per event type,
+    """The event-related transients (ERTs): the mean and its spread per event type,
     the traces of one type as a heat map (one row per event), the mean
     of one type per recording, or the mean and its spread of one type in
     each group of a recording level (each session, say).
@@ -130,7 +133,9 @@ class ErtView(QtWidgets.QWidget):
     ``set_erts(erts, fs, wide=...)`` shows the traces of
     ``extract_erts``: the panels show those cut wider than the windows
     when they are given. ``set_stale(text)`` greys them out with the
-    reason when they are out of date.
+    reason when they are out of date. The panels are those of the types
+    checked in the form of the ERTs (``set_checks``); with none, and
+    before a run, a hint takes the place of the empty plots.
 
     Signals:
         recording_changed: The windows that the trace of a recording
@@ -203,8 +208,15 @@ class ErtView(QtWidgets.QWidget):
         self.types.setToolTip("The event types whose mean is drawn")
         self.types.setMaximumWidth(220)
         self.types.itemChanged.connect(lambda _: self._draw_means())
-        self.info = QtWidgets.QLabel("No traces yet: run the event-related traces.")
+        self.info = QtWidgets.QLabel(NO_ERTS)
         self.info.setWordWrap(True)
+        # what is shown instead of the plots while there are no traces
+        self.hint = QtWidgets.QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.hint.setContentsMargins(24, 24, 24, 24)
+        self.checks = None
+        self._panel_types = None
         self.stale = _stale_label()
         self.stale_text = None
 
@@ -226,7 +238,9 @@ class ErtView(QtWidgets.QWidget):
         self.group_plot = _plot_widget("Mean")
         self.group_plot.getPlotItem().addLegend(brush=colors().legend)
         self.stack = QtWidgets.QStackedWidget()
-        for widget in (self.mean_plot, self.heatmap, self.recording_plot, self.group_plot, self.panels):
+        for widget in (
+            self.mean_plot, self.heatmap, self.recording_plot, self.group_plot, self.panels, self.hint,
+        ):
             self.stack.addWidget(widget)
 
         self.type_label = QtWidgets.QLabel("Type")
@@ -286,7 +300,29 @@ class ErtView(QtWidgets.QWidget):
     def set_checks(self, checks) -> None:
         """The types of the panels and their windows: the ``TypeChecks``
         of the traces."""
+        if self.checks is not None:
+            self.checks.changed.disconnect(self._checks_changed)
+        self.checks = checks
         self.panels.set_checks(checks)
+        checks.changed.connect(self._checks_changed)
+        self._checks_changed()
+
+    def _checks_changed(self) -> None:
+        """The types checked changed, or their windows: the panels of
+        the types newly checked are drawn, and the hint follows."""
+        self.hint.setText(self.hint_text())
+        types = self.panels.rows()
+        if types != self._panel_types:
+            self._panel_types = types
+            self._draw_windows()
+        self._page()
+
+    def hint_text(self) -> str:
+        """What the view shows instead of its plots while it has no
+        traces to show."""
+        if self.checks is not None and self.checks.windows.types() and not self.checks.checked():
+            return f"{CHECK_TYPES}, in the table of the form beside, then run the ERTs."
+        return "Run the ERTs to see them here."
 
     def recording_windows(self) -> dict | None:
         """The windows that the trace of a recording shows: those of the
@@ -296,11 +332,21 @@ class ErtView(QtWidgets.QWidget):
             return self.panels.windows_shown()
         return None
 
+    def _page(self) -> None:
+        """The page of the choice of Show: its plot, the panels, or the
+        hint while there are no traces to plot."""
+        index = self.show.currentIndex()
+        empty = self.erts is None or self.fs is None
+        if _WINDOWS.get(index) is None and empty:
+            self.stack.setCurrentWidget(self.hint)
+        else:
+            self.stack.setCurrentIndex(min(index, 4))
+        self.types.setVisible(index == 0 and not empty)
+
     def _shown(self, *_) -> None:
         index = self.show.currentIndex()
         mode = _WINDOWS.get(index)
-        self.stack.setCurrentIndex(min(index, 4))
-        self.types.setVisible(index == 0)
+        self._page()
         self.type_label.setVisible(mode is None)
         self.event_type.setVisible(mode is None)
         self.event_type.setEnabled(index != 0)
@@ -354,7 +400,8 @@ class ErtView(QtWidgets.QWidget):
         self._draw_type()
         self._draw_groups()
         self._draw_windows()
-        self.info.setText("No traces yet: run the event-related traces.")
+        self.info.setText(NO_ERTS)
+        self._page()
 
     def _fill_levels(self, varied: list) -> None:
         """The choices of the units and of the groups: the recording
@@ -461,12 +508,13 @@ class ErtView(QtWidgets.QWidget):
         column = erts.columns[0] if len(erts.columns) else ""
         self.info.setText(
             f"{n_events} events of {len(types)} types, {column} at {fs:g} Hz."
-            if types else "The traces hold no event."
+            if types else "The ERTs hold no event."
         )
         self._draw_means()
         self._draw_type()
         self._draw_groups()
         self._draw_windows()
+        self._page()
 
     def refresh_colors(self) -> None:
         """Draw the curves again in the colours of the mode of the app."""
@@ -684,12 +732,14 @@ class ErtView(QtWidgets.QWidget):
         if erts is None or self.fs is None or not len(erts):
             self.panels.set_curves({})
             self.panels.set_heat({})
-            what = "No traces yet: run the event-related traces to see them here."
+            what = "No ERTs yet: run the ERTs to see them here."
             if erts is not None:
                 what = "No traces of the recordings chosen."
             self.panels.info.setText(f"{what} {drag}")
             return
-        types = sorted(set(erts.index.get_level_values("event_id")))
+        # the types of the panels only: those checked
+        shown = set(self.panels.rows())
+        types = sorted(set(erts.index.get_level_values("event_id")) & shown)
         group = self.group_level()
         unit = self.unit.currentData()
         recordings = self._recordings_text(erts)

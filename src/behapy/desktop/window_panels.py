@@ -1,9 +1,10 @@
 """The windows of the event types on the traces: a panel per type.
 
-The view of the traces (``ErtView``) shows the windows of the event
-types on a grid of panels, one per type after the steps, each on its own
-time axis: the window of the type with a margin each side, as the
-traces are cut (``panel_span``). A panel has the means of the traces of
+The view of the event-related transients (``ErtView``) shows the
+windows of the event types on a grid of panels, one per type that the
+ERTs cut (checked in their form), each on its own time axis: the window
+of the type with a margin each side, as the traces are cut
+(``panel_span``). A panel has the means of the traces of
 its type, a curve per group, or their heat map, a row per recording or
 another unit, which the view gives it (``set_curves``, ``set_heat``);
 the window of the type, which a drag sets (its own with solid edges,
@@ -162,13 +163,13 @@ class HeatRows:
 class WindowPanels(QtWidgets.QWidget):
     """A panel per event type, on which its window is set.
 
-    The panels are the rows of a ``TypeChecks`` (``set_checks``), those
-    of the traces: every type after the steps, the types the traces do
-    not take marked so. On a panel, a drag of the window, or of one of
-    its ends, gives the type its own window, its ends at whole samples
-    while "Snap to the samples" is checked; a double click gives it the
-    window of all types again. A type whose axis is much longer than the
-    others takes two columns.
+    The panels are the checked types of a ``TypeChecks``
+    (``set_checks``), those of the traces, in the order of its table;
+    without one, a hint says to check the types to cut. On a panel, a
+    drag of the window, or of one of its ends, gives the type its own
+    window, its ends at whole samples while "Snap to the samples" is
+    checked; a double click gives it the window of all types again. A
+    type whose axis is much longer than the others takes two columns.
 
     What the panels show is given to them: ``set_mode`` ("means" or
     "heat maps"), ``set_curves`` or ``set_heat`` (the traces, by the
@@ -235,6 +236,12 @@ class WindowPanels(QtWidgets.QWidget):
         self.on_recording.toggled.connect(lambda _: self.recording_changed.emit())
         self.info = QtWidgets.QLabel("")
         self.info.setWordWrap(True)
+        # what is shown instead of the panels while there are none
+        self.empty = QtWidgets.QLabel("")
+        self.empty.setWordWrap(True)
+        self.empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.empty.setContentsMargins(24, 24, 24, 24)
+        self.empty.setVisible(False)
         self.plots = pg.GraphicsLayoutWidget()
         self.plots.scene().sigMouseClicked.connect(self._clicked)
         # the legend, in a cell of the grid of the panels
@@ -260,6 +267,7 @@ class WindowPanels(QtWidgets.QWidget):
         layout.addLayout(row)
         layout.addWidget(self.info)
         layout.addWidget(scroll, 1)
+        layout.addWidget(self.empty, 1)
 
     def set_checks(self, checks: TypeChecks) -> None:
         """The types of the panels and their windows: those of the
@@ -272,8 +280,27 @@ class WindowPanels(QtWidgets.QWidget):
         self._checks_changed()
 
     def rows(self) -> list:
-        """The types of the panels, in their order."""
-        return [] if self.checks is None else self.checks.rows()
+        """The types of the panels, in their order: those checked."""
+        return [] if self.checks is None else self.checks.checked()
+
+    def empty_text(self) -> str:
+        """What is shown instead of the panels while there are none; ""
+        while there are."""
+        if self.rows():
+            return ""
+        if self.checks is None or not self.checks.windows.types():
+            return "No event types: the events after the steps of the Events tab have none."
+        return (
+            "Check the event types to cut, in the table of the form beside: a panel per type "
+            "checked, to set its window on its traces."
+        )
+
+    def _show_empty(self) -> None:
+        text = self.empty_text()
+        self.empty.setText(text)
+        self.empty.setVisible(bool(text))
+        self.scroll.setVisible(not text)
+        self.info.setVisible(not text)
 
     def span_of(self, name: str) -> tuple:
         """The time axis of the panel of a type."""
@@ -314,6 +341,7 @@ class WindowPanels(QtWidgets.QWidget):
         self.panels = {}
         names = self.rows()
         self._rows = names
+        self._show_empty()
         c = colors()
         palette = type_colors(self.checks.windows.types()) if self.checks is not None else {}
         cells, legend, columns = self._cells = self._layout(names)
@@ -657,11 +685,10 @@ class WindowPanels(QtWidgets.QWidget):
         events = "no events" if not windows.has_events(name) else (
             "" if n is None else f"{n} event{'' if n == 1 else 's'}"
         )
-        taken = "" if self.checks.is_checked(name) else " · not in the traces"
         panel.title.setText(
             f"<span style='color:{panel.color}; font-weight:600'>{name}</span>"
             f"<span style='color:{grey}'> {events} · {_seconds(a)} to {_seconds(b)} s"
-            f"{'' if own else ' (all types)'}{taken}</span>",
+            f"{'' if own else ' (all types)'}</span>",
             size="9pt",
         )
 
