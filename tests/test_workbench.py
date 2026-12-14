@@ -752,6 +752,14 @@ RECIPES = {
         "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="z",
         baseline_window=(-0.5, 0.0), events=EVENTS,
     ),
+    # some types cut, with one window for them all
+    "erts_some_types": ErtRecipe("sig", (-1.0, 2.0), event_types=("pel", "REWmag"), events=EVENTS),
+    # some types cut, with a window and a baseline per type
+    "erts_some_types_per_type": ErtRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="baseline",
+        baseline_window={"REWmag": (-1.0, 0.0), "pel": (-0.5, 0.0)}, event_types=["pel"],
+        events=EVENTS,
+    ),
     "group_bspline": TemplateRecipe(
         "sig", (-1.0, 2.0), pooling=Group(("subject",)), basis=("bspline", 8),
         min_events=1, non_negative=False, events=EVENTS,
@@ -1099,6 +1107,86 @@ class RecipeTests(unittest.TestCase):
             recipe.crop(recipe.run(self.pre))
         self.assertEqual(len(recipe.crop(traces.iloc[:0])), 0)
 
+    def test_the_event_types_that_the_traces_cut(self):
+        from behapy.events import extract_erts
+
+        events = EVENTS.run(self.pre)
+        data = self.pre.dff("sig")
+        ids = events.index.get_level_values("event_id")
+        self.assertGreater(len(set(ids) - {"REWmag", "pel"}), 0)
+        # the events of the other types are left out before the cut, and
+        # one window serves the types named, without a warning
+        recipe = RECIPES["erts_some_types"]
+        self.assertEqual(recipe.event_types, ("pel", "REWmag"))
+        self.assertEqual(recipe.window, (-1.0, 2.0))
+        with self.assertNoLogs("behapy.events", level="WARNING"):
+            erts = recipe.run(self.pre, progress=lambda *a: None)
+        pd.testing.assert_frame_equal(
+            erts,
+            extract_erts(data, events.loc[ids.isin(["REWmag", "pel"])], (-1.0, 2.0), fs=FS,
+                         progress=lambda *a: None),
+            check_exact=True,
+        )
+        self.assertEqual(set(erts.index.get_level_values("event_id")), {"REWmag", "pel"})
+        # the same traces as those types of a run of every type
+        every = RECIPES["erts"].run(self.pre, progress=lambda *a: None)
+        kept = every.index.get_level_values("event_id").isin(["REWmag", "pel"])
+        pd.testing.assert_frame_equal(erts, every.loc[kept], check_exact=True)
+        # a window per type: the windows and baselines of the types not
+        # named are dropped, and none is missed
+        recipe = ErtRecipe(
+            "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="baseline",
+            baseline_window={"REWmag": (-1.0, 0.0), "pel": (-0.5, 0.0)}, event_types="pel",
+            events=EVENTS,
+        )
+        self.assertEqual(recipe, RECIPES["erts_some_types_per_type"])
+        self.assertEqual(recipe.window, {"pel": (-0.5, 1.5)})
+        self.assertEqual(recipe.baseline_window, {"pel": (-0.5, 0.0)})
+        with self.assertNoLogs("behapy.events", level="WARNING"):
+            erts = recipe.run(self.pre, progress=lambda *a: None)
+        self.assertEqual(set(erts.index.get_level_values("event_id")), {"pel"})
+        # without event_types, the types without a window are left out
+        # with a warning, as extract_erts does
+        with self.assertLogs("behapy.events", level="WARNING") as logs:
+            RECIPES["erts_per_type"].run(self.pre, progress=lambda *a: None)
+        self.assertTrue(any("Missing window for event NOREWmag" in m for m in logs.output))
+        # the script cuts the same types
+        script = RECIPES["erts_some_types"].to_script(self.pre)
+        self.assertIn(
+            "events = events.loc[\n"
+            "    events.index.get_level_values(\"event_id\").isin(('pel', 'REWmag'))\n]",
+            script,
+        )
+        self.assertIn("# the event types that the traces are cut around", script)
+        self.assertNotIn("the traces are cut around", RECIPES["erts"].to_script(self.pre))
+        namespace = {}
+        exec(compile(script, "<script>", "exec"), namespace)
+        pd.testing.assert_frame_equal(
+            namespace["erts"], RECIPES["erts_some_types"].run(self.pre), check_exact=True
+        )
+        # the types once each, in their order; a type without a window or
+        # a baseline, or a name that is not one, is refused
+        self.assertEqual(ErtRecipe("sig", (-1, 2), event_types=["b", "a", "b"]).event_types, ("b", "a"))
+        self.assertEqual(ErtRecipe("sig", (-1, 2), event_types=()).event_types, ())
+        with self.assertRaisesRegex(ValueError, "without a window: \\['a'\\]"):
+            ErtRecipe("sig", {"b": (-1, 2)}, event_types=["a", "b"])
+        with self.assertRaisesRegex(ValueError, "without a baseline"):
+            ErtRecipe("sig", (-1, 2), method="z", baseline_window={"b": (-1, 0)}, event_types=["a"])
+        # a baseline kept without a method is not needed
+        self.assertEqual(
+            ErtRecipe("sig", (-1, 2), baseline_window={"b": (-1, 0)}, event_types=["a"]).baseline_window,
+            {},
+        )
+        with self.assertRaises(TypeError):
+            ErtRecipe("sig", (-1, 2), event_types=[1])
+        # wide and crop keep the types
+        wide = RECIPES["erts_some_types"].wide()
+        self.assertEqual(wide.event_types, ("pel", "REWmag"))
+        pd.testing.assert_frame_equal(
+            RECIPES["erts_some_types"].crop(wide.run(self.pre)), RECIPES["erts_some_types"].run(self.pre),
+            check_exact=True,
+        )
+
     def test_a_script_without_output_writes_nothing(self):
         recipe = RECIPES["erts"]
         script = recipe.to_script(self.pre)
@@ -1139,7 +1227,8 @@ class RecipeTests(unittest.TestCase):
                 "type": "ErtRecipe",
                 "args": {
                     "signal": "sig", "window": [-1.0, 2.0], "method": None,
-                    "baseline_window": None, "quantity": "dff", "mixed_methods": "raise",
+                    "baseline_window": None, "event_types": None, "quantity": "dff",
+                    "mixed_methods": "raise",
                     "events": {
                         "type": "EventsRecipe",
                         "args": {
@@ -1184,13 +1273,19 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(
             recipe_from_dict({"type": "EventsRecipe", "args": {"steps": []}}), EventsRecipe()
         )
+        # a recipe of the traces saved before they named their types cuts
+        # every type
+        old = recipe_to_dict(RECIPES["erts_per_type"])
+        del old["args"]["event_types"]
+        self.assertEqual(recipe_from_dict(old), RECIPES["erts_per_type"])
+        self.assertIsNone(recipe_from_dict(old).event_types)
         with self.assertRaises(TypeError):
             recipe_to_dict(SelectTypes(["a"]))
 
     def test_a_recipe_saved_as_an_analysis(self):
         dataset = self.pre.dataset
         saved = {}
-        for name in ("events", "erts_per_type", "group_bspline"):
+        for name in ("events", "erts_per_type", "erts_some_types_per_type", "group_bspline"):
             recipe = RECIPES[name]
             result = recipe.run(self.pre)
             folder = recipe.save_analysis(self.pre, result, f"saved_{name}")
@@ -1500,9 +1595,9 @@ class EventStepsTests(unittest.TestCase):
                 self.assertEqual(row["after the steps"], (last_ids == name).sum())
                 hit = ((last_ids == name) & (on >= 50) & (on < 53)).sum()
                 self.assertEqual(row["onset in rejected data"], hit)
-                self.assertEqual(row["in the traces"], (last_ids == name).sum() - hit)
+                self.assertEqual(row["in the ERTs"], (last_ids == name).sum() - hit)
                 if name in ("REWmag", "pel"):
-                    self.assertEqual(row["in the templates"], row["in the traces"])
+                    self.assertEqual(row["in the templates"], row["in the ERTs"])
                 else:
                     self.assertTrue(np.isnan(row["in the templates"]))
         self.assertEqual(table.loc["rlp", "after the steps"], 0)

@@ -309,7 +309,7 @@ def in_intervals(events: pd.DataFrame, intervals: dict, window=(0.0, 0.0)) -> np
 
 ACCOUNTING_COLUMNS = (
     "events files", "recordings left out", "time left out", "picked out",
-    "after the steps", "onset in rejected data", "in the traces", "in the templates",
+    "after the steps", "onset in rejected data", "in the ERTs", "in the templates",
 )
 
 
@@ -332,7 +332,8 @@ def accounting(
         origins: The origins of the types (``type_origins``).
         rejected: The rejected intervals (``rejected_intervals``); None
             counts no event as rejected.
-        traced: The types that the traces take, or None for every type.
+        traced: The types that the event-related transients (ERTs) cut,
+            or None for every type.
         fitted: The types that the templates fit, or None for every type.
 
     Returns:
@@ -343,8 +344,8 @@ def accounting(
         files, those of the recordings left out, of the stretches of
         time left out and picked out by hand (negative), those after the
         steps, those of them whose onset is in rejected data, and those
-        that the traces and the templates take (NaN for a type they do
-        not take). The counts before the steps are those of the types of
+        that the ERTs and the templates take (NaN for a type they do not
+        take). The counts before the steps are those of the types of
         the events files only.
     """
     raw = _types(derivative.events)
@@ -378,7 +379,7 @@ def accounting(
         row["onset in rejected data"] = int(no_data.get(name, 0)) if rejected is not None else np.nan
         usable = n_after - (row["onset in rejected data"] if rejected is not None else 0)
         present = last is not None and name in after.index
-        row["in the traces"] = usable if present and (traced is None or name in traced) else np.nan
+        row["in the ERTs"] = usable if present and (traced is None or name in traced) else np.nan
         row["in the templates"] = usable if present and (fitted is None or name in fitted) else np.nan
         rows.append(row)
     for name in sorted(set(raw.index) - set(origins)):

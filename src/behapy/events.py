@@ -1117,7 +1117,7 @@ def _matching_samples(data: pd.DataFrame, events: pd.DataFrame, fs: float) -> np
 
 
 def _empty_erts(data: pd.DataFrame, *leading: pd.Index) -> pd.DataFrame:
-    """Event-related traces without rows.
+    """Event-related transients without rows.
 
     Args:
         data: The data the traces would be cut from; its columns and
@@ -1148,7 +1148,7 @@ def fixed_window_erts(
     *,
     fs: float,
 ) -> pd.DataFrame:
-    """Event-related traces of one recording, one window for all events.
+    """Event-related transients of one recording, one window for all events.
 
     The trace of an event is the stretch of ``data`` from ``window[0]``
     to ``window[1]`` around the sample nearest its onset. An event with
@@ -1245,7 +1245,7 @@ def per_event_erts(
     *,
     fs: float,
 ) -> pd.DataFrame:
-    """Event-related traces of one recording, one window per event type.
+    """Event-related transients of one recording, one window per event type.
 
     ``fixed_window_erts`` is called for the events of each type. A type
     without a window is skipped with a warning. So is a type of which no
@@ -1331,7 +1331,7 @@ def extract_erts(
     progress=None,
     fs: float,
 ) -> pd.DataFrame:
-    """Event-related traces of one recording or of several.
+    """Event-related transients (ERTs) of one recording or of several.
 
     The traces of each recording of ``data`` are cut around its events:
     with one window for all events (``fixed_window_erts``) or with one
@@ -1460,7 +1460,7 @@ def mean_erts(
     unit: str | Iterable[str] | None = "subject",
     by: str | Iterable[str] = (),
 ) -> pd.DataFrame:
-    """The mean event-related trace of each event type, with its spread
+    """The mean event-related transient of each event type, with its spread
     across units, in each group.
 
     The traces of each unit (each subject, say) are averaged first, over

@@ -5,7 +5,7 @@ make the same summaries of the tables of a recipe or of a saved
 analysis.
 
 - ``event_counts``: the events per recording and event type.
-- ``ert_summary``: the mean of the event-related traces per event type
+- ``ert_summary``: the mean of the event-related transients per event type
   and offset, with their spread across events or across the means of
   units (subjects, say), in each group of a recording level
   (``behapy.events.mean_erts``).

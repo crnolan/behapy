@@ -21,8 +21,9 @@ last bit.
   ``SelectTypes``. Single recordings can be left out too
   (``exclude_recordings``), and stretches of time, of the events and of
   the data (``exclude_stretches`` and ``time_range``).
-- ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
-  one signal, with the events of its events recipe. ``wide`` gives the
+- ``ErtRecipe``: ``behapy.events.extract_erts`` (event-related
+  transients) on the dF/F or the z of one signal, with the events of its
+  events recipe, of every type or of the types it names. ``wide`` gives the
   same recipe with its windows widened (``widened``), so that the traces
   can be seen past them, and ``crop`` cuts what it gives back to the
   windows: what ``run`` gives, to the last bit.
@@ -953,7 +954,7 @@ def _data(derivative: Derivative, signal: str, quantity: str, mixed_methods: str
 
 @dataclass(frozen=True)
 class ErtRecipe(_Script):
-    """Event-related traces of one signal: ``behapy.events.extract_erts``.
+    """Event-related transients of one signal: ``behapy.events.extract_erts``.
 
     Attributes:
         signal: The signal.
@@ -963,6 +964,14 @@ class ErtRecipe(_Script):
         baseline_window: As in ``extract_erts``: one pair, or one per
             event type in a dict, with either form of ``window``; needed
             with ``method``.
+        event_types: The event types whose events the traces are cut
+            around, or None for every type. The events of the other
+            types are left out before the cut, so a type left out on
+            purpose gets no warning, and one pair ``window`` serves the
+            types named. With a dict ``window`` every type named needs a
+            window, and with ``method`` and a dict ``baseline_window`` a
+            baseline; the windows and the baselines of the types not
+            named are dropped.
         quantity: ``"dff"`` or ``"z"``: ``Derivative.dff`` or
             ``Derivative.z``.
         mixed_methods: As in ``Derivative.dff``.
@@ -973,6 +982,7 @@ class ErtRecipe(_Script):
     window: object
     method: str | None = None
     baseline_window: object = None
+    event_types: tuple | None = None
     quantity: str = "dff"
     mixed_methods: str = "raise"
     events: EventsRecipe = field(default_factory=EventsRecipe)
@@ -981,18 +991,36 @@ class ErtRecipe(_Script):
         _check_data(self.quantity, self.mixed_methods)
         if self.method not in (None, "baseline", "z"):
             raise ValueError(f"method must be None, 'baseline' or 'z', not {self.method!r}.")
-        _set(
-            self,
-            window=_window(self.window, "window"),
-            baseline_window=(
-                None if self.baseline_window is None
-                else _window(self.baseline_window, "baseline_window")
-            ),
+        window = _window(self.window, "window")
+        baseline = (
+            None if self.baseline_window is None
+            else _window(self.baseline_window, "baseline_window")
         )
+        types = self.event_types
+        if types is not None:
+            types = tuple(dict.fromkeys(_names(types, "event_types")))
+            if isinstance(window, dict):
+                missing = [name for name in types if name not in window]
+                if missing:
+                    raise ValueError(f"event_types names types without a window: {missing}.")
+                window = {name: w for name, w in window.items() if name in types}
+            if isinstance(baseline, dict):
+                missing = [name for name in types if name not in baseline]
+                if missing and self.method is not None:
+                    raise ValueError(f"event_types names types without a baseline: {missing}.")
+                baseline = {name: b for name, b in baseline.items() if name in types}
+        _set(self, window=window, baseline_window=baseline, event_types=types)
 
     @property
     def title(self) -> str:
-        return f"Event-related traces of the {self.quantity} of {self.signal!r}"
+        return f"Event-related transients of the {self.quantity} of {self.signal!r}"
+
+    def cut_events(self, events: pd.DataFrame) -> pd.DataFrame:
+        """The events of the types that the traces are cut around: those
+        of ``event_types``, or all of them."""
+        if self.event_types is None:
+            return events
+        return events.loc[events.index.get_level_values("event_id").isin(self.event_types)]
 
     def _keywords(self) -> dict:
         return {
@@ -1011,7 +1039,7 @@ class ErtRecipe(_Script):
         # without the recordings that the events recipe leaves out
         derivative = self.events.kept(derivative)
         data = self.events.cut(_data(derivative, self.signal, self.quantity, self.mixed_methods))
-        events = self.events.run(derivative)
+        events = self.cut_events(self.events.run(derivative))
         return extract_erts(
             data, events, **self._keywords(), progress=progress, fs=derivative.fs(self.signal)
         )
@@ -1027,8 +1055,17 @@ class ErtRecipe(_Script):
 
     def _lines(self) -> list:
         keywords = {k: _literal(v) for k, v in self._keywords().items()}
+        types = []
+        if self.event_types is not None:
+            types = [
+                "# the event types that the traces are cut around",
+                "events = events.loc[",
+                f'    events.index.get_level_values("event_id").isin({_literal(self.event_types)})',
+                "]",
+            ]
         return [
             *self.events._lines(),
+            *types,
             "",
             *_data_lines(self.signal, self.quantity, self.mixed_methods, self.events),
             "",
