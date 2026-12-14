@@ -908,12 +908,13 @@ class ImportWindow(QtWidgets.QMainWindow):
             self.sources_label.setText(f"Not scanned yet: the scan reads "
                                        f"{session.source_root()}.")
 
-    def _selected_source(self):
-        rows = self.sources_view.selectionModel().selectedRows()
+    def selected_sources(self) -> list:
+        """The sources selected in the table of the sources."""
+        rows = sorted(r.row() for r in self.sources_view.selectionModel().selectedRows())
         frame = self.sources_model.frame()
-        if not rows or "source" not in frame.columns:
-            return None
-        return frame["source"].iloc[rows[0].row()]
+        if "source" not in frame.columns:
+            return []
+        return [frame["source"].iloc[r] for r in rows]
 
     # -- the stores
 
@@ -1293,12 +1294,13 @@ class ImportWindow(QtWidgets.QMainWindow):
         menu.exec(self.plan_view.viewport().mapToGlobal(pos))
 
     def _sources_menu(self, pos) -> None:
-        source = self._selected_source()
-        if source is None:
+        sources = self.selected_sources()
+        if not sources:
             return
+        what = "the source" if len(sources) == 1 else f"the {len(sources)} sources"
         menu = QtWidgets.QMenu(self)
-        menu.addAction("Leave the source out", lambda: self.skip_sources([source]))
-        menu.addAction("Take the source back", lambda: self.skip_sources([source], False))
+        menu.addAction(f"Leave {what} out", lambda: self.skip_sources(sources))
+        menu.addAction(f"Take {what} back", lambda: self.skip_sources(sources, False))
         menu.exec(self.sources_view.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------

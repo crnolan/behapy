@@ -702,7 +702,15 @@ preprocess again under a new derivative name.
 - `profile_from_map(..., keep_names=True)` keeps the names of each block
   of a session map as edits, so that the plan of the profile gives the
   rows of the map and the templates name the blocks that the map does
-  not have.
+  not have. When the blocks hold several subjects, each store gets the
+  box of its subject (`map_boxes`: the stores that share a subject in a
+  block, named by the letter their names end in, as `_405A`, `_465A`
+  and `PrtA` are box `A`), and the names are kept per box. With
+  `only_map=True` the profile imports only the blocks of the map (its
+  `include` lists them); a profile made in the Import tab does. A name
+  typed in for a source or box, or changed in the plan, replaces the
+  names a map set for its stores, and the Names step shows those (as
+  `01, 02` when the stores of a box differ).
 - `behapy.workbench.ImportSession` is the import of a project without a
   window: the profile edited with undo and redo (the roles of the
   stores as rows of a table, the templates of the names, names typed in

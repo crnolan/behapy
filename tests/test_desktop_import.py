@@ -426,13 +426,29 @@ def test_a_profile_from_a_session_map(importing, project):
     assert profile.source_root == "src"
     assert profile.event("PrtA").names == {"0": "lp", "1": "mag"}
     assert w.undo_action.isEnabled()
+    # only the blocks of the map are imported (Rig1/Mag-03 is not there)
+    assert profile.include == ["Rig1/Mag-01", "Rig1/Mag-03"]
+    assert w.include.text() == "Rig1/Mag-01, Rig1/Mag-03"
     _scanned(w)
     plan, status = w.session.plan
-    ours = plan[plan["source"] == "Rig1/Mag-01"]
-    assert set(ours["subject"]) == {"S1"}
-    assert set(status[ours.index]) == {"new"}
+    assert set(plan["source"]) == {"Rig1/Mag-01"}
+    assert set(plan["subject"]) == {"S1"}
+    assert set(status) == {"new"}
     w.show_step(3)
-    assert set(w.plan_model.frame()["subject"]) == {"S1 *", "046141.42"}
+    assert set(w.plan_model.frame()["subject"]) == {"S1 *"}
+    # the names of the map in the names step
+    assert list(w.names_model.frame()["subject"]) == ["S1"]
+    assert list(w.names_model.frame()["session"]) == ["Mag.01"]
+
+
+def test_several_sources_left_out(importing, project):
+    _with_profile(project)
+    w = importing(project)
+    _scanned(w)
+    w.sources_view.selectAll()
+    assert w.selected_sources() == ["Rig1/Mag-01", "Rig1/Mag-02"]
+    w.skip_sources(w.selected_sources())
+    assert list(w.session.sources_table()["skipped"]) == [True, True]
 
 
 def test_a_new_project(importing, tmp_path):

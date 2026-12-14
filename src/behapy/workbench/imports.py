@@ -411,6 +411,11 @@ class ImportSession:
             box = row["box"] or None
             if names:
                 profile = profile.with_edit(row["source"], box, None, **names)
+                # a name set for single stores (by a session map) would win
+                for edit in self._store_name_edits(row["source"], box, profile):
+                    clear = {n: "" for n in names if n in edit.values}
+                    if clear:
+                        profile = profile.with_edit(row["source"], edit.box, edit.store, **clear)
             if fields:
                 profile = profile.with_edit(row["source"], box, row["store"], **fields)
         return self.change(profile)
@@ -435,9 +440,10 @@ class ImportSession:
 
     def from_session_map(self, map_fn, experiment_fn=None, source_folder=None) -> bool:
         """Make the profile from a session map of ``behapy tdt2bids`` (and
-        its ``experiment.json``): the roles of its stores, and the names
-        of its blocks kept as edits (``profile_from_map``). The format
-        becomes ``tdt``.
+        its ``experiment.json``): the roles of its stores, with the box of
+        each when its blocks hold several subjects, the names of its
+        blocks kept as edits, and only its blocks to import (its
+        ``include``; ``profile_from_map``). The format becomes ``tdt``.
 
         Args:
             map_fn: The session map.
@@ -449,9 +455,9 @@ class ImportSession:
         experiment = read_experiment(experiment_fn) if experiment_fn else None
         root = (self.profile.source_root if source_folder is None
                 else relative_root(self.dataset, source_folder))
-        made = profile_from_map(table, experiment, source_root=root, keep_names=True)
-        return self.change(replace(made, include=list(self.profile.include),
-                                   copy_sources=self.profile.copy_sources))
+        made = profile_from_map(table, experiment, source_root=root, keep_names=True,
+                                only_map=True)
+        return self.change(replace(made, copy_sources=self.profile.copy_sources))
 
     def _source(self, source: str):
         for info in self.sources:
@@ -482,7 +488,27 @@ class ImportSession:
             profile = profile.with_edit(source, keys[0], None, **{name: value})
             if keys[1] is not None or not value:
                 profile = profile.with_edit(source, keys[1], None, **{name: ""})
+            # a name set for single stores (by a session map) would win
+            for edit in self._store_name_edits(source, box if per_box else None, profile):
+                if name in edit.values:
+                    profile = profile.with_edit(source, edit.box, edit.store, **{name: ""})
         return self.change(profile)
+
+    def _stores_of_box(self, source: str, box) -> set:
+        """The stores whose rows a box of a source has (every store for
+        ``None``)."""
+        return {r.store for r in self.profile.streams + self.profile.events
+                if box is None or not r.box or r.box == box}
+
+    def _store_name_edits(self, source: str, box, profile=None) -> list:
+        """The edits of single stores of a source that set names, for a
+        box (or every box for ``None``)."""
+        profile = profile or self.profile
+        stores = self._stores_of_box(source, box)
+        return [e for e in profile.edits
+                if e.source == source and e.store is not None and e.store in stores
+                and (box is None or e.box in (None, box))
+                and any(n in e.values for n in NAME_FIELDS)]
 
     def can_undo(self) -> bool:
         return bool(self._undo)
@@ -616,7 +642,9 @@ class ImportSession:
     def names_table(self) -> pd.DataFrame:
         """The names of each source and box, as the templates give them
         and with the changes made by hand (listed in ``edited``), and
-        why a name is missing (``problem``)."""
+        why a name is missing (``problem``). A name set for single
+        stores (by a session map) is that of the box's stores, or all of
+        them, as ``01, 02``, when they differ."""
         rows = []
         for info in self.sources:
             if info.problem:
@@ -636,6 +664,18 @@ class ImportSession:
                             if name in NAME_FIELDS:
                                 row[name] = value
                                 edited.append(name)
+                # names set for single stores (by a session map): the
+                # names of the box's stores, listed when they differ
+                # (an edit of the store in this box after one of the store)
+                by_store = sorted(self._store_name_edits(info.path, box or None),
+                                  key=lambda e: e.box is not None)
+                stores = sorted(self._stores_of_box(info.path, box or None) & set(info.stores))
+                for name in NAME_FIELDS:
+                    set_for = {e.store: e.values[name] for e in by_store if name in e.values}
+                    if set_for:
+                        found = {set_for.get(store, row[name]) for store in stores}
+                        row[name] = ", ".join(sorted(found))
+                        edited.append(name)
                 for name in NAME_FIELDS:
                     if not row[name]:
                         why = problems.get(name, {})

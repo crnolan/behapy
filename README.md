@@ -237,8 +237,11 @@ the import and event extraction.
   (an edit, marked `*`), and a right click leaves rows or sources
   out. The profile is
   written at every change, with undo and redo. *From session map…*
-  makes it from the session map and `experiment.json` of `tdt2bids`,
-  with the names of the blocks of the map kept as edits. *Import*
+  makes it from the session map and `experiment.json` of `tdt2bids`:
+  each store gets the box of its subject in the map, the names of the
+  blocks of the map are kept as edits, and only those blocks are
+  imported (a project with two maps of different experiments has a
+  profile for each). *Import*
   writes the new rows, or with its options the changed ones or every
   one (the files it replaces are listed first, with their rejected
   intervals and the derivatives that store them), and *Open in

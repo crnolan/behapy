@@ -35,6 +35,7 @@ from behapy.importers import (
     StoreInfo,
     field_parts,
     fit_clock,
+    map_boxes,
     plan_from_map,
     plan_to_map,
     profile_from_map,
@@ -580,12 +581,79 @@ class SessionMapTests(_Project):
         self.assertEqual(set(other["session"]), {"Mag.02"})
         self.assertEqual(set(other["edited"]), {""})
         # names that differ between the stores of a block are kept by store
+        # when the stores are not boxes (they share a subject in a block)
         two = table.copy()
         two.loc[1, "subject"] = "S2"
+        two.loc[2, "subject"] = "S2"
+        two = pd.concat([two, table.iloc[:4].assign(block="Rig1/Mag-02", subject="S3")],
+                        ignore_index=True)
         profile = profile_from_map(two, source_root="src", keep_names=True)
+        self.assertEqual(map_boxes(plan_from_map(two)), {})
         plan, _ = self.plan(profile)
         ours = plan[plan["source"] == "Rig1/Mag-01"].set_index("store")
-        self.assertEqual((ours.loc["A465", "subject"], ours.loc["A405", "subject"]), ("S1", "S2"))
+        self.assertEqual((ours.loc["A465", "subject"], ours.loc["A405", "subject"],
+                          ours.loc["PrtA", "subject"]), ("S1", "S2", "S2"))
+
+    # a rig of two boxes, with a camera of the rig under both subjects
+    BOXES = (
+        "block,subject,session,task,run,type,tdt_id,channel,reference,label\n"
+        "Rig1/Mag-01,01,Mag.01,Mag,1,signal,A465,GCaMP,iso,DLS\n"
+        "Rig1/Mag-01,01,Mag.01,Mag,1,isosbestic,A405,iso,,DLS\n"
+        "Rig1/Mag-01,01,Mag.01,Mag,1,epoc,PrtA,events,,events\n"
+        "Rig1/Mag-01,01,Mag.01,Mag,1,bounded_epoc,Cam1,events,,sync\n"
+        "Rig1/Mag-01,02,Mag.01,Mag,1,signal,B465,GCaMP,iso,DMS\n"
+        "Rig1/Mag-01,02,Mag.01,Mag,1,isosbestic,B405,iso,,DMS\n"
+        "Rig1/Mag-01,02,Mag.01,Mag,1,epoc,PrtB,events,,events\n"
+        "Rig1/Mag-01,02,Mag.01,Mag,1,bounded_epoc,Cam1,events,,sync\n"
+    )
+
+    def test_the_boxes_of_a_map(self):
+        plan = plan_from_map(pd.read_csv(io.StringIO(self.BOXES), dtype=str))
+        self.assertEqual(map_boxes(plan), {
+            "A405": "A", "A465": "A", "PrtA": "A", "B405": "B", "B465": "B", "PrtB": "B"})
+        # stores whose names do not end in their box are lettered in order
+        renamed = plan.replace({"store": {"PrtA": "Port1", "PrtB": "Port2"}})
+        self.assertEqual(map_boxes(renamed), {
+            "A405": "A", "A465": "A", "Port1": "A", "B405": "B", "B465": "B", "Port2": "B"})
+        # a rig of one box
+        one = plan_from_map(pd.read_csv(io.StringIO(self.MAP), dtype=str))
+        self.assertEqual(map_boxes(one), {})
+        self.assertEqual(importers.plan._box_name(26), "AA")
+
+    def test_a_profile_from_a_map_of_two_boxes(self):
+        table = pd.read_csv(io.StringIO(self.BOXES), dtype=str)
+        profile = profile_from_map(table, source_root="src", keep_names=True, only_map=True)
+        self.assertEqual({r.store: r.box for r in profile.streams + profile.events}, {
+            "A405": "A", "A465": "A", "PrtA": "A", "B405": "B", "B465": "B", "PrtB": "B",
+            "Cam1": ""})
+        self.assertEqual(profile.include, ["Rig1/Mag-01"])
+        # the names of each box are an edit of the box, which the rows of
+        # the camera in that box take too
+        self.assertEqual([(e.box, e.store, e.values.get("subject")) for e in profile.edits],
+                         [("A", None, "01"), ("B", None, "02")])
+        # names that differ within a box are kept for its stores, the
+        # camera's in that box
+        mixed = table.copy()
+        mixed.loc[mixed["tdt_id"].isin(["PrtA", "Cam1"]) & (mixed["subject"] == "01"),
+                  "session"] = "Mag.09"
+        edits = profile_from_map(mixed, keep_names=True).edits
+        self.assertEqual([(e.box, e.store, e.values.get("session")) for e in edits], [
+            ("B", None, "Mag.01"), (None, "A465", "Mag.01"), (None, "A405", "Mag.01"),
+            (None, "PrtA", "Mag.09"), ("A", "Cam1", "Mag.09")])
+        # only the block of the map is scanned, and its plan gives its rows
+        plan, status = self.plan(profile)
+        self.assertEqual(set(plan["source"]), {"Rig1/Mag-01"})
+        self.assertEqual(set(status), {"new"})
+        pd.testing.assert_frame_equal(
+            plan_to_map(plan).sort_values(["tdt_id", "subject"]).reset_index(drop=True)
+            .fillna(""),
+            table.sort_values(["tdt_id", "subject"]).reset_index(drop=True).fillna(""),
+        )
+        # a block name that would be a pattern is taken as it is
+        odd = table.replace({"block": {"Rig1/Mag-01": "Rig1/Mag[1]"}})
+        self.assertEqual(profile_from_map(odd, only_map=True).include, ["Rig1/Mag[[]1]"])
+        self.assertTrue(importers.base.matches("Rig1/Mag[1]", ["Rig1/Mag[[]1]"]))
+        self.assertFalse(importers.base.matches("Rig1/Mag1", ["Rig1/Mag[[]1]"]))
 
     def test_tdt2bids_through_the_import(self):
         session_fn, experiment_fn = self.write()

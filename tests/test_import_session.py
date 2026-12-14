@@ -238,6 +238,48 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.set_names("Rig1/Mag-01", "A", colour="red")
 
+    def test_names_set_for_single_stores(self):
+        # as a session map whose boxes cannot be found keeps them
+        session = self.session()
+        profile = session.profile
+        for store, subject in (("A465", "S1"), ("A405", "S1"), ("PrtA", "S2"), ("Cam1", "S2")):
+            profile = profile.with_edit("Rig1/Mag-01", None, store, subject=subject)
+        session.change(profile)
+        table = session.names_table().set_index(["source", "box"])
+        self.assertEqual(table.loc[("Rig1/Mag-01", "A"), "subject"], "S1, S2")
+        self.assertIn("subject", table.loc[("Rig1/Mag-01", "A"), "edited"])
+        # the camera is in every box
+        self.assertEqual(table.loc[("Rig1/Mag-01", "B"), "subject"], "046140, S2")
+        # a name typed in for the box takes their place
+        session.set_names("Rig1/Mag-01", "A", subject="S7")
+        self.assertEqual(session.names_table().set_index(["source", "box"]).loc[
+            ("Rig1/Mag-01", "A"), "subject"], "S7")
+        plan, _ = session.plan
+        ours = plan[(plan["source"] == "Rig1/Mag-01") & (plan["box"] == "A")]
+        self.assertEqual(set(ours["subject"]), {"S7"})
+        self.assertFalse([e for e in session.profile.edits if e.store and "subject" in e.values])
+        # and a name changed in the plan does too
+        session.undo()
+        plan, _ = session.plan
+        rows = plan.index[(plan["source"] == "Rig1/Mag-01") & (plan["box"] == "A")]
+        session.edit_rows(rows[:1], session="Mag.09", subject="S8")
+        plan, _ = session.plan
+        ours = plan.loc[rows]
+        self.assertEqual((set(ours["subject"]), set(ours["session"])), ({"S8"}, {"Mag.09"}))
+
+    def test_a_profile_from_a_session_map(self):
+        etc = self.root / "etc"
+        import test_importers
+        (etc / "map.csv").write_text(test_importers.SessionMapTests.BOXES)
+        session = ImportSession(self.root)
+        session.update(source_root="src", include=["Rig1/*"])
+        session.from_session_map(etc / "map.csv")
+        self.assertEqual(session.profile.include, ["Rig1/Mag-01"])
+        self.assertEqual(session.profile.source_root, "src")
+        self.scanned(session)
+        table = session.names_table()
+        self.assertEqual(list(zip(table["box"], table["subject"])), [("A", "01"), ("B", "02")])
+
     def test_a_preview_of_a_recording(self):
         session = self.session()
         plan, _ = session.plan
