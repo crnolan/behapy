@@ -22,7 +22,10 @@ last bit.
   (``exclude_recordings``), and stretches of time, of the events and of
   the data (``exclude_stretches`` and ``time_range``).
 - ``ErtRecipe``: ``behapy.events.extract_erts`` on the dF/F or the z of
-  one signal, with the events of its events recipe.
+  one signal, with the events of its events recipe. ``wide`` gives the
+  same recipe with its windows widened (``widened``), so that the traces
+  can be seen past them, and ``crop`` cuts what it gives back to the
+  windows: what ``run`` gives, to the last bit.
 - ``TemplateRecipe``: ``behapy.templates.two_level_fit`` (the templates
   of ``build_templates``, then the scales of ``fit_event_scales``) on the
   dF/F or the z of one signal, with the events of its events recipe.
@@ -41,7 +44,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 import pandas as pd
@@ -70,6 +73,7 @@ from behapy.templates import (
 
 __all__ = [
     "BASES",
+    "MARGIN",
     "CombineTypes",
     "EventEnds",
     "EventsRecipe",
@@ -83,6 +87,7 @@ __all__ = [
     "TemplateRecipe",
     "recipe_from_dict",
     "recipe_to_dict",
+    "widened",
 ]
 
 # The quantities of a signal that a recipe can analyse: the methods of
@@ -90,6 +95,32 @@ __all__ = [
 QUANTITIES = ("dff", "z")
 # The bases of a template, by name: the functions of behapy.templates
 BASES = {"bspline": bspline_basis, "raised_cosine": raised_cosine_basis}
+# The margin of the traces cut wider than their windows: a share of the
+# length of a window each side, and at least this many seconds
+MARGIN = (0.25, 2.0)
+
+
+def widened(window, margin=MARGIN) -> tuple:
+    """A window with a margin each side, to see the traces past it.
+
+    The margin is a share of the length of the window, and at least some
+    seconds: with the default, a quarter of the window and at least 2 s,
+    a window of -1 to 2 s becomes -3 to 4 s and one of -4 to 132 s
+    becomes -38 to 166 s. The window widened holds the onset (0) too.
+
+    Args:
+        window: ``(start, end)`` in seconds.
+        margin: ``(share, seconds)``: the share of the length of the
+            window, and the least margin in seconds.
+    """
+    start, end = _pair(window, "The window")
+    share, least = _pair(margin, "The margin")
+    if not end > start:
+        raise ValueError(f"The window must end after it starts, not {window!r}.")
+    if share < 0 or least < 0:
+        raise ValueError(f"A margin is not negative, not {margin!r}.")
+    pad = max(share * (end - start), least)
+    return (min(start - pad, 0.0), max(end + pad, 0.0))
 
 
 # ----------------------------------------------------------------------
@@ -984,6 +1015,63 @@ class ErtRecipe(_Script):
 
     def _writes(self) -> list:
         return [("erts", "erts")]
+
+    def wide(self, margin=MARGIN) -> "ErtRecipe":
+        """The same recipe with each window widened by ``margin``
+        (``widened``), to see the traces past their windows; ``crop``
+        cuts what it gives back to the windows of this recipe."""
+        window = self.window
+        if isinstance(window, dict):
+            window = {name: widened(w, margin) for name, w in window.items()}
+        else:
+            window = widened(window, margin)
+        return replace(self, window=window)
+
+    def crop(self, erts: pd.DataFrame) -> pd.DataFrame:
+        """Traces cut wider than the windows of this recipe, by the run of
+        a recipe that ``wide`` gave, cut to them: equal to what ``run``
+        gives, to the last bit.
+
+        A trace is cut as ``extract_erts`` cuts it: the samples from the
+        start to the end of the window of its type, both included, from
+        the sample matched to its event, which is at offset 0 of the
+        wide traces.
+
+        Raises:
+            ValueError: If an event of the traces has no sample at offset
+                0, which the traces of ``wide`` always have.
+        """
+        if len(erts) == 0:
+            return erts
+        index = erts.index
+        offsets = index.get_level_values("offset").to_numpy()
+        times = index.get_level_values("time")
+        codes, _ = pd.factorize(index.droplevel(["time", "offset"]))
+        at_zero = offsets == 0
+        n_events = int(codes.max()) + 1
+        if np.unique(codes[at_zero]).size != n_events:
+            raise ValueError("Each event of the traces needs its sample at offset 0.")
+        # the time of the sample matched to each event, as extract_erts
+        # takes it, and the ends of the window of each row
+        matched = np.empty(n_events, dtype="timedelta64[ns]")
+        matched[codes[at_zero]] = times[at_zero].to_numpy()
+        matched = pd.TimedeltaIndex(matched[codes])
+        window = self.window
+        if isinstance(window, dict):
+            ids = index.get_level_values("event_id")
+            start = np.empty(len(erts), dtype="timedelta64[ns]")
+            end = np.empty(len(erts), dtype="timedelta64[ns]")
+            for name in pd.unique(ids):
+                if name not in window:
+                    raise ValueError(f"The recipe has no window for the traces of {name!r}.")
+                rows = np.asarray(ids == name)
+                ends = pd.to_timedelta(np.array(window[name]), unit="s")
+                start[rows], end[rows] = ends[0].to_timedelta64(), ends[1].to_timedelta64()
+            start, end = pd.TimedeltaIndex(start), pd.TimedeltaIndex(end)
+        else:
+            start, end = pd.to_timedelta(np.array(window), unit="s")
+        keep = np.asarray((times >= matched + start) & (times <= matched + end))
+        return erts.loc[keep]
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,10 @@ analysis.
   (``behapy.events.mean_erts``).
 - ``ert_matrix``: the traces of one event type, one row per event.
 - ``ert_recording_means``: the mean trace of one event type per
-  recording.
+  recording; ``ert_unit_means`` per recording or per value of some
+  recording levels, sorted by the levels chosen.
+- ``only_recordings``: the rows of the recordings that have some values
+  of their levels (some sessions, say).
 - ``template_curves``: the templates of one event type, one row per
   recording or group.
 - ``template_top``: per event type, the template of all recordings, or
@@ -25,7 +28,8 @@ analysis.
 - ``relative_onsets``: for each event, where the other events of its
   recording fall around it.
 - ``window_overlaps``: for each event type, the share of its events
-  whose window holds an event of each type.
+  whose window holds an event of each type, and how many such events a
+  window holds on average.
 
 An offset of ``extract_erts`` is a number of samples; these give it in
 seconds, as ``offset_s``, which needs the sampling rate.
@@ -46,7 +50,9 @@ __all__ = [
     "ert_matrix",
     "ert_recording_means",
     "ert_summary",
+    "ert_unit_means",
     "event_counts",
+    "only_recordings",
     "relative_onsets",
     "TemplatePanel",
     "group_template_tables",
@@ -595,9 +601,11 @@ def window_overlaps(events: pd.DataFrame, windows) -> pd.DataFrame:
     Returns:
         Indexed by ``event_id`` (each type of ``windows``, in its order)
         and ``other`` (each type of ``events``, sorted); the columns
-        ``n``, the number of events of the type, and ``share``, the
-        share of them whose window holds at least one event of the other
-        type (NaN for a type without events).
+        ``n``, the number of events of the type, ``share``, the share of
+        them whose window holds at least one event of the other type,
+        and ``per_window``, the mean number of events of the other type
+        that a window holds, which says more of a long window, whose
+        windows all hold some (NaN for a type without events).
 
     Raises:
         ValueError: If ``events`` is not an events frame, or a window
@@ -621,14 +629,79 @@ def window_overlaps(events: pd.DataFrame, windows) -> pd.DataFrame:
     for name, (start, end) in bounds.items():
         n = int((ids == name).sum())
         held = np.zeros(n_types, dtype=np.int64)
+        total = np.zeros(n_types, dtype=np.int64)
         if n and name in types:
             inside = (codes[first] == types.index(name)) & (latency >= start) & (latency < end)
+            total = np.bincount(codes[second[inside]], minlength=n_types)
             # each event counted once per other type
             pairs = np.unique(first[inside] * n_types + codes[second[inside]])
             held = np.bincount(pairs % n_types, minlength=n_types)
         for k, other in enumerate(types):
-            rows.append((name, other, n, held[k] / n if n else np.nan))
-    frame = pd.DataFrame(rows, columns=["event_id", "other", "n", "share"])
+            rows.append((name, other, n, held[k] / n if n else np.nan, total[k] / n if n else np.nan))
+    frame = pd.DataFrame(rows, columns=["event_id", "other", "n", "share", "per_window"])
     frame["n"] = frame["n"].astype(np.int64)
     frame["share"] = frame["share"].astype(float)
+    frame["per_window"] = frame["per_window"].astype(float)
     return frame.set_index(["event_id", "other"])
+
+
+def only_recordings(frame: pd.DataFrame, only: dict | None) -> pd.DataFrame:
+    """The rows of the recordings that have the values given of their
+    levels: traces, events or any frame indexed by the recording levels.
+
+    Args:
+        frame: A frame indexed by recording levels, among others.
+        only: The values kept of each recording level, such as
+            ``{"session": ["1", "2"]}``; a level not named keeps every
+            value. None or ``{}`` keeps every row.
+
+    Raises:
+        ValueError: If a level named is not one of the index.
+    """
+    if not only:
+        return frame
+    keep = np.ones(len(frame), dtype=bool)
+    for level, values in only.items():
+        if level not in frame.index.names:
+            raise ValueError(f"{level!r} is not a level of the index ({list(frame.index.names)}).")
+        values = [values] if isinstance(values, str) else list(values)
+        keep &= np.asarray(frame.index.get_level_values(level).isin(values))
+    return frame.loc[keep]
+
+
+def ert_unit_means(erts: pd.DataFrame, event_type: str, fs: float, unit=None, order=None) -> pd.DataFrame:
+    """The mean trace of one event type in each unit: each recording, or
+    each value of some recording levels (each subject, say).
+
+    Args:
+        erts: The traces, as ``extract_erts`` returns them.
+        event_type: The event type.
+        fs: The sampling rate of the traces in Hz.
+        unit: The recording levels whose values make a unit; None for
+            every recording level, so that each recording is a unit.
+        order: The levels of ``unit`` that the rows are sorted by first,
+            in this order, such as ``["session", "subject"]``; the other
+            levels of ``unit`` follow in their order. None sorts by the
+            levels of ``unit`` in their order.
+
+    Returns:
+        One row per unit that has events of the type, indexed by the
+        levels of ``unit`` in the order of ``order``, sorted; one column
+        per offset in seconds (named ``offset_s``). NaN where a unit has
+        no value.
+
+    Raises:
+        KeyError: If the traces have no event of the type.
+        ValueError: If a level of ``order`` is not one of ``unit``.
+    """
+    unit = list(LEVELS) if unit is None else ([unit] if isinstance(unit, str) else list(unit))
+    order = [] if order is None else list(order)
+    wrong = [level for level in order if level not in unit]
+    if wrong:
+        raise ValueError(f"{wrong} are not levels of the unit {unit}.")
+    levels = [*order, *(level for level in unit if level not in order)]
+    values = _of_type(erts, event_type)
+    means = values.groupby(level=[*levels, "offset"]).mean().unstack("offset")
+    means = means.sort_index(axis=0).sort_index(axis=1)
+    means.columns = _seconds(means.columns, fs)
+    return means

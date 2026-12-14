@@ -56,6 +56,7 @@ from behapy.workbench import (
     recipe_to_dict,
 )
 from behapy.workbench import panels, summaries
+from behapy.workbench.recipes import MARGIN, widened
 from behapy.workbench import session as session_module
 
 SRC = Path(behapy.__file__).parent
@@ -936,6 +937,42 @@ class RecipeTests(unittest.TestCase):
                         got = pd.read_parquet(folder / name / f"{table}.parquet")
                         pd.testing.assert_frame_equal(got, frame, check_exact=True)
 
+    def test_traces_cut_wider_and_cropped_are_those_of_the_recipe(self):
+        # a quarter of the window each side, at least 2 s, and the onset
+        self.assertEqual(widened((-1.0, 2.0)), (-3.0, 4.0))
+        self.assertEqual(widened((-4.0, 132.0)), (-38.0, 166.0))
+        self.assertEqual(widened((10.0, 20.0)), (0.0, 22.5))
+        self.assertEqual(widened((-1.0, 2.0), (0.5, 0.0)), (-2.5, 3.5))
+        for bad in (((2.0, 1.0), MARGIN), ((-1.0, 2.0), (-0.1, 2.0))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                widened(*bad)
+        # every recipe of traces: the wide cut, cropped, is the run to the
+        # last bit, with baselines, windows per type and stretches left out
+        for name, recipe in RECIPES.items():
+            if not isinstance(recipe, ErtRecipe):
+                continue
+            with self.subTest(recipe=name):
+                wide = recipe.wide()
+                self.assertEqual(wide.method, recipe.method)
+                self.assertEqual(wide.baseline_window, recipe.baseline_window)
+                if isinstance(recipe.window, dict):
+                    self.assertEqual(wide.window, {k: widened(w) for k, w in recipe.window.items()})
+                else:
+                    self.assertEqual(wide.window, widened(recipe.window))
+                traces = wide.run(self.pre)
+                narrow = recipe.run(self.pre)
+                self.assertGreater(len(traces), len(narrow))
+                pd.testing.assert_frame_equal(recipe.crop(traces), narrow, check_exact=True)
+        # a window that does not hold the onset, widened to hold it
+        recipe = ErtRecipe("sig", {"pel": (0.5, 1.5)}, events=EVENTS)
+        traces = recipe.wide((0.0, 0.0)).run(self.pre)
+        self.assertEqual(recipe.wide((0.0, 0.0)).window, {"pel": (0.0, 1.5)})
+        pd.testing.assert_frame_equal(recipe.crop(traces), recipe.run(self.pre), check_exact=True)
+        # traces without their sample at the onset cannot be cropped
+        with self.assertRaisesRegex(ValueError, "offset 0"):
+            recipe.crop(recipe.run(self.pre))
+        self.assertEqual(len(recipe.crop(traces.iloc[:0])), 0)
+
     def test_a_script_without_output_writes_nothing(self):
         recipe = RECIPES["erts"]
         script = recipe.to_script(self.pre)
@@ -1522,6 +1559,33 @@ class SummariesTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             summaries.ert_matrix(self.erts, "mag", FS)
 
+    def test_the_mean_trace_of_each_unit_and_some_recordings(self):
+        # each recording a unit by default, as ert_recording_means
+        pd.testing.assert_frame_equal(
+            summaries.ert_unit_means(self.erts, "pel", FS),
+            summaries.ert_recording_means(self.erts, "pel", FS),
+        )
+        # a unit of some levels, sorted by the levels named first
+        means = summaries.ert_unit_means(self.erts, "pel", FS, unit=["subject", "label"], order=["label"])
+        self.assertEqual(means.index.names, ["label", "subject"])
+        self.assertEqual(list(means.index), [("LDMS", "s2"), ("RDMS", "s1")])
+        values = self.erts["dff"]
+        of_pel = values[values.index.get_level_values("event_id") == "pel"]
+        by_hand = of_pel.groupby(level=["label", "subject", "offset"]).mean().unstack("offset")
+        np.testing.assert_array_equal(means.to_numpy(), by_hand.to_numpy())
+        with self.assertRaisesRegex(ValueError, "not levels of the unit"):
+            summaries.ert_unit_means(self.erts, "pel", FS, unit="subject", order=["session"])
+        # the rows of some recordings, by the values of their levels
+        only = summaries.only_recordings(self.erts, {"subject": ["s2"]})
+        self.assertEqual(set(only.index.get_level_values("subject")), {"s2"})
+        pd.testing.assert_frame_equal(
+            only, self.erts[self.erts.index.get_level_values("subject") == "s2"]
+        )
+        self.assertIs(summaries.only_recordings(self.erts, None), self.erts)
+        self.assertEqual(len(summaries.only_recordings(self.events, {"subject": "s3", "label": "RDMS"})), 0)
+        with self.assertRaisesRegex(ValueError, "not a level"):
+            summaries.only_recordings(self.erts, {"colour": ["red"]})
+
     def test_events_at_one_onset_are_two_rows(self):
         values = self.erts["dff"]
         doubled = pd.concat([self.erts, self.erts.iloc[:31]]).sort_index()
@@ -1737,7 +1801,7 @@ class WindowSummariesTests(unittest.TestCase):
         events = _events_frame(self.ROWS)
         shares = summaries.window_overlaps(events, {"x": (0.0, 1.0), "y": (0.0, 2.0), "z": (0.0, 1.0)})
         self.assertEqual(shares.index.names, ["event_id", "other"])
-        self.assertEqual(list(shares.columns), ["n", "share"])
+        self.assertEqual(list(shares.columns), ["n", "share", "per_window"])
         # the y 1 s after the x at 0 is at the end of its window: out; the
         # two y at the same onset hold each other, the two others nothing;
         # a type without events has no share
@@ -1746,6 +1810,11 @@ class WindowSummariesTests(unittest.TestCase):
             [("x", "x", 2), ("x", "y", 2), ("y", "x", 4), ("y", "y", 4), ("z", "x", 0), ("z", "y", 0)],
         )
         np.testing.assert_array_equal(shares["share"].to_numpy(), [0.0, 0.0, 0.0, 0.5, np.nan, np.nan])
+        # the two y at the same onset are one other y per window of a y,
+        # over the four y
+        np.testing.assert_array_equal(
+            shares["per_window"].to_numpy(), [0.0, 0.0, 0.0, 0.5, np.nan, np.nan]
+        )
         # the start of a window is in it
         shares = summaries.window_overlaps(events, {"y": (-1.0, 0.5)})
         self.assertEqual(shares.loc[("y", "x"), "share"], 0.5)
@@ -1769,11 +1838,11 @@ class WindowSummariesTests(unittest.TestCase):
         subjects = events.index.get_level_values("subject")
         windows = {"reward": (-1.5, 0.0), "press": (-0.5, 1.0)}
         shares = summaries.window_overlaps(events, windows)
-        for (name, other), (n, share) in shares.iterrows():
+        for (name, other), (n, share, per_window) in shares.iterrows():
             own = np.flatnonzero(ids == name)
             a, b = windows[name]
             held = [
-                any(
+                sum(
                     j != i and subjects[j] == subjects[i] and ids[j] == other
                     and a <= onsets[j] - onsets[i] < b
                     for j in range(len(events))
@@ -1781,7 +1850,8 @@ class WindowSummariesTests(unittest.TestCase):
                 for i in own
             ]
             self.assertEqual(n, len(own))
-            self.assertAlmostEqual(share, np.mean(held), places=12)
+            self.assertAlmostEqual(share, np.mean(np.array(held) > 0), places=12)
+            self.assertAlmostEqual(per_window, np.mean(held), places=12)
         # the press that earned it is 0.5 to 1.5 s before every reward
         self.assertEqual(shares.loc[("reward", "press"), "share"], 1.0)
         self.assertGreater(shares.loc[("press", "reward"), "share"], 0.0)
