@@ -569,6 +569,8 @@ preprocess again under a new derivative name.
 - `write_recording` writes a simulation into a project folder that
   `Dataset` reads (raw channels, events, rejected intervals) and its
   truth into `derivatives/simulation-truth/`, read back with `load_truth`.
+- `simulate_recording` takes as its seed a sequence of numbers, or a `numpy.random.SeedSequence` made from one, where it raised a `TypeError`: `Simulation.seed_entropy` is then a tuple, and `seed=seed_entropy` repeats the recording. A `SeedSequence` gives the same recording however often it is passed, and is not advanced. A child of `SeedSequence.spawn` has the entropy of its parent: it is repeated by the same `SeedSequence`, not by `seed_entropy` alone.
+- `simulate_recording(..., exact_onsets=True)` evaluates each response at the exact times after its onset, as `sensor_signal` does, for simulating directly at an analysis rate; by default a response starts at the sample nearest its onset.
 
 ### Importing
 

@@ -261,6 +261,41 @@ def test_seed_reproducible_and_streams_independent():
     np.testing.assert_array_equal(a.truth["artefact_ctl"], d.truth["artefact_ctl"])
 
 
+def test_a_seed_sequence_repeats_the_recording():
+    spec = _spec(FS_LOW, duration=60.0)
+    seed = np.random.SeedSequence([1, 2, 3])
+    a = simulate_recording(spec, seed=seed)
+    assert a.seed_entropy == (1, 2, 3)
+    # the same SeedSequence again (it is not advanced), an equal one and the entropy
+    assert seed.n_children_spawned == 0
+    for again in (seed, np.random.SeedSequence([1, 2, 3]), a.seed_entropy, [1, 2, 3]):
+        b = simulate_recording(spec, seed=again)
+        pd.testing.assert_frame_equal(a.raw.data, b.raw.data)
+    # a child of spawn has the entropy of its parent and is repeated by its spawn key
+    child = np.random.SeedSequence(5).spawn(2)[1]
+    c = simulate_recording(spec, seed=child)
+    assert c.seed_entropy == 5
+    d = simulate_recording(spec, seed=np.random.SeedSequence(5, spawn_key=(1,)))
+    pd.testing.assert_frame_equal(c.raw.data, d.raw.data)
+    parent = simulate_recording(spec, seed=5)
+    assert not np.allclose(c.raw.data.to_numpy(), parent.raw.data.to_numpy())
+
+
+def test_simulate_recording_exact_onsets():
+    k = GammaKernel(0.4, 2.5)
+    spec = _spec(FS_LOW, duration=40.0, sensor=SensorSpec([EventResponse("reward", 1.0, k)]))
+    onsets = np.array([10.013, 20.5])  # between two samples
+    ev = pd.DataFrame({"onset": onsets, "event_id": "reward"})
+    near = simulate_recording(spec, ev, seed=3)
+    exact = simulate_recording(spec, ev, seed=3, exact_onsets=True)
+    t = np.arange(len(exact.truth)) / FS_LOW
+    expect = sum(k.evaluate(t - o) for o in onsets)
+    assert np.abs(exact.truth["dff"].to_numpy() - expect).max() < 1e-12
+    assert np.abs(near.truth["dff"].to_numpy() - expect).max() > 1e-3
+    # the noise is the same: only the responses moved
+    np.testing.assert_array_equal(near.truth["noise_sig"], exact.truth["noise_sig"])
+
+
 def test_simulation_is_a_raw_recording():
     sim = simulate_recording(_spec(FS_LOW, duration=60.0), seed=1)
     assert isinstance(sim, Simulation)
@@ -855,6 +890,11 @@ def test_write_recording_options(tmp_path):
     assert Dataset(tmp_path).load_rejections(rec) is None
     write_recording(sim, tmp_path, rec, truth=False)
     assert len(Dataset(tmp_path).load_rejections(rec)) == 0
+    # the entropy of a SeedSequence made from a sequence of numbers is read back as a tuple
+    sim = simulate_recording(_spec(FS_LOW, duration=60.0), seed=np.random.SeedSequence([4, 5]))
+    write_recording(sim, tmp_path, rec)
+    _, meta = load_truth(tmp_path, rec)
+    assert meta["seed_entropy"] == (4, 5)
 
 
 def test_simulated_project_preprocesses_and_profiles(tmp_path):
