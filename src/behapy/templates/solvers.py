@@ -366,7 +366,7 @@ def break_basis(
     a sustained level and a fall at the offset, 24 to 32 functions with breaks at the onset
     and the offset recovered the burst (16 functions recovered three quarters of it), and more
     functions only added variance. A window of a few tens of samples needs no basis: one free
-    value per offset (the identity, ``np.eye(len(offsets))``, in a ``basis`` dict) fits it.
+    value per offset (None in a ``basis`` dict) fits it.
 
     Limits: the break at the offset needs the duration of the event, so events whose duration
     varies from one to the next are not covered (their offset is not at a fixed place in the
@@ -437,7 +437,8 @@ class TemplateStatistics:
         fs: sampling rate.
         basis: (n_offsets, n_coef) basis applied to every type; or a list with one basis per
             event type, in the order of ``event_types``, each with a row per offset of that
-            type's window; or None (FIR, identity).
+            type's window (the identity for a type given None in a dict of bases); or None
+            (FIR, identity).
         A: (R, q, q); b: (R, q); yy: (R,) sum of y^2 over valid samples.
         yy_in_window, n_in_window: (R,) over valid samples inside any event window (the rows
             the fit without an intercept uses, as the dense code).
@@ -623,20 +624,26 @@ def _bases(basis, event_types: list, offsets: np.ndarray, in_window) -> tuple:
 
     Returns ``(basis, Tb)``: ``basis`` as one array or a list of one array per event type,
     and ``Tb`` the sparse (n FIR columns, n coefficient columns) block-diagonal map; or
-    ``(None, None)`` without a basis.
+    ``(None, None)`` without a basis. In a dict, None or a missing type stands for the
+    identity (one free value per offset of the type's window); a dict that gives no type an
+    array is no basis.
     """
     if basis is None:
         return None, None
     E = len(event_types)
     if isinstance(basis, Mapping):
-        missing = [e for e in event_types if e not in basis]
-        if missing:
-            raise ValueError(f"No basis for the event types {missing}")
-        blocks = [np.asarray(basis[e], dtype=float) for e in event_types]
-        for e, B in zip(event_types, blocks):
-            n = int(in_window[event_types.index(e)].sum()) if in_window is not None else offsets.size
+        if all(basis.get(e) is None for e in event_types):
+            return None, None
+        blocks = []
+        for i, e in enumerate(event_types):
+            n = int(in_window[i].sum()) if in_window is not None else offsets.size
+            if basis.get(e) is None:
+                blocks.append(np.eye(n))
+                continue
+            B = np.asarray(basis[e], dtype=float)
             if B.ndim != 2 or B.shape[0] != n:
                 raise ValueError(f"basis of {e!r} has shape {B.shape} for {n} offsets")
+            blocks.append(B)
         stored = blocks
     else:
         if in_window is not None:
@@ -685,7 +692,8 @@ def template_statistics(
         basis: optional (n_offsets, n_coef) basis applied per chunk (same result as
             ``.project(basis)`` on FIR statistics, with q^2 instead of p^2 memory); or a dict
             with one basis per event type, each with a row per offset of that type's window
-            (needed with a window per event type).
+            (needed with a window per event type), where None or a missing type is the identity
+            (one free value per offset) and a dict that gives no type an array is no basis.
         chunk_size: samples per accumulation chunk (None: whole recording at once). Memory per
             chunk is O(events in chunk x offsets) for the sparse design plus ``chunk_size`` floats.
         progress: optional ``progress(done, total, key)``, called after each recording with

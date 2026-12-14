@@ -1435,8 +1435,10 @@ class WindowPerTypeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "for 30 offsets"):
             build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis={"a": smooth["a"], "b": smooth["a"]})
-        with self.assertRaisesRegex(ValueError, r"No basis for the event types \['b'\]"):
-            build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis={"a": smooth["a"]})
+        # a type missing from the dict has no basis (see BasisNoneTests)
+        missing = build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis={"a": smooth["a"]})
+        given = build_templates(self.data, self.events, WINDOWS, fs=FS, pooling="all", basis={"a": smooth["a"], "b": np.eye(30)})
+        pd.testing.assert_series_equal(missing.templates, given.templates, check_exact=True)
 
     def test_shrink(self):
         free = build_templates(self.noisy, self.events, WINDOWS, fs=FS, pooling="recording", min_events=0)
@@ -1844,6 +1846,82 @@ class NamesTests(unittest.TestCase):
 
         self.assertFalse(hasattr(events, "build_templates"))
         self.assertFalse(hasattr(events, "fit_templates"))
+
+
+class BasisNoneTests(unittest.TestCase):
+    """None for an event type in a basis dict: one free value per offset."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data, cls.events, cls.amp = _synthetic(
+            gains={"s1": 1.0, "s2": 2.0}, baselines=[0.0, 1.0, -2.0, 5.0], amp_sd=0.4
+        )
+        cls.noisy = _noisy(cls.data)
+        cls.offsets = {
+            name: np.arange(*np.round(np.array(w) * FS).astype(int)) for name, w in WINDOWS.items()
+        }
+
+    def _fit(self, window, pooling, basis, **kwargs):
+        return build_templates(self.noisy, self.events, window, fs=FS, pooling=pooling, basis=basis, **kwargs)
+
+    def test_none_is_the_identity(self):
+        a = templates.break_basis(self.offsets["a"], 12, (0.0,))
+        for pooling in ("all", "recording", Group(("subject",))):
+            for min_events in (10, 0):
+                with self.subTest(pooling=pooling, min_events=min_events):
+                    want = self._fit(WINDOWS, pooling, {"a": a, "b": np.eye(30)}, min_events=min_events)
+                    for basis in ({"a": a, "b": None}, {"a": a}):
+                        got = self._fit(WINDOWS, pooling, basis, min_events=min_events)
+                        self.assertTrue(got.templates.index.equals(want.templates.index))
+                        np.testing.assert_allclose(
+                            got.templates.to_numpy(), want.templates.to_numpy(), rtol=1e-10, atol=0
+                        )
+                        np.testing.assert_allclose(
+                            got.intercepts.to_numpy(), want.intercepts.to_numpy(), rtol=1e-10, atol=0
+                        )
+        # with one window for every type
+        a = templates.bspline_basis(OFFSETS, 12)
+        want = self._fit(WINDOW, "all", {"a": a, "b": np.eye(OFFSETS.size)})
+        for basis in ({"a": a, "b": None}, {"a": a}):
+            got = self._fit(WINDOW, "all", basis)
+            np.testing.assert_allclose(got.templates.to_numpy(), want.templates.to_numpy(), rtol=1e-10, atol=0)
+
+    def test_a_dict_of_none_is_no_basis(self):
+        cases = [
+            (WINDOWS, "all", {}),
+            (WINDOWS, "recording", {"min_events": 50}),
+            (WINDOW, Group(("subject",)), {}),
+            (WINDOWS, Shrink(levels=("subject",), penalty=(30.0, 100.0)), {}),
+        ]
+        for window, pooling, kwargs in cases:
+            want = self._fit(window, pooling, None, **kwargs)
+            for basis in ({"a": None, "b": None}, {"a": None}, {}):
+                with self.subTest(window=window, pooling=pooling, basis=basis):
+                    got = self._fit(window, pooling, basis, **kwargs)
+                    pd.testing.assert_series_equal(got.templates, want.templates, check_exact=True)
+                    pd.testing.assert_series_equal(got.intercepts, want.intercepts, check_exact=True)
+        # a type given an array is still not available with Shrink
+        with self.assertRaises(NotImplementedError):
+            self._fit(WINDOWS, Shrink(penalty=30.0), {"a": templates.bspline_basis(self.offsets["a"], 12)})
+
+    def test_one_array_for_every_type_is_unchanged(self):
+        basis = templates.bspline_basis(OFFSETS, 12)
+        want = self._fit(WINDOW, "all", {"a": basis, "b": basis})
+        got = self._fit(WINDOW, "all", basis)
+        pd.testing.assert_series_equal(got.templates, want.templates, check_exact=True)
+
+    def test_the_statistics(self):
+        a = templates.break_basis(self.offsets["a"], 12, (0.0,))
+        data = self.noisy.copy()
+        data.attrs["fs"] = FS
+        events = self.events.reset_index("event_id")
+        stats = TS.template_statistics(data, events, WINDOWS, basis={"a": a, "b": None})
+        self.assertEqual([B.shape for B in stats.basis], [(40, 12), (30, 30)])
+        np.testing.assert_array_equal(stats.basis[1], np.eye(30))
+        np.testing.assert_array_equal(stats.col_type, np.repeat([0, 1], [12, 30]))
+        self.assertIsNone(TS.template_statistics(data, events, WINDOWS, basis={"a": None}).basis)
+        with self.assertRaisesRegex(ValueError, "for 30 offsets"):
+            TS.template_statistics(data, events, WINDOWS, basis={"a": None, "b": a})
 
 
 def _example_code(root):

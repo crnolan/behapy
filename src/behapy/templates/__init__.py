@@ -689,16 +689,23 @@ def build_templates(
         basis: Optional array of shape (number of offsets in the window,
             number of basis functions), used for every event type: the
             template is ``basis @ coefficients`` (see ``bspline_basis``,
-            ``raised_cosine_basis`` and ``break_basis``, the last for a
-            long event with a sharp onset or offset). With a window per
-            event type, a dict with one such array per event type
-            fitted, each with a row per offset of the window of its
-            type. None fits one free value per offset. Not available
-            with ``Shrink``.
+            ``raised_cosine_basis`` and ``break_basis``). Or a dict with
+            a basis per event type: an array with a row per offset of
+            the window of that type, or None for one free value per
+            offset of that type; a type missing from the dict has None.
+            With a window per event type the basis is such a dict. None,
+            or a dict without an array for any type fitted, fits one
+            free value per offset of every type. A type whose window
+            has a few tens of samples needs no basis; a long window is
+            better served by ``break_basis`` than by one free value per
+            offset or by the uniform knots of ``bspline_basis``. With
+            ``Shrink`` only None or a dict of None is available.
         min_events: A template value is fitted only if more than this
             many valid samples of the pooled recordings have an event at
             its offset; other offsets are left out of the result. With a
-            basis, an event type is fitted if any of its offsets passes.
+            basis (an array, or a dict with an array for any type
+            fitted), every event type, those with None included, is
+            fitted if any of its offsets passes.
             Not used with ``Shrink``, which returns every offset of
             every event type for every recording.
         weights: Optional weight per event, a Series of finite numbers
@@ -747,6 +754,8 @@ def build_templates(
     """
     pooling = _pooling_value(pooling)
     progress = _checked_progress(progress)
+    if isinstance(basis, Mapping) and all(b is None for b in basis.values()):
+        basis = None
     data_s, events_s, weights_s = _for_solvers(data, events, fs, weights)
     window = _window_value(window)
     event_types = _window_types(window, events_s, event_types)
