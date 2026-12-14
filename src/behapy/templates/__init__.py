@@ -125,8 +125,14 @@ class Shrink:
             group to all recordings). Each value is one number, or one
             number per event type in the order of ``event_types``
             (sorted, when that is None). One number alone is used for
-            every edge. 0 is no pooling at that edge, ``inf`` full
-            pooling.
+            every edge and every event type. With events nested in
+            longer events, such as rewards during a long cue, one
+            penalty for both types can move differences between the
+            recordings in the template of the long event into the
+            template of the short one, where the long event is pooled
+            more than its recordings warrant; ``"cv"``, which chooses a
+            penalty per event type, and one number per event type avoid
+            it. 0 is no pooling at that edge, ``inf`` full pooling.
         block_s: The length in seconds of the time blocks of the
             cross-validation, counted from the first sample of each
             recording. The statistics are accumulated per block also
@@ -934,7 +940,15 @@ def fit_event_scales(
         non_negative: If True (the default), every scale is zero or
             above, and a scale of 0 is one held at that bound. If False,
             the scales are the unconstrained least-squares solution,
-            negative ones included, as in earlier versions.
+            negative ones included, as in earlier versions. When the
+            response to a single event is small against the noise,
+            holding the scales at zero or above raises their mean,
+            because the negative half of the noise is cut off: on
+            simulated rewards of 0.66% dF/F in noise of about 1% dF/F,
+            24% of the scales were at zero and the mean of the scales
+            was 1.22 times the true mean, against 1.01 with False.
+            Where the mean scale of a condition is the result, False is
+            the unbiased choice.
         progress: None, or a function called as ``progress(done, total,
             recording)`` after each recording: ``done`` recordings of
             ``total``, and ``recording`` the tuple of the values of its
@@ -1045,7 +1059,10 @@ def two_level_fit(
             scale of every event. If False, only the templates are
             fitted.
         non_negative: As in ``fit_event_scales``: if True (the
-            default), every scale is zero or above. Not used when
+            default), every scale is zero or above, which raises the
+            mean of the scales when single responses are small against
+            the noise; where the mean scale of a condition is the
+            result, False is the unbiased choice. Not used when
             ``per_event`` is False.
         progress: As in ``build_templates``, passed to both calls, so
             that ``done`` counts the recordings again for level 2.
