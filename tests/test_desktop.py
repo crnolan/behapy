@@ -1646,7 +1646,7 @@ def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
     w = analysis(tmp_path)
     form = w.template_form
     form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
-    form.basis.setCurrentIndex(1)
+    form.intercept.setChecked(False)
     form.min_events.setValue(1)
     job = _run(w, "templates")
     assert job.state is JobState.FAILED

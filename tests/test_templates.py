@@ -949,11 +949,13 @@ class ShrinkTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"levels \['animal'\] are not recording index levels"):
                 self._shrink(levels, 1.0)
 
-    def test_needs_the_intercept_and_no_basis(self):
+    def test_needs_the_intercept(self):
         with self.assertRaises(NotImplementedError):
             self._shrink(("subject",), (30.0, 100.0), intercept=False)
-        with self.assertRaises(NotImplementedError):
-            self._shrink(("subject",), (30.0, 100.0), basis=templates.bspline_basis(OFFSETS, 12))
+        # a basis is taken (see tests/test_shrink_basis.py): a template
+        # over every offset of the window
+        smooth = self._shrink(("subject",), (30.0, 100.0), basis=templates.bspline_basis(OFFSETS, 12))
+        self.assertTrue(smooth.index.equals(self.base.index))
         # min_events is not used: no offset is left out
         few = self._shrink(("subject",), (30.0, 100.0), min_events=len(self.events))
         pd.testing.assert_series_equal(few, self.base, check_exact=True)
@@ -1900,9 +1902,14 @@ class BasisNoneTests(unittest.TestCase):
                     got = self._fit(window, pooling, basis, **kwargs)
                     pd.testing.assert_series_equal(got.templates, want.templates, check_exact=True)
                     pd.testing.assert_series_equal(got.intercepts, want.intercepts, check_exact=True)
-        # a type given an array is still not available with Shrink
-        with self.assertRaises(NotImplementedError):
-            self._fit(WINDOWS, Shrink(penalty=30.0), {"a": templates.bspline_basis(self.offsets["a"], 12)})
+        # with Shrink, None is the identity as well
+        a = templates.bspline_basis(self.offsets["a"], 12)
+        shrink = Shrink(levels=("subject",), penalty=(30.0, 100.0))
+        want = self._fit(WINDOWS, shrink, {"a": a, "b": np.eye(30)})
+        for basis in ({"a": a, "b": None}, {"a": a}):
+            got = self._fit(WINDOWS, shrink, basis)
+            self.assertTrue(got.templates.index.equals(want.templates.index))
+            np.testing.assert_allclose(got.templates.to_numpy(), want.templates.to_numpy(), rtol=1e-8, atol=1e-12)
 
     def test_one_array_for_every_type_is_unchanged(self):
         basis = templates.bspline_basis(OFFSETS, 12)

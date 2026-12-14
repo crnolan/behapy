@@ -350,6 +350,7 @@ preprocess again under a new derivative name.
   towards which those of the recordings are shrunk: those of the groups
   of each grouping level, from the recording upwards, and then the
   template of all recordings.
+- `Shrink` takes a `basis`. Each array is replaced by an orthonormal basis of the same span (the Q of its QR), so that the penalty weighs the squared difference of the templates over their samples and stays in units of events, as without a basis; the templates do not depend on which basis of a span is given, and an array that does not have full column rank is refused. The templates and `group_templates` have a value at every offset of each type's window, as without a basis. A basis makes cross-validated shrinkage of a long event practical: on a simulated cohort of 24 recordings (1.1 million samples) with a two-minute event on 32 functions, `penalty="cv"` took under 10 s and under 50 MB, against an estimated 2.7 hours and 12 GB with one free value per offset.
 - `fit_event_scales` takes `fs` and returns one table with a row per
   event and `event_id` in the index, where `fit_templates` returned the
   scales and the intercepts as two Series. `two_level_fit` fits the
