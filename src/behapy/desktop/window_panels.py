@@ -871,7 +871,9 @@ class WindowPanels(QtWidgets.QWidget):
             if self.legend_entries:
                 lines = [f"<b>{self.curves_title}</b>"] if self.curves_title else []
                 for label, color, dashed in self.legend_entries:
-                    mark = "┅┅" if dashed else "━━"
+                    # a dashed line and a solid one; escaped, so that the source reads in
+                    # any code page
+                    mark = "\u2505\u2505" if dashed else "\u2501\u2501"
                     lines.append(f"<span style='color:{color}'>{mark}</span> {label}")
                 parts.append("<br>".join(lines))
         elif self.heat_note:
