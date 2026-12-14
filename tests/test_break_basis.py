@@ -49,6 +49,12 @@ def test_too_few_functions_for_the_breaks():
     assert break_basis(LONG, 10, BREAKS).shape == (LONG.size, 10)
 
 
+def test_a_break_given_twice_counts_once():
+    once = break_basis(LONG, 32, BREAKS)
+    np.testing.assert_array_equal(break_basis(LONG, 32, (BREAKS[1], 0.0, BREAKS[1], 0.0)), once)
+    assert np.linalg.matrix_rank(once) == 32
+
+
 def test_a_burst_at_the_onset():
     # zero before the onset, u * exp(1 - u) after it, with a peak of 1 at 5 samples
     u = LONG / 5

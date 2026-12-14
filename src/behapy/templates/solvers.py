@@ -285,7 +285,7 @@ def _break_knots(
         raise ValueError(f"multiplicity must be from 1 to degree + 1 = {degree + 1}, got {multiplicity}")
     if not lo < hi:
         raise ValueError("The window needs at least two distinct offsets")
-    breaks = sorted(float(b) for b in breaks if lo < b < hi)
+    breaks = sorted({float(b) for b in breaks if lo < b < hi})
     edges = [lo] + breaks + [hi]
     lengths = np.diff(edges)
     after = [i > 0 for i in range(len(lengths))]
@@ -366,8 +366,7 @@ def break_basis(
     a sustained level and a fall at the offset, 24 to 32 functions with breaks at the onset
     and the offset recovered the burst (16 functions recovered three quarters of it), and more
     functions only added variance. A window of a few tens of samples needs no basis: one free
-    value per offset (the identity, ``np.eye(len(offsets))``, in a ``basis`` dict) fits it, and
-    a basis with as many functions as samples gives the same fit.
+    value per offset (the identity, ``np.eye(len(offsets))``, in a ``basis`` dict) fits it.
 
     Limits: the break at the offset needs the duration of the event, so events whose duration
     varies from one to the next are not covered (their offset is not at a fixed place in the
@@ -382,8 +381,10 @@ def break_basis(
         breaks: The breaks in samples relative to the onset, not necessarily whole numbers:
             ``(0.0,)`` for the onset, ``(0.0, duration * fs)`` for an event of a fixed
             ``duration`` in seconds. A break that is not strictly between the smallest and the
-            largest offset is ignored.
-        first: The knot spacing at a break, in samples.
+            largest offset is ignored, and a break given more than once counts once.
+        first: The knot spacing at a break, in samples; about one sample or more, since with
+            a smaller spacing the narrowest functions fall between samples and the basis can
+            lose rank.
         ratio: The growth of the knot spacing from one interval to the next after a break, at
             least; above 1.
         degree: The degree of the splines.
