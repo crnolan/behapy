@@ -56,7 +56,18 @@ from behapy.workbench import (
     recipe_to_dict,
 )
 from behapy.workbench import panels, summaries
-from behapy.workbench.recipes import MARGIN, widened
+from behapy.workbench.recipes import (
+    BASIS_FUNCTIONS,
+    FREE_OFFSETS,
+    MARGIN,
+    basis_matrix,
+    basis_peaks,
+    basis_size,
+    basis_spec,
+    default_basis,
+    fixed_durations,
+    widened,
+)
 from behapy.workbench import session as session_module
 
 SRC = Path(behapy.__file__).parent
@@ -767,6 +778,18 @@ RECIPES = {
         "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)},
         pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0), events=EVENTS,
     ),
+    # a basis per type: break_basis with a break at the onset and one a
+    # second later, B-splines, and free values for the type not named
+    "templates_bases": TemplateRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5), "NOREWmag": (0.0, 1.0)},
+        pooling="all", min_events=1, events=EVENTS,
+        basis={"REWmag": ("break", 12, {"breaks": (0.0, 1.0)}), "pel": ("bspline", 6)},
+    ),
+    "shrink_bases": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0),
+        basis={"REWmag": ("break", 10, {"first": 2.0})}, event_types=["REWmag", "pel"],
+        events=EVENTS,
+    ),
     "events_kept": KEPT,
     "erts_kept": ErtRecipe("sig", (-1.0, 2.0), events=KEPT),
     "erts_cut": ErtRecipe("sig", (-1.0, 2.0), events=CUT),
@@ -909,6 +932,109 @@ class RecipeTests(unittest.TestCase):
         offsets = fit.fit.templates.index.to_frame(index=False).groupby("event_id")["offset"]
         self.assertEqual(offsets.min().to_dict(), {"NOREWmag": 0.0, "REWmag": -1.0, "pel": -0.5})
         self.assertEqual(offsets.nunique().to_dict(), {"NOREWmag": 10, "REWmag": 30, "pel": 20})
+
+    def test_a_basis_per_event_type(self):
+        from behapy.templates import break_basis, bspline_basis, two_level_fit
+
+        events = EVENTS.run(self.pre)
+        data = self.pre.dff("sig")
+        windows = {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5), "NOREWmag": (0.0, 1.0)}
+        recipe = RECIPES["templates_bases"]
+        # the breaks in seconds, put in samples at the rate of the signal
+        bases = {
+            "REWmag": break_basis(np.arange(-10, 20), 12, np.array((0.0, 1.0)) * FS),
+            "pel": bspline_basis(np.arange(-5, 15), 6),
+        }
+        for name, array in recipe.basis_array(FS).items():
+            np.testing.assert_array_equal(array, bases[name])
+        self.assertEqual(recipe.basis_of("NOREWmag"), None)
+        self.assertEqual(recipe.basis_of("pel"), ("bspline", 6))
+        fit = recipe.run(self.pre)
+        expected = two_level_fit(
+            data, events, windows, fs=FS, pooling="all", min_events=1,
+            basis={**bases, "NOREWmag": None},
+        )
+        for name, table in recipe.tables(fit).items():
+            pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+        offsets = fit.fit.templates.index.to_frame(index=False).groupby("event_id")["offset"]
+        self.assertEqual(offsets.nunique().to_dict(), {"NOREWmag": 10, "REWmag": 30, "pel": 20})
+        # one window for every type, a basis for one of them, with Shrink
+        recipe = RECIPES["shrink_bases"]
+        fit = recipe.run(self.pre)
+        expected = two_level_fit(
+            data, events, (-1.0, 2.0), fs=FS, event_types=["REWmag", "pel"],
+            pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0),
+            basis={"REWmag": break_basis(np.arange(-10, 20), 10, first=2.0)},
+        )
+        for name, table in recipe.tables(fit).items():
+            pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+        # the same basis for every type, as a pair and in a dict
+        one = TemplateRecipe("sig", windows, basis=("break", 12, {"breaks": (0.0, 1.0)}),
+                             events=EVENTS)
+        arrays = one.basis_array(FS)
+        self.assertEqual(set(arrays), set(windows))
+        np.testing.assert_array_equal(arrays["REWmag"], bases["REWmag"])
+        self.assertIn("break_basis(np.arange(*np.round(np.array(window) * fs).astype(int)), 12, "
+                      "breaks=np.array((0.0, 1.0)) * fs)", one.to_script(self.pre))
+
+    def test_the_bases_of_a_recipe(self):
+        from behapy.templates import bspline_basis
+
+        # made canonical: keywords at their defaults left out, the breaks
+        # as a tuple of seconds, None left out of a dict
+        self.assertEqual(basis_spec(None), None)
+        self.assertEqual(basis_spec(["bspline", 8.0, {"degree": 3}]), ("bspline", 8))
+        self.assertEqual(basis_spec(("break", 32, {"breaks": [0]})), ("break", 32))
+        self.assertEqual(basis_spec(("break", 32, {"breaks": 120, "ratio": 2})),
+                         ("break", 32, {"breaks": (120.0,), "ratio": 2.0}))
+        recipe = TemplateRecipe("sig", (-1.0, 2.0), basis={"a": ("break", 16, {}), "b": None})
+        self.assertEqual(recipe.basis, {"a": ("break", 16)})
+        self.assertEqual(TemplateRecipe("sig", (-1.0, 2.0), basis={"b": None}).basis, None)
+        self.assertEqual(recipe_from_dict(recipe_to_dict(recipe)), recipe)
+        for bad in (("splines", 4), ("break", 0), ("bspline", 2.5), "bspline", ("break",),
+                    ("break", 8, {"knots": 3}), ("bspline", 8, {"degree": 2.5}), ("break", 8, [1.0])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TemplateRecipe("sig", (-1.0, 2.0), basis=bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TemplateRecipe("sig", (-1.0, 2.0), basis={"a": bad})
+        with self.assertRaisesRegex(ValueError, r"types without a window: \['b'\]"):
+            TemplateRecipe("sig", {"a": (-1.0, 2.0)}, basis={"b": ("bspline", 4)})
+        # what a basis gives a window: the array, the number of values and
+        # where its functions are largest
+        offsets = np.arange(-10, 20)
+        np.testing.assert_array_equal(basis_matrix(("bspline", 6), (-1.0, 2.0), FS),
+                                      bspline_basis(offsets, 6))
+        self.assertIsNone(basis_matrix(None, (-1.0, 2.0), FS))
+        self.assertEqual(basis_size(None, (-1.0, 2.0), FS), 30)
+        self.assertEqual(basis_size(("break", 12), (-1.0, 2.0), FS), 12)
+        self.assertIsNone(basis_peaks(None, (-1.0, 2.0), FS))
+        peaks = basis_peaks(("break", 12, {"breaks": (0.0, 1.0)}), (-1.0, 2.0), FS)
+        self.assertEqual(len(peaks), 12)
+        self.assertEqual((peaks[0], peaks[-1]), (-1.0, 1.9))
+        # dense just after the breaks
+        self.assertGreater(np.sum((peaks >= 0.0) & (peaks < 0.5)), np.sum((peaks >= -1.0) & (peaks < -0.5)))
+        # the guidance: free values for a short window, break_basis on a
+        # long one, with a break at the end of events of a fixed duration
+        fs = 15.9
+        self.assertIsNone(default_basis((-1.0, 2.0), fs))
+        self.assertIsNone(default_basis((0.0, FREE_OFFSETS / fs), fs))
+        self.assertEqual(default_basis((-4.0, 132.0), fs), ("break", BASIS_FUNCTIONS))
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 120.0),
+                         ("break", BASIS_FUNCTIONS, {"breaks": (0.0, 120.0)}))
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 140.0), ("break", BASIS_FUNCTIONS))
+        # an end close to the onset, where the knots are dense already
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 0.5), ("break", BASIS_FUNCTIONS))
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 16 / fs),
+                         ("break", BASIS_FUNCTIONS, {"breaks": (0.0, 16 / fs)}))
+        # the duration of the types whose events all last as long
+        events = _simulated_events()
+        ids = events.index.get_level_values("event_id")
+        events = events.assign(duration=np.where(ids == "press", 0.5, 0.0))
+        self.assertEqual(fixed_durations(events, 10.0), {"press": 0.5, "reward": None})
+        varied = events.assign(duration=np.where(ids == "press", np.linspace(0.5, 0.6, len(ids)), 0.0))
+        self.assertEqual(fixed_durations(varied, 10.0)["press"], None)
+        self.assertAlmostEqual(fixed_durations(varied, 1.0)["press"], 0.55, delta=0.06)
+        self.assertEqual(fixed_durations(events.iloc[:0], 10.0), {})
 
     def test_the_scripts_give_the_tables_to_the_last_bit(self):
         with tempfile.TemporaryDirectory() as folder:

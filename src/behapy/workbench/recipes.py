@@ -42,6 +42,7 @@ that JSON holds, and back: the form in which an analysis keeps it.
 
 from __future__ import annotations
 
+import inspect
 import math
 import numbers
 from dataclasses import dataclass, field, fields, replace
@@ -66,6 +67,7 @@ from behapy.templates import (
     Group,
     Shrink,
     TwoLevelFit,
+    break_basis,
     bspline_basis,
     raised_cosine_basis,
     two_level_fit,
@@ -73,6 +75,9 @@ from behapy.templates import (
 
 __all__ = [
     "BASES",
+    "BASIS_FUNCTIONS",
+    "BASIS_SECONDS",
+    "FREE_OFFSETS",
     "MARGIN",
     "CombineTypes",
     "EventEnds",
@@ -85,6 +90,12 @@ __all__ = [
     "Relabel",
     "SelectTypes",
     "TemplateRecipe",
+    "basis_matrix",
+    "basis_peaks",
+    "basis_size",
+    "basis_spec",
+    "default_basis",
+    "fixed_durations",
     "recipe_from_dict",
     "recipe_to_dict",
     "widened",
@@ -94,7 +105,18 @@ __all__ = [
 # Derivative of the same names
 QUANTITIES = ("dff", "z")
 # The bases of a template, by name: the functions of behapy.templates
-BASES = {"bspline": bspline_basis, "raised_cosine": raised_cosine_basis}
+BASES = {"bspline": bspline_basis, "raised_cosine": raised_cosine_basis, "break": break_basis}
+# The keywords of a basis that a recipe gives in seconds, by basis: the
+# function takes them in samples
+BASIS_SECONDS = {"break": ("breaks",)}
+# The guidance of break_basis, as default_basis follows it: a window of up
+# to this many samples needs no basis, and a longer one is fitted on
+# break_basis with this many functions
+FREE_OFFSETS = 128
+BASIS_FUNCTIONS = 32
+# The fewest samples from the onset to the end of an event for a break
+# at its end: closer, the knots after the onset are dense there already
+_END_BREAK = 16
 # The margin of the traces cut wider than their windows: a share of the
 # length of a window each side, and at least this many seconds
 MARGIN = (0.25, 2.0)
@@ -1074,6 +1096,163 @@ class ErtRecipe(_Script):
         return erts.loc[keep]
 
 
+# ----------------------------------------------------------------------
+# The bases of the templates
+
+
+def _basis_keywords(function) -> dict:
+    """The keywords of a basis function past the offsets and the number of
+    functions, with their defaults."""
+    parameters = list(inspect.signature(function).parameters.values())[2:]
+    return {p.name: p.default for p in parameters if p.default is not inspect.Parameter.empty}
+
+
+def basis_spec(value, what: str = "The basis"):
+    """A basis of a template as a recipe holds it.
+
+    None is one free value per offset. ``(name, n_basis)`` is the
+    function of ``BASES`` of that name with ``n_basis`` functions, and
+    ``(name, n_basis, keywords)`` passes it more keywords: for
+    ``"break"``, ``breaks`` in seconds from the onset (put in samples at
+    the rate of the signal), and ``first``, ``ratio``, ``degree`` and
+    ``multiplicity`` as ``break_basis`` takes them (``first`` in
+    samples); for ``"bspline"``, ``degree``. A keyword at its default is
+    left out, and so are the keywords when none is left.
+
+    Raises:
+        ValueError: If the name is not one of ``BASES``, the number of
+            functions is not a whole number above 0, or a keyword is not
+            one that the function takes.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, (tuple, list)) or len(value) not in (2, 3):
+        raise ValueError(
+            f"{what} must be None, (name, n_basis) or (name, n_basis, keywords), not {value!r}."
+        )
+    name, n_basis = value[0], value[1]
+    if name not in BASES:
+        raise ValueError(f"{what} must be one of {list(BASES)}, not {name!r}.")
+    if isinstance(n_basis, bool) or not isinstance(n_basis, numbers.Real) or n_basis != int(n_basis) \
+            or n_basis < 1:
+        raise ValueError(f"{what} needs a whole number of functions above 0, not {n_basis!r}.")
+    given = value[2] if len(value) == 3 else {}
+    if not isinstance(given, dict):
+        raise ValueError(f"{what} takes its keywords in a dict, not {given!r}.")
+    defaults = _basis_keywords(BASES[name])
+    keywords = {}
+    for key, v in given.items():
+        if key not in defaults:
+            raise ValueError(
+                f"{what}: {BASES[name].__name__} takes {list(defaults)}, not {key!r}."
+            )
+        if key in BASIS_SECONDS.get(name, ()):
+            v = tuple(_number(b, f"{what}: {key}") for b in ((v,) if isinstance(v, numbers.Real) else v))
+        elif isinstance(defaults[key], int):
+            if isinstance(v, bool) or not isinstance(v, numbers.Real) or v != int(v):
+                raise ValueError(f"{what}: {key} must be a whole number, not {v!r}.")
+            v = int(v)
+        else:
+            v = _number(v, f"{what}: {key}")
+        if v != defaults[key]:
+            keywords[key] = v
+    return (name, int(n_basis), keywords) if keywords else (name, int(n_basis))
+
+
+def _offsets(window, fs: float) -> np.ndarray:
+    """The sample offsets of a window in seconds, as the fits take them."""
+    return np.arange(*np.round(np.array(window) * fs).astype(int))
+
+
+def _basis_arguments(spec, fs: float) -> dict:
+    """The keywords of a basis, those in seconds put in samples."""
+    name = spec[0]
+    keywords = dict(spec[2]) if len(spec) == 3 else {}
+    for key in BASIS_SECONDS.get(name, ()):
+        if key in keywords:
+            keywords[key] = np.array(keywords[key]) * fs
+    return keywords
+
+
+def basis_matrix(spec, window, fs: float):
+    """A basis of a recipe (see ``basis_spec``) at the sample offsets of a
+    window, as ``TemplateRecipe`` gives it to the fit: an array with a
+    row per offset and a column per function, or None for one free value
+    per offset.
+
+    Args:
+        spec: The basis.
+        window: ``(start, end)`` in seconds.
+        fs: The sampling rate of the signal.
+    """
+    spec = basis_spec(spec)
+    if spec is None:
+        return None
+    return BASES[spec[0]](_offsets(window, fs), spec[1], **_basis_arguments(spec, fs))
+
+
+def basis_size(spec, window, fs: float) -> int:
+    """The number of values of a template that a fit gives a type: the
+    number of functions of its basis, or of the offsets of its window
+    without one."""
+    spec = basis_spec(spec)
+    return len(_offsets(window, fs)) if spec is None else spec[1]
+
+
+def basis_peaks(spec, window, fs: float):
+    """Where each function of a basis is largest, in seconds from the
+    onset: where the basis puts its resolution. None without a basis."""
+    matrix = basis_matrix(spec, window, fs)
+    if matrix is None:
+        return None
+    return _offsets(window, fs)[np.argmax(matrix, axis=0)] / fs
+
+
+def fixed_durations(events: pd.DataFrame, fs: float) -> dict:
+    """The duration of each event type whose events all last as long, to
+    within half a sample, and more than half a sample: the duration in
+    seconds by type, the median of those of its events, or None."""
+    if "duration" not in events.columns or len(events) == 0:
+        return {}
+    durations = pd.Series(events["duration"].to_numpy(dtype=float),
+                          index=events.index.get_level_values("event_id"))
+    found = {}
+    for name, of in durations.groupby(level=0):
+        values = of.dropna().to_numpy()
+        median = float(np.median(values)) if len(values) else 0.0
+        same = len(values) == len(of) and np.all(np.abs(values - median) <= 0.5 / fs)
+        found[str(name)] = median if same and median > 0.5 / fs else None
+    return found
+
+
+def default_basis(window, fs: float, duration=None):
+    """The basis that the guidance of ``break_basis`` gives a window: one
+    free value per offset for a window of up to ``FREE_OFFSETS`` samples,
+    else ``break_basis`` with ``BASIS_FUNCTIONS`` functions, with a break
+    at the onset and, for events of a fixed ``duration`` in seconds that
+    end inside the window and 16 samples or more after their onset, one
+    at their end."""
+    offsets = _offsets(window, fs)
+    if len(offsets) <= FREE_OFFSETS:
+        return None
+    breaks = (0.0,)
+    if duration is not None and _END_BREAK <= duration * fs < offsets[-1]:
+        breaks = (0.0, float(duration))
+    return basis_spec(("break", BASIS_FUNCTIONS, {"breaks": breaks}))
+
+
+def _basis_call(spec, offsets: str) -> str:
+    """Python code for a basis at the offsets of the code ``offsets``."""
+    name, n_basis = spec[0], spec[1]
+    arguments = [offsets, _literal(n_basis)]
+    for key, value in (spec[2] if len(spec) == 3 else {}).items():
+        if key in BASIS_SECONDS.get(name, ()):
+            arguments.append(f"{key}=np.array({_literal(value)}) * fs")
+        else:
+            arguments.append(f"{key}={_literal(value)}")
+    return f"{BASES[name].__name__}({', '.join(arguments)})"
+
+
 @dataclass(frozen=True)
 class TemplateRecipe(_Script):
     """Templates and event scales of one signal: ``behapy.templates.two_level_fit``.
@@ -1087,13 +1266,19 @@ class TemplateRecipe(_Script):
         pooling: ``"all"``, ``"recording"``, a ``Group`` or a ``Shrink``,
             as in ``build_templates``.
         intercept: As in ``build_templates``.
-        basis: None for one free value per offset, or ``(name,
-            n_basis)``: the basis function of ``BASES`` (``"bspline"``
-            or ``"raised_cosine"``) with ``n_basis`` functions, evaluated
-            at the sample offsets of the window,
-            ``np.arange(*np.round(np.array(window) * fs).astype(int))``;
-            with a window per event type, at those of the window of each
-            type.
+        basis: None for one free value per offset; ``(name, n_basis)``
+            or ``(name, n_basis, keywords)``, a basis of ``BASES``
+            (``"bspline"``, ``"raised_cosine"`` or ``"break"``) as
+            ``basis_spec`` takes it, for every event type; or a dict of
+            such a basis, or None, by event type, a type that it does
+            not name having None. Each basis is evaluated at the sample
+            offsets of the window of its type,
+            ``np.arange(*np.round(np.array(window) * fs).astype(int))``.
+            A type whose window has a few tens of samples needs no
+            basis, and a long event is best fitted on ``"break"``, with
+            breaks at its onset and, if it lasts a fixed time, its end
+            (``default_basis``). A dict without a basis for any type is
+            None.
         min_events: As in ``build_templates``.
         event_types: As in ``build_templates``; None for all.
         per_event: As in ``two_level_fit``: whether the scale of every
@@ -1125,15 +1310,23 @@ class TemplateRecipe(_Script):
             raise ValueError(
                 f"pooling must be 'all', 'recording', a Group or a Shrink, not {self.pooling!r}."
             )
+        window = _window(self.window, "window")
         basis = self.basis
-        if basis is not None:
-            name, n_basis = basis
-            if name not in BASES:
-                raise ValueError(f"The basis must be one of {list(BASES)}, not {name!r}.")
-            basis = (name, int(n_basis))
+        if isinstance(basis, dict):
+            basis = {
+                str(k): spec for k, v in basis.items()
+                if (spec := basis_spec(v, f"The basis of {k!r}")) is not None
+            }
+            if isinstance(window, dict):
+                missing = sorted(set(basis) - set(window))
+                if missing:
+                    raise ValueError(f"The basis names types without a window: {missing}.")
+            basis = basis or None
+        else:
+            basis = basis_spec(basis)
         _set(
             self,
-            window=_window(self.window, "window"),
+            window=window,
             basis=basis,
             intercept=bool(self.intercept),
             per_event=bool(self.per_event),
@@ -1146,19 +1339,34 @@ class TemplateRecipe(_Script):
     def title(self) -> str:
         return f"Templates and event scales of the {self.quantity} of {self.signal!r}"
 
+    def window_of(self, event_type: str) -> tuple | None:
+        """The window of an event type: that of every type, or its own in
+        a dict of windows, where a type without one has None."""
+        if isinstance(self.window, dict):
+            return self.window.get(event_type)
+        return self.window
+
+    def basis_of(self, event_type: str):
+        """The basis of an event type, as ``basis_spec`` gives it, or None
+        for one free value per offset."""
+        if isinstance(self.basis, dict):
+            return self.basis.get(event_type)
+        return self.basis
+
     def basis_array(self, fs: float):
         """The basis at the sample offsets of the window, or None; with a
-        window per event type, a dict of the basis of each type."""
+        window per event type, or a basis per type, a dict of the basis
+        of each type (``basis_matrix``)."""
         if self.basis is None:
             return None
-        name, n_basis = self.basis
-
-        def at(window):
-            return BASES[name](np.arange(*np.round(np.array(window) * fs).astype(int)), n_basis)
-
+        if isinstance(self.basis, dict):
+            return {
+                event: basis_matrix(spec, self.window_of(event), fs)
+                for event, spec in self.basis.items()
+            }
         if isinstance(self.window, dict):
-            return {event: at(window) for event, window in self.window.items()}
-        return at(self.window)
+            return {event: basis_matrix(self.basis, window, fs) for event, window in self.window.items()}
+        return basis_matrix(self.basis, self.window, fs)
 
     def run(self, derivative: Derivative, *, progress=None) -> TwoLevelFit:
         """The fit, as ``two_level_fit`` returns it.
@@ -1206,8 +1414,8 @@ class TemplateRecipe(_Script):
         names = {"two_level_fit"}
         if isinstance(self.pooling, (Group, Shrink)):
             names.add(type(self.pooling).__name__)
-        if self.basis is not None:
-            names.add(BASES[self.basis[0]].__name__)
+        specs = self.basis.values() if isinstance(self.basis, dict) else [self.basis]
+        names.update(BASES[spec[0]].__name__ for spec in specs if spec is not None)
         imports = {"behapy.templates": names}
         for module, more in self.events._imports().items():
             imports.setdefault(module, set()).update(more)
@@ -1221,23 +1429,35 @@ class TemplateRecipe(_Script):
             "",
         ]
         basis = "None"
-        if self.basis is not None and isinstance(self.window, dict):
-            name, n_basis = self.basis
+        if isinstance(self.basis, dict):
+            lines += [
+                "# the basis of each event type at the sample offsets of its window; a",
+                "# type not named has one free value per offset",
+                "basis = {",
+            ]
+            for event, spec in self.basis.items():
+                offsets = (
+                    f"np.arange(*np.round(np.array({_literal(self.window_of(event))}) * fs)"
+                    ".astype(int))"
+                )
+                lines += [f"    {_literal(event)}: {_basis_call(spec, offsets)},"]
+            lines += ["}"]
+            basis = "basis"
+        elif self.basis is not None and isinstance(self.window, dict):
             lines += [
                 "# the basis at the sample offsets of the window of each event type",
                 "basis = {",
-                f"    event: {BASES[name].__name__}("
-                f"np.arange(*np.round(np.array(window) * fs).astype(int)), {n_basis})",
+                "    event: "
+                + _basis_call(self.basis, "np.arange(*np.round(np.array(window) * fs).astype(int))"),
                 f"    for event, window in {_literal(self.window)}.items()",
                 "}",
             ]
             basis = "basis"
         elif self.basis is not None:
-            name, n_basis = self.basis
             lines += [
                 "# the basis at the sample offsets of the window",
                 f"offsets = np.arange(*np.round(np.array({_literal(self.window)}) * fs).astype(int))",
-                f"basis = {BASES[name].__name__}(offsets, {n_basis})",
+                f"basis = {_basis_call(self.basis, 'offsets')}",
             ]
             basis = "basis"
         keywords = {
