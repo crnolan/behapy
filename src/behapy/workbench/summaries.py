@@ -496,13 +496,14 @@ def _span_ns(span, what: str) -> tuple:
     return int(round(start * 1e9)), int(round(end * 1e9))
 
 
-def _pairs(events: pd.DataFrame, start: int, end: int) -> tuple:
+def _pairs(events: pd.DataFrame, start: int, end: int, first_of=None) -> tuple:
     """The pairs of events of one recording in which the second starts
     from ``start`` to ``end`` nanoseconds after the first, the end
     excluded and the event itself left out: the positions in ``events``
     of the first and of the second, and the time from the first to the
     second in nanoseconds, in the order of the recordings, of the onsets
-    of the first and of the latencies."""
+    of the first and of the latencies. ``first_of``, a mask of the rows
+    of ``events``, takes the first of a pair among them only."""
     index = events.index
     empty = np.array([], dtype=np.int64)
     if len(index) == 0:
@@ -524,6 +525,8 @@ def _pairs(events: pd.DataFrame, start: int, end: int) -> tuple:
         lo = np.searchsorted(t, t + start, "left")
         hi = np.searchsorted(t, t + end, "left")
         counts = hi - lo
+        if first_of is not None:
+            counts = np.where(first_of[rows], counts, 0)
         total = int(counts.sum())
         if total == 0:
             continue
@@ -538,7 +541,7 @@ def _pairs(events: pd.DataFrame, start: int, end: int) -> tuple:
     return np.concatenate(first), np.concatenate(second), np.concatenate(latency)
 
 
-def relative_onsets(events: pd.DataFrame, span=(-5.0, 10.0)) -> pd.DataFrame:
+def relative_onsets(events: pd.DataFrame, span=(-5.0, 10.0), event_types=None) -> pd.DataFrame:
     """Where the other events of a recording fall around each event.
 
     For each event, the onsets of the other events of the same recording
@@ -553,6 +556,8 @@ def relative_onsets(events: pd.DataFrame, span=(-5.0, 10.0)) -> pd.DataFrame:
             for one recording), ``onset`` and ``event_id``.
         span: ``(start, end)`` in seconds from the onset of an event; the
             start is in the span and the end is not.
+        event_types: The types of the events whose spans are taken, the
+            others being found around them only; None for every type.
 
     Returns:
         Indexed by ``event``, the position in ``events`` of the event
@@ -569,8 +574,12 @@ def relative_onsets(events: pd.DataFrame, span=(-5.0, 10.0)) -> pd.DataFrame:
     """
     check_events(events)
     start, end = _span_ns(span, "The span")
-    first, second, latency = _pairs(events, start, end)
     ids = events.index.get_level_values("event_id")
+    first_of = None
+    if event_types is not None:
+        names = [event_types] if isinstance(event_types, str) else list(event_types)
+        first_of = np.asarray(ids.isin(names))
+    first, second, latency = _pairs(events, start, end, first_of)
     types = sorted(set(ids))
     codes = pd.Categorical(ids, categories=types).codes
     return pd.DataFrame(
@@ -619,22 +628,19 @@ def window_overlaps(events: pd.DataFrame, windows) -> pd.DataFrame:
     bounds = {name: _span_ns(w, f"The window of {name!r}") for name, w in windows.items()}
     codes = pd.Categorical(ids, categories=types).codes.astype(np.int64)
     n_types = len(types)
-    if bounds:
-        first, second, latency = _pairs(
-            events, min(a for a, _ in bounds.values()), max(b for _, b in bounds.values())
-        )
-    else:
-        first = second = latency = np.array([], dtype=np.int64)
     rows = []
     for name, (start, end) in bounds.items():
-        n = int((ids == name).sum())
+        of_type = np.asarray(ids == name)
+        n = int(of_type.sum())
         held = np.zeros(n_types, dtype=np.int64)
         total = np.zeros(n_types, dtype=np.int64)
-        if n and name in types:
-            inside = (codes[first] == types.index(name)) & (latency >= start) & (latency < end)
-            total = np.bincount(codes[second[inside]], minlength=n_types)
+        if n:
+            # the pairs of each type over its own window, so that a long
+            # window of one type does not make those of the others long
+            first, second, _ = _pairs(events, start, end, of_type)
+            total = np.bincount(codes[second], minlength=n_types)
             # each event counted once per other type
-            pairs = np.unique(first[inside] * n_types + codes[second[inside]])
+            pairs = np.unique(first * n_types + codes[second])
             held = np.bincount(pairs % n_types, minlength=n_types)
         for k, other in enumerate(types):
             rows.append((name, other, n, held[k] / n if n else np.nan, total[k] / n if n else np.nan))

@@ -1796,6 +1796,12 @@ class WindowSummariesTests(unittest.TestCase):
         rewards = found[found["event_id"] == "reward"]
         before = rewards[(rewards["other"] == "press") & (rewards["latency"] < 0)]
         self.assertEqual(before.index.nunique(), (ids == "reward").sum())
+        # the spans of the rewards only: the same rows as those of every
+        # type kept for the rewards
+        for types in ("reward", ["reward"]):
+            only = summaries.relative_onsets(events, span, event_types=types)
+            pd.testing.assert_frame_equal(only, rewards, check_exact=True)
+        self.assertEqual(len(summaries.relative_onsets(events, span, event_types=["other"])), 0)
 
     def test_the_share_of_windows_that_hold_another_type(self):
         events = _events_frame(self.ROWS)

@@ -21,32 +21,39 @@ from behapy.workbench.summaries import (
     ert_matrix,
     ert_recording_means,
     ert_summary,
+    ert_unit_means,
     group_template_tables,
+    only_recordings,
     template_panels,
     template_top,
 )
 
-from .theme import STALE_OPACITY, colors, error_style, restyle
+from .theme import PALETTE, STALE_OPACITY, colors, error_style, restyle, type_color
 from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
+from .window_panels import Curve, HeatRows, WindowPanels, sequence_colors
 
 __all__ = ["ErtView", "RecordingView", "TemplateView", "type_color"]
 
-# A palette that people with the common colour blindness tell apart
-# (Okabe and Ito), in the order the types are listed
-_PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00", "#000000")
+_PALETTE = PALETTE
 _GREY = (150, 150, 150, 110)
 _SHOWS = (
     "Mean ± spread per event type",
     "Traces of one type (heat map)",
     "Mean per recording",
     "Mean ± spread per group, of one type",
+    "Windows on the means, per type",
+    "Windows on the heat maps, per type",
 )
+# the choices of Show whose panels set the windows, and their modes
+_WINDOWS = {4: "means", 5: "heat maps"}
 _LEVELS = RecordingId.LEVELS
 # the unit of the means whose levels are all those of a recording but
 # the groups
 _RECORDING = "recording"
 _SPREADS = {"SEM": "sem", "SD": "sd"}
+# the group of no recording level: one curve, or the rows in their order
+_NO_GROUP = ""
 
 
 def _unit_word(unit, n: int = 2) -> str:
@@ -54,12 +61,6 @@ def _unit_word(unit, n: int = 2) -> str:
     one of them for ``n`` 1."""
     word = "event" if unit is None else unit
     return word if n == 1 else f"{word}s"
-
-
-def type_color(n: int) -> str:
-    """The colour of the n-th type of a list: black is white in dark mode."""
-    color = _PALETTE[n % len(_PALETTE)]
-    return colors().ink if color == "#000000" else color
 
 
 def _stale_label() -> QtWidgets.QLabel:
@@ -117,14 +118,31 @@ class ErtView(QtWidgets.QWidget):
     counted once (``ert_summary``, ``behapy.events.mean_erts``); its
     spread is the standard error or the standard deviation across them.
 
-    ``set_erts(erts, fs)`` shows the traces of ``extract_erts``, and
-    ``set_stale(text)`` greys them out with the reason when they are out
-    of date.
+    Two more choices show the windows of the event types on a panel per
+    type (``WindowPanels``), where they are set: "Windows on the means",
+    a curve per group of the level chosen, each the mean over the unit
+    chosen, with the mean of every group dashed; and "Windows on the
+    heat maps", a row per unit (per event, per recording, or per subject
+    in each group, say), sorted by the groups with a line between them.
+    "Only" keeps the recordings of some values of their levels in these
+    panels, which changes nothing of the runs.
+
+    ``set_erts(erts, fs, wide=...)`` shows the traces of
+    ``extract_erts``: the panels show those cut wider than the windows
+    when they are given. ``set_stale(text)`` greys them out with the
+    reason when they are out of date.
+
+    Signals:
+        recording_changed: The windows that the trace of a recording
+            should show changed (``recording_windows``).
     """
+
+    recording_changed = QtCore.Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.erts = None
+        self.wide = None
         self.fs = None
         self.summary = None
         self.mean_curves: dict = {}
@@ -134,6 +152,11 @@ class ErtView(QtWidgets.QWidget):
         # with more than one value
         self._summaries: dict = {}
         self._varied: list = []
+        # the summaries of the panels, by (unit, by, only), and whether
+        # their units and groups were chosen for them
+        self._window_summaries: dict = {}
+        self._window_defaults = False
+        self._in_windows = False
         self.show = QtWidgets.QComboBox()
         self.show.addItems(_SHOWS)
         self.show.currentIndexChanged.connect(self._shown)
@@ -161,6 +184,21 @@ class ErtView(QtWidgets.QWidget):
         )
         self.spread.currentIndexChanged.connect(lambda _: self._draw_means())
         self.spread.currentIndexChanged.connect(lambda _: self._draw_groups())
+        self.spread.currentIndexChanged.connect(lambda _: self._draw_windows())
+        self.group_by.currentIndexChanged.connect(lambda _: self._draw_windows())
+        # the recordings of the panels: the values kept of each level
+        self.only = QtWidgets.QToolButton()
+        self.only.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.only.setToolTip(
+            "The recordings whose traces and events the panels show, by the values of their "
+            "levels; the runs take every recording"
+        )
+        self.only_menu = QtWidgets.QMenu(self.only)
+        self.only.setMenu(self.only_menu)
+        self.only_actions: dict = {}
+        self.only.setText("every recording")
+        self.panels = WindowPanels()
+        self.panels.recording_changed.connect(self.recording_changed.emit)
         self.types = QtWidgets.QListWidget()
         self.types.setToolTip("The event types whose mean is drawn")
         self.types.setMaximumWidth(220)
@@ -188,20 +226,27 @@ class ErtView(QtWidgets.QWidget):
         self.group_plot = _plot_widget("Mean")
         self.group_plot.getPlotItem().addLegend(brush=colors().legend)
         self.stack = QtWidgets.QStackedWidget()
-        for widget in (self.mean_plot, self.heatmap, self.recording_plot, self.group_plot):
+        for widget in (self.mean_plot, self.heatmap, self.recording_plot, self.group_plot, self.panels):
             self.stack.addWidget(widget)
 
+        self.type_label = QtWidgets.QLabel("Type")
+        self.unit_label = QtWidgets.QLabel("Mean over")
+        self.group_label = QtWidgets.QLabel("Groups by")
+        self.band_label = QtWidgets.QLabel("Band")
+        self.only_label = QtWidgets.QLabel("Only")
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Show"))
         row.addWidget(self.show, 1)
-        row.addWidget(QtWidgets.QLabel("Type"))
+        row.addWidget(self.type_label)
         row.addWidget(self.event_type, 1)
         means = QtWidgets.QHBoxLayout()
-        means.addWidget(QtWidgets.QLabel("Mean over"))
+        means.addWidget(self.unit_label)
         means.addWidget(self.unit, 1)
-        means.addWidget(QtWidgets.QLabel("Groups by"))
+        means.addWidget(self.group_label)
         means.addWidget(self.group_by, 1)
-        means.addWidget(QtWidgets.QLabel("Band"))
+        means.addWidget(self.only_label)
+        means.addWidget(self.only)
+        means.addWidget(self.band_label)
         means.addWidget(self.spread)
         body = QtWidgets.QHBoxLayout()
         body.addWidget(self.types)
@@ -225,25 +270,90 @@ class ErtView(QtWidgets.QWidget):
             self.group_plot.getPlotItem(),
         )
         _show_stale(self.stale, plots, self.stale_text)
+        self.panels.set_stale(bool(self.stale_text))
+
+    def windows_mode(self) -> str | None:
+        """The mode of the panels shown ("means" or "heat maps"), or None
+        when the windows are not shown."""
+        return _WINDOWS.get(self.show.currentIndex())
+
+    def show_windows(self) -> None:
+        """Show the windows on the panels, on the means unless they are
+        shown already."""
+        if self.windows_mode() is None:
+            self.show.setCurrentIndex(4)
+
+    def set_checks(self, checks) -> None:
+        """The types of the panels and their windows: the ``TypeChecks``
+        of the traces."""
+        self.panels.set_checks(checks)
+
+    def recording_windows(self) -> dict | None:
+        """The windows that the trace of a recording shows: those of the
+        panels while they are shown with "Show on the recording"
+        checked; None otherwise."""
+        if self.windows_mode() is not None and self.panels.on_recording.isChecked():
+            return self.panels.windows_shown()
+        return None
 
     def _shown(self, *_) -> None:
         index = self.show.currentIndex()
-        self.stack.setCurrentIndex(index)
+        mode = _WINDOWS.get(index)
+        self.stack.setCurrentIndex(min(index, 4))
         self.types.setVisible(index == 0)
+        self.type_label.setVisible(mode is None)
+        self.event_type.setVisible(mode is None)
         self.event_type.setEnabled(index != 0)
-        self.unit.setEnabled(index in (0, 3))
-        self.spread.setEnabled(index in (0, 3))
-        self.group_by.setEnabled(index == 3)
+        self.unit_label.setText("Rows" if mode == "heat maps" else "Mean over")
+        self.group_label.setText(
+            {"means": "Curves per", "heat maps": "Sorted by"}.get(mode, "Groups by")
+        )
+        self.unit.setEnabled(index in (0, 3, 4, 5))
+        self.spread.setEnabled(index in (0, 3, 4))
+        self.group_by.setEnabled(index in (3, 4, 5))
+        for widget in (self.only_label, self.only):
+            widget.setVisible(mode is not None)
+        if mode is not None:
+            self._choose_window_defaults()
+            self._fill_groups()
+            self.panels.set_mode(mode)
+            self._draw_windows()
+        if (mode is not None) != self._in_windows:
+            self._in_windows = mode is not None
+            self.recording_changed.emit()
+
+    def _choose_window_defaults(self) -> None:
+        """The first time the panels show traces: the means over the
+        subjects, a curve per session when they vary, else per the first
+        level that varies."""
+        if self._window_defaults or self.erts is None:
+            return
+        self._window_defaults = True
+        for level in ("subject", _RECORDING):
+            index = self.unit.findData(level)
+            if index >= 0:
+                self.unit.blockSignals(True)
+                self.unit.setCurrentIndex(index)
+                self.unit.blockSignals(False)
+                break
+        self._fill_groups()
+        # the levels that vary come first, then none
+        self.group_by.blockSignals(True)
+        self.group_by.setCurrentIndex(max(self.group_by.findData("session"), 0))
+        self.group_by.blockSignals(False)
 
     def clear(self) -> None:
-        self.erts = self.summary = self.fs = None
+        self.erts = self.summary = self.fs = self.wide = None
         self._summaries = {}
+        self._window_summaries = {}
+        self._fill_only(None)
         self.types.clear()
         self.event_type.clear()
         self._fill_levels([])
         self._draw_means()
         self._draw_type()
         self._draw_groups()
+        self._draw_windows()
         self.info.setText("No traces yet: run the event-related traces.")
 
     def _fill_levels(self, varied: list) -> None:
@@ -265,6 +375,9 @@ class ErtView(QtWidgets.QWidget):
         self._fill_groups()
 
     def _fill_groups(self) -> None:
+        """The choices of the groups: the recording levels with more than
+        one value but that of the unit, and, on the panels of the windows,
+        none (one curve, or the rows of the heat maps in their order)."""
         group = self.group_by.currentData()
         unit = self.unit.currentData()
         self.group_by.blockSignals(True)
@@ -272,6 +385,9 @@ class ErtView(QtWidgets.QWidget):
         for level in self._varied:
             if level != unit:
                 self.group_by.addItem(level, level)
+        mode = self.windows_mode()
+        if mode is not None:
+            self.group_by.addItem("their levels" if mode == "heat maps" else "none: one curve", _NO_GROUP)
         index = self.group_by.findData(group)
         if index < 0:
             index = self.group_by.findData("session")
@@ -282,6 +398,11 @@ class ErtView(QtWidgets.QWidget):
         self._fill_groups()
         self._draw_means()
         self._draw_groups()
+        self._draw_windows()
+
+    def group_level(self) -> str | None:
+        """The recording level of the groups chosen; None for none."""
+        return self.group_by.currentData() or None
 
     def unit_levels(self, by=()) -> list | None:
         """The recording levels of the unit chosen, with the groups of
@@ -303,11 +424,15 @@ class ErtView(QtWidgets.QWidget):
             self._summaries[key] = ert_summary(self.erts, self.fs, unit=unit, by=by)
         return self._summaries[key]
 
-    def set_erts(self, erts: pd.DataFrame, fs: float) -> None:
-        """Show the traces of ``extract_erts``, taken at ``fs`` Hz."""
+    def set_erts(self, erts: pd.DataFrame, fs: float, wide: pd.DataFrame | None = None) -> None:
+        """Show the traces of ``extract_erts``, taken at ``fs`` Hz; the
+        panels of the windows show ``wide``, the same traces cut wider
+        than their windows, when it is given."""
         self.erts = erts
+        self.wide = wide
         self.fs = fs
         self._summaries = {}
+        self._window_summaries = {}
         recordings = erts.index.droplevel(
             [name for name in erts.index.names if name not in _LEVELS]
         ).unique() if len(erts) else pd.MultiIndex.from_tuples([], names=list(_LEVELS))
@@ -315,6 +440,9 @@ class ErtView(QtWidgets.QWidget):
             name for name in _LEVELS
             if name in recordings.names and recordings.get_level_values(name).nunique() > 1
         ])
+        self._fill_only(recordings if len(erts) else None)
+        if self.windows_mode() is not None:
+            self._choose_window_defaults()
         self.summary = self.summary_by()
         types = sorted(set(self.summary.index.get_level_values("event_id")))
         self.types.blockSignals(True)
@@ -338,12 +466,15 @@ class ErtView(QtWidgets.QWidget):
         self._draw_means()
         self._draw_type()
         self._draw_groups()
+        self._draw_windows()
 
     def refresh_colors(self) -> None:
         """Draw the curves again in the colours of the mode of the app."""
         self._draw_means()
         self._draw_type()
         self._draw_groups()
+        self.panels.refresh_colors()
+        self._draw_windows()
 
     def checked_types(self) -> list:
         return [
@@ -401,6 +532,12 @@ class ErtView(QtWidgets.QWidget):
         if level is None:
             plot.setTitle("No recording level has more than one value to group by", size="9pt")
             return
+        if level == _NO_GROUP:
+            rows = self.summary_by()
+            rows = rows[rows.index.get_level_values("event_id") == name].droplevel("event_id")
+            self.group_curves["all"] = self._mean_curve(plot, rows, type_color(0), "all")
+            plot.setTitle(name, size="9pt")
+            return
         summary = self.summary_by((level,))
         of_type = summary[summary.index.get_level_values("event_id") == name].droplevel("event_id")
         groups = list(dict.fromkeys(of_type.index.get_level_values(level)))
@@ -438,6 +575,231 @@ class ErtView(QtWidgets.QWidget):
                 name=_row_name(key),
             )
             self.recording_curves[key] = curve
+
+
+    # ------------------------------------------------------------------
+    # The panels of the windows
+
+    def _fill_only(self, recordings) -> None:
+        """The values of the levels of the recordings that "Only" can
+        keep; those left out before stay left out."""
+        left_out = {key for key, action in self.only_actions.items() if not action.isChecked()}
+        self.only_menu.clear()
+        self.only_actions = {}
+        varied = [] if recordings is None else [
+            name for name in _LEVELS
+            if name in recordings.names and recordings.get_level_values(name).nunique() > 1
+        ]
+        for level in varied:
+            self.only_menu.addSection(level)
+            for value in sorted(set(recordings.get_level_values(level)), key=str):
+                action = self.only_menu.addAction(f"{level} {value}")
+                action.setCheckable(True)
+                action.setChecked((level, value) not in left_out)
+                action.toggled.connect(lambda _: self._only_changed())
+                self.only_actions[(level, value)] = action
+        self.only.setEnabled(bool(varied))
+        self._only_changed(draw=False)
+
+    def only_value(self) -> dict | None:
+        """The values kept of each recording level in which some are left
+        out, as ``only_recordings`` takes them; None for every
+        recording."""
+        kept, left = {}, set()
+        for (level, value), action in self.only_actions.items():
+            kept.setdefault(level, [])
+            if action.isChecked():
+                kept[level].append(value)
+            else:
+                left.add(level)
+        only = {level: values for level, values in kept.items() if level in left}
+        return only or None
+
+    def set_only(self, only: dict | None) -> None:
+        """Keep the recordings of these values of their levels in the
+        panels; None keeps every recording."""
+        for (level, value), action in self.only_actions.items():
+            action.blockSignals(True)
+            action.setChecked(only is None or level not in only or value in list(only[level]))
+            action.blockSignals(False)
+        self._only_changed()
+
+    def _only_changed(self, draw: bool = True) -> None:
+        only = self.only_value()
+        if only is None:
+            self.only.setText("every recording")
+        else:
+            self.only.setText("; ".join(
+                f"{level} {', '.join(str(v) for v in values) or 'none'}" for level, values in only.items()
+            ))
+        self.panels.set_only(only)
+        if draw:
+            self._draw_windows()
+
+    def _window_erts(self) -> pd.DataFrame | None:
+        """The traces of the panels: those cut wider when they are given,
+        of the recordings kept by "Only"."""
+        erts = self.wide if self.wide is not None else self.erts
+        if erts is None:
+            return None
+        return only_recordings(erts, self.only_value())
+
+    def window_summary(self, by=()) -> pd.DataFrame:
+        """``ert_summary`` of the traces of the panels, over the unit
+        chosen, in the groups of ``by``."""
+        by = tuple(by)
+        unit = self.unit_levels(by)
+        only = self.only_value()
+        key = (
+            None if unit is None else tuple(unit), by,
+            None if only is None else tuple((k, tuple(v)) for k, v in sorted(only.items())),
+        )
+        if key not in self._window_summaries:
+            self._window_summaries[key] = ert_summary(self._window_erts(), self.fs, unit=unit, by=by)
+        return self._window_summaries[key]
+
+    def _recordings_text(self, erts: pd.DataFrame) -> str:
+        """"4 subjects × 6 sessions": the levels of the traces with more
+        than one value."""
+        recordings = erts.index.droplevel(
+            [name for name in erts.index.names if name not in _LEVELS]
+        ).unique()
+        parts = [
+            f"{recordings.get_level_values(name).nunique()} {name}s" for name in _LEVELS
+            if name in recordings.names and recordings.get_level_values(name).nunique() > 1
+        ]
+        return " × ".join(parts) or "One recording"
+
+    def _draw_windows(self) -> None:
+        """Give the panels of the windows their curves or their heat
+        maps."""
+        mode = self.windows_mode()
+        if mode is None:
+            return
+        erts = self._window_erts()
+        drag = (
+            "Drag a window's edges, or inside it; double-click a panel for the window of all "
+            "types."
+        )
+        if erts is None or self.fs is None or not len(erts):
+            self.panels.set_curves({})
+            self.panels.set_heat({})
+            what = "No traces yet: run the event-related traces to see them here."
+            if erts is not None:
+                what = "No traces of the recordings chosen."
+            self.panels.info.setText(f"{what} {drag}")
+            return
+        types = sorted(set(erts.index.get_level_values("event_id")))
+        group = self.group_level()
+        unit = self.unit.currentData()
+        recordings = self._recordings_text(erts)
+        if mode == "means":
+            self._draw_window_means(types, group, unit, recordings, drag)
+        else:
+            self._draw_window_heat(erts, types, group, unit, recordings, drag)
+
+    def _draw_window_means(self, types, group, unit, recordings, drag) -> None:
+        spread = self.spread.currentData() or "sem"
+        summary = self.window_summary((group,) if group else ())
+        every = self.window_summary() if group else summary
+        palette = {name: type_color(n) for n, name in enumerate(types)}
+        groups = list(dict.fromkeys(summary.index.get_level_values(group))) if group else []
+        shades = dict(zip(groups, sequence_colors(len(groups))))
+        ink = colors().ink
+        curves = {}
+        for name in types:
+            of_type = summary[summary.index.get_level_values("event_id") == name].droplevel("event_id")
+            if group:
+                lines = []
+                for value in dict.fromkeys(of_type.index.get_level_values(group)):
+                    rows = of_type.xs(value, level=group)
+                    lines.append(Curve(
+                        f"{group} {value}", rows.index.to_numpy(dtype=float),
+                        rows["mean"].to_numpy(dtype=float), rows[spread].to_numpy(dtype=float),
+                        shades[value],
+                    ))
+                rows = every[every.index.get_level_values("event_id") == name].droplevel("event_id")
+                lines.append(Curve(
+                    f"every {group}", rows.index.to_numpy(dtype=float),
+                    rows["mean"].to_numpy(dtype=float), None, ink, dashed=True,
+                ))
+            else:
+                lines = [Curve(
+                    name, of_type.index.to_numpy(dtype=float), of_type["mean"].to_numpy(dtype=float),
+                    of_type[spread].to_numpy(dtype=float), palette[name],
+                )]
+            curves[name] = lines
+        over = {None: "events", _RECORDING: "recording means"}.get(unit, f"{unit} means")
+        if group:
+            legend = [(f"{group} {value}", shades[value], False) for value in groups]
+            legend.append((f"every {group}", ink, True))
+            title = f"Curves per {group}"
+            text = (
+                f"{recordings}. A curve per {group}, each the mean of the {over}; dashed: "
+                f"every {group} together."
+            )
+        else:
+            legend, title = [], ""
+            text = f"{recordings}. The mean of the {over}, with its {self.spread.currentText()}."
+        self.panels.set_curves(curves, legend, title)
+        self.panels.info.setText(
+            f"{text} {drag} The strip under each panel: the other events around those of the type."
+        )
+
+    def _draw_window_heat(self, erts, types, group, unit, recordings, drag) -> None:
+        heat = {}
+        for name in types:
+            try:
+                if unit is None:
+                    matrix = ert_matrix(erts, name, self.fs)
+                    if group:
+                        codes, _ = pd.factorize(matrix.index.get_level_values(group), sort=True)
+                        matrix = matrix.iloc[np.argsort(codes, kind="stable")]
+                else:
+                    levels = None if unit == _RECORDING else [unit] + ([group] if group else [])
+                    matrix = ert_unit_means(
+                        erts, name, self.fs, unit=levels, order=[group] if group else None
+                    )
+            except KeyError:
+                continue
+            heat[name] = HeatRows(
+                matrix.to_numpy(dtype=float), matrix.columns.to_numpy(dtype=float),
+                *_row_ticks(matrix.index, group),
+            )
+        row = {None: "event", _RECORDING: "recording"}.get(unit, unit)
+        if unit is None:
+            what = "A row per event, its trace"
+        elif unit == _RECORDING:
+            what = "A row per recording, its mean trace; nothing is averaged across recordings"
+        else:
+            what = f"A row per {unit}{f' in each {group}' if group else ''}, the mean of its events"
+        lines = f" Lines between the {group}s." if group else ""
+        self.panels.set_heat(
+            heat,
+            f"<b>Rows</b>: each {row}{f', by {group}' if group else ''}. Blue below 0, red above, "
+            "on the scale of each panel.",
+        )
+        self.panels.info.setText(f"{recordings}. {what}.{lines} {drag}")
+
+
+def _row_ticks(index: pd.Index, group: str | None) -> tuple:
+    """The labels of the rows of a heat map and the rows that start a
+    group: one label per group, at its middle; or, without groups and
+    with few rows, one per row."""
+    n = len(index)
+    if group:
+        values = list(index.get_level_values(group))
+        starts = [0] + [i for i in range(1, n) if values[i] != values[i - 1]]
+        ends = starts[1:] + [n]
+        ticks = []
+        for a, b in zip(starts, ends):
+            value = str(values[a])
+            text = f"{group[:3]} {value}" if value.isdigit() else value
+            ticks.append(((a + b) / 2, text))
+        return ticks, starts[1:]
+    if n <= 24:
+        return [(i + 0.5, _row_name(key)) for i, key in enumerate(index)], []
+    return [], []
 
 
 class TemplateView(QtWidgets.QWidget):

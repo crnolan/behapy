@@ -17,12 +17,15 @@ with the recipe's own message. The text forms:
   edge of the tree, each a number or a list per event type:
   ``"30, inf"``, ``"[30, 60], inf"``.
 
-The event types of a run are a table to check (``WindowTable``): the
-types after the steps of the events recipe, with the window of each,
+The traces and the templates take one set of windows (``TypeWindows``):
+the types after the steps of the events recipe, with the window of each,
 and for the traces the baseline of each. Every type has the window of
-all types until it is given its own; the table and the window editor
-(``behapy.desktop.window_editor``) edit the same ``TypeWindows``. The
-forms of the runs signal ``changed`` when any of their fields changes.
+all types until it is given its own. Each run checks the types it takes
+(``TypeChecks``), in a table (``WindowTable``): the table of the traces
+edits the windows, and the panels of the view of the traces
+(``behapy.desktop.window_panels``) drag them on the traces; that of the
+templates shows them. The forms of the runs signal ``changed`` when any
+of their fields changes.
 """
 
 from __future__ import annotations
@@ -44,10 +47,9 @@ from behapy.workbench import (
     Relabel,
     SelectTypes,
 )
-from behapy.workbench.recipes import BASES
+from behapy.workbench.recipes import BASES, MARGIN
 
-from .theme import error_style
-from .views import type_color
+from .theme import error_style, type_colors
 
 __all__ = [
     "CombineTypesForm",
@@ -59,12 +61,14 @@ __all__ = [
     "FindEventsForm",
     "KeepEventsForm",
     "LeaveOutEventsForm",
+    "RESET",
     "RelabelForm",
     "STEP_FORMS",
     "START",
     "SelectTypesForm",
     "StepDialog",
     "TemplateForm",
+    "TypeChecks",
     "TypeWindows",
     "WindowTable",
     "WindowTextDialog",
@@ -325,7 +329,7 @@ def _line(tooltip: str, text: str = "") -> QtWidgets.QLineEdit:
 
 def _watch(form: QtWidgets.QWidget) -> None:
     """Emit ``form.changed`` when any field of the form changes; a table
-    of the types tells through its ``TypeWindows``."""
+    of the types tells through its ``TypeChecks``."""
 
     def changed(*_):
         form.changed.emit()
@@ -355,7 +359,7 @@ def _watch(form: QtWidgets.QWidget) -> None:
         if own(field):
             field.valueChanged.connect(changed)
     for table in form.findChildren(WindowTable):
-        table.model.changed.connect(changed)
+        table.checks.changed.connect(changed)
 
 
 _NAME = QtCore.Qt.ItemDataRole.UserRole
@@ -367,8 +371,8 @@ _WHAT = {
     _START: "start of the window", _END: "end of the window",
     _BASE_START: "start of the baseline", _BASE_END: "end of the baseline",
 }
-# the columns of the boxes, by name, for the window editor and the tests
-START, END, BASE_START, BASE_END = _START, _END, _BASE_START, _BASE_END
+# the columns of the boxes, by name, for the views and the tests
+START, END, BASE_START, BASE_END, RESET = _START, _END, _BASE_START, _BASE_END, _RESET
 
 
 def _pair(value) -> tuple:
@@ -381,97 +385,40 @@ def _check_pair(pair: tuple, what: str) -> None:
 
 
 class TypeWindows(QtCore.QObject):
-    """The event types of a run, each checked or not, with the window of
-    each and, for the traces, the baseline of each: what the table of
-    the types of a form and its window editor both edit.
-
-    The types are those after the steps of the events recipe
-    (``set_types``, with their numbers of events), each one checked
-    unless it was unchecked, so that a type that a step adds comes
-    checked. ``names()`` gives the checked types in the order of the
-    table, as ``event_types`` takes them: None when they are all the
-    types in the order of their names, which is what None fits. The
-    table is in the order of the names, but after ``set_names`` of names
-    in another order: that order matters to the penalties per event type
-    of a ``Shrink``. A name given to ``set_names`` that the events do not
-    have stays in the table while it is checked, marked "no events".
+    """The windows of the event types, one set for the traces and the
+    templates: the event types after the steps of the events recipe with
+    their numbers of events (``set_types``), the window of all types and
+    the windows of the types given their own, and, for the traces with a
+    method, the baseline of all types and those of the types given their
+    own.
 
     Every type has the window of all types (``window()``) until it is
     given its own (``set_own_window``), and ``reset`` gives it that of
-    all types again; the same goes for the baselines. A form makes its
-    values from them:
-
-    - the templates (``template_values``): without an own window among
-      the checked types, the window of all types and ``event_types`` as
-      ``names()`` gives them; with one, a dict of the window of each
-      checked type, and ``event_types`` None when every type is checked
-      in the order of the names, else the checked types, so that the
-      fit has no warning of the types without a window;
-    - the traces (``trace_values``): the window of all types when every
-      type is checked and none has its own window, else a dict of the
-      window of each checked type; the baseline of all types when no
-      checked type has its own baseline, else a dict over the checked
-      types.
-
-    A recipe given back (``set_template_recipe``, ``set_trace_recipe``)
-    gives back the same values: one window is that of all types, and a
-    dict makes its first value the window of all types, every type in it
-    a type with its own window and the other types unchecked; so do the
-    baselines. A template recipe with a dict and ``event_types`` None is
-    given back with ``event_types`` None until a type is checked or
-    unchecked.
+    all types again; the same goes for the baselines. Which types a run
+    takes is not here: each run has its own ``TypeChecks`` over these
+    windows, so that the traces can cut a type that the templates do not
+    fit.
 
     Signals:
-        changed: A type was checked or unchecked, the types changed, or
-            a window or a baseline.
-        rows_changed: The rows of the table changed: the types, their
-            order or their numbers of events.
+        changed: A window or a baseline changed.
+        types_changed: The types after the steps, or their numbers of
+            events, changed.
     """
 
     changed = QtCore.Signal()
-    rows_changed = QtCore.Signal()
+    types_changed = QtCore.Signal()
 
     def __init__(self, window=(-1.0, 2.0), baseline=(-1.0, 0.0), parent=None):
         super().__init__(parent)
-        # the names in the order of the table, those unchecked, the types
-        # after the steps with their numbers of events, and the names of
-        # set_names
-        self._order: list = []
-        self._unchecked: set = set()
         self._types: list = []
         self._counts: dict = {}
-        self._named: set = set()
-        # the window and the baseline of all types, and those of the
-        # types given their own
         self._window = _pair(window)
         self._own: dict = {}
         self._baseline = _pair(baseline)
         self._own_baselines: dict = {}
-        # whether the types fitted are those of the windows of a template
-        # recipe given (a dict, event_types None), until a check changes
-        self._types_of_windows = False
 
     # ------------------------------------------------------------------
     # The types
-
-    def _shown(self) -> list:
-        """The names of the table: the types, and the names of set_names
-        that are checked."""
-        types = set(self._types)
-        return [
-            n for n in self._order
-            if n in types or (n in self._named and n not in self._unchecked)
-        ]
-
-    def _emit(self, rows: bool = False) -> None:
-        if rows:
-            self._order = self._shown()
-            self.rows_changed.emit()
-        self.changed.emit()
-
-    def rows(self) -> list:
-        """The names in the table, in its order."""
-        return list(self._order)
 
     def types(self) -> list:
         """The event types after the steps, as ``set_types`` gave them."""
@@ -488,28 +435,222 @@ class TypeWindows(QtCore.QObject):
 
     def set_types(self, types, counts=None) -> None:
         """The event types after the steps, and the number of events of
-        each. A type not in the table comes checked, unless it was
-        unchecked before; one that is gone leaves the table."""
+        each. The windows of the types stay, those of a type that is gone
+        too, for when it comes back."""
         types = list(types)
         counts = {name: int(n) for name, n in dict(counts or {}).items()}
         if types == self._types and counts == self._counts:
             return
         self._types = types
         self._counts = counts
+        self.types_changed.emit()
+
+    # ------------------------------------------------------------------
+    # The windows
+
+    def window(self) -> tuple:
+        """The window of all types."""
+        return self._window
+
+    def set_window(self, window) -> None:
+        """The window of every type that has not been given its own."""
+        window = _pair(window)
+        if window != self._window:
+            self._window = window
+            self.changed.emit()
+
+    def own_window(self, name: str) -> tuple | None:
+        """The window given to a type, or None when it has that of all
+        types."""
+        return self._own.get(name)
+
+    def window_of(self, name: str) -> tuple:
+        """The window of a type: its own, or that of all types."""
+        return self._own.get(name, self._window)
+
+    def set_own_window(self, name: str, window) -> None:
+        """Give a type its own window."""
+        window = _pair(window)
+        if self._own.get(name) != window:
+            self._own[name] = window
+            self.changed.emit()
+
+    def own_windows(self) -> dict:
+        """The windows of the types given their own."""
+        return dict(self._own)
+
+    def baseline(self) -> tuple:
+        """The baseline of all types."""
+        return self._baseline
+
+    def set_baseline(self, baseline) -> None:
+        """The baseline of every type that has not been given its own."""
+        baseline = _pair(baseline)
+        if baseline != self._baseline:
+            self._baseline = baseline
+            self.changed.emit()
+
+    def own_baseline(self, name: str) -> tuple | None:
+        """The baseline given to a type, or None."""
+        return self._own_baselines.get(name)
+
+    def baseline_of(self, name: str) -> tuple:
+        """The baseline of a type: its own, or that of all types."""
+        return self._own_baselines.get(name, self._baseline)
+
+    def set_own_baseline(self, name: str, baseline) -> None:
+        """Give a type its own baseline."""
+        baseline = _pair(baseline)
+        if self._own_baselines.get(name) != baseline:
+            self._own_baselines[name] = baseline
+            self.changed.emit()
+
+    def own_baselines(self) -> dict:
+        """The baselines of the types given their own."""
+        return dict(self._own_baselines)
+
+    def has_own(self, name: str, baseline: bool = True) -> bool:
+        """Whether a type has its own window, or its own baseline."""
+        return name in self._own or (baseline and name in self._own_baselines)
+
+    def reset(self, name: str, baseline: bool = True) -> None:
+        """Give a type the window of all types again, and the baseline of
+        all types."""
+        changed = self._own.pop(name, None) is not None
+        if baseline:
+            changed |= self._own_baselines.pop(name, None) is not None
+        if changed:
+            self.changed.emit()
+
+    def set_windows(self, window, baseline=None, *, baselines: bool = False) -> None:
+        """The windows of a recipe: one pair is the window of all types,
+        and no type has its own; a dict makes its first value the window
+        of all types and gives every type in it its own. With
+        ``baselines``, the same for the baselines of a recipe of the
+        traces (None keeps the baseline of all types, and no type has
+        its own)."""
+        if isinstance(window, dict):
+            self._window = _pair(next(iter(window.values()), self._window))
+            self._own = {name: _pair(w) for name, w in window.items()}
+        else:
+            self._window = _pair(window)
+            self._own = {}
+        if baselines:
+            if isinstance(baseline, dict):
+                self._baseline = _pair(next(iter(baseline.values()), self._baseline))
+                self._own_baselines = {name: _pair(b) for name, b in baseline.items()}
+            else:
+                if baseline is not None:
+                    self._baseline = _pair(baseline)
+                self._own_baselines = {}
+        self.changed.emit()
+
+
+class TypeChecks(QtCore.QObject):
+    """The event types that one run takes, over the windows of a
+    ``TypeWindows``: what the table of a run form shows and edits.
+
+    The types are those of the windows (after the steps of the events
+    recipe), each one checked unless it was unchecked, so that a type
+    that a step adds comes checked. ``names()`` gives the checked types
+    in the order of the table, as ``event_types`` takes them: None when
+    they are all the types in the order of their names, which is what
+    None fits. The table is in the order of the names, but after
+    ``set_names`` of names in another order: that order matters to the
+    penalties per event type of a ``Shrink``. A name given to
+    ``set_names`` that the events do not have stays in the table while
+    it is checked, marked "no events".
+
+    The values of a form come from the windows and the checks:
+
+    - the templates (``template_values``): without an own window among
+      the checked types, the window of all types and ``event_types`` as
+      ``names()`` gives them; with one, a dict of the window of each
+      checked type, and ``event_types`` None when every type is checked
+      in the order of the names, else the checked types, so that the
+      fit has no warning of the types without a window;
+    - the traces (``trace_values``): the window of all types when every
+      type is checked and none has its own window, else a dict of the
+      window of each checked type; the baseline of all types when no
+      checked type has its own baseline, else a dict over the checked
+      types.
+
+    A recipe given back (``set_template_recipe``, ``set_trace_recipe``)
+    puts its windows into the ``TypeWindows`` (``set_windows``), which
+    the other run shares, and gives back the same values: every type of
+    a dict is checked and the others unchecked. A template recipe with a
+    dict and ``event_types`` None is given back with ``event_types`` None
+    until a type is checked or unchecked.
+
+    Args:
+        windows: The windows of the types, which another run may share;
+            None makes them.
+
+    Signals:
+        changed: A type was checked or unchecked, the types changed, or
+            a window or a baseline.
+        rows_changed: The rows of the table changed: the types, their
+            order or their numbers of events.
+    """
+
+    changed = QtCore.Signal()
+    rows_changed = QtCore.Signal()
+
+    def __init__(self, windows: TypeWindows | None = None, parent=None):
+        super().__init__(parent)
+        self.windows = TypeWindows() if windows is None else windows
+        # the names in the order of the table, those unchecked and the
+        # names of set_names
+        self._order: list = []
+        self._unchecked: set = set()
+        self._named: set = set()
+        # whether the types fitted are those of the windows of a template
+        # recipe given (a dict, event_types None), until a check changes
+        self._types_of_windows = False
+        self.windows.changed.connect(self.changed.emit)
+        self.windows.types_changed.connect(self._types_changed)
+        self._types_changed()
+
+    # ------------------------------------------------------------------
+    # The types
+
+    def _shown(self) -> list:
+        """The names of the table: the types, and the names of set_names
+        that are checked."""
+        types = set(self.windows.types())
+        return [
+            n for n in self._order
+            if n in types or (n in self._named and n not in self._unchecked)
+        ]
+
+    def _emit(self, rows: bool = False) -> None:
+        if rows:
+            self._order = self._shown()
+            self.rows_changed.emit()
+        self.changed.emit()
+
+    def _types_changed(self) -> None:
+        """A type not in the table comes checked, unless it was unchecked
+        before; one that is gone leaves the table."""
         in_order = self._order == sorted(self._order)
-        self._order += [n for n in types if n not in self._order]
+        self._order += [n for n in self.windows.types() if n not in self._order]
         if in_order:
             self._order.sort()
         self._emit(rows=True)
 
+    def rows(self) -> list:
+        """The names in the table, in its order."""
+        return list(self._order)
+
     def _set_names(self, names) -> None:
+        types = self.windows.types()
         if names is None:
-            self._order = sorted(self._types)
+            self._order = sorted(types)
             self._unchecked = set()
             self._named = set()
         else:
             names = list(dict.fromkeys(names))
-            rest = sorted(set(self._types) - set(names))
+            rest = sorted(set(types) - set(names))
             self._order = sorted(names + rest) if names == sorted(names) else names + rest
             self._unchecked = set(rest)
             self._named = set(names)
@@ -532,7 +673,7 @@ class TypeWindows(QtCore.QObject):
         """The checked types in the order of the table; None when they
         are all the types in the order of their names."""
         checked = self.checked()
-        if checked == sorted(self._types):
+        if checked == sorted(self.windows.types()):
             return None
         return tuple(checked)
 
@@ -557,94 +698,13 @@ class TypeWindows(QtCore.QObject):
         self._types_of_windows = False
         self._emit(rows=True)
 
-    # ------------------------------------------------------------------
-    # The windows and the baselines
-
-    def window(self) -> tuple:
-        """The window of all types."""
-        return self._window
-
-    def set_window(self, window) -> None:
-        """The window of every type that has not been given its own."""
-        window = _pair(window)
-        if window != self._window:
-            self._window = window
-            self._emit()
-
-    def own_window(self, name: str) -> tuple | None:
-        """The window given to a type, or None when it has that of all
-        types."""
-        return self._own.get(name)
-
-    def window_of(self, name: str) -> tuple:
-        """The window of a type: its own, or that of all types."""
-        return self._own.get(name, self._window)
-
-    def set_own_window(self, name: str, window) -> None:
-        """Give a type its own window."""
-        window = _pair(window)
-        if self._own.get(name) != window:
-            self._own[name] = window
-            self._emit()
-
-    def own_windows(self) -> dict:
-        """The windows of the types given their own."""
-        return dict(self._own)
-
-    def windows(self) -> dict:
+    def windows_of_checked(self) -> dict:
         """The window of each checked type, in the order of the table."""
-        return {name: self.window_of(name) for name in self.checked()}
+        return {name: self.windows.window_of(name) for name in self.checked()}
 
-    def baseline(self) -> tuple:
-        """The baseline of all types."""
-        return self._baseline
-
-    def set_baseline(self, baseline) -> None:
-        """The baseline of every type that has not been given its own."""
-        baseline = _pair(baseline)
-        if baseline != self._baseline:
-            self._baseline = baseline
-            self._emit()
-
-    def own_baseline(self, name: str) -> tuple | None:
-        """The baseline given to a type, or None."""
-        return self._own_baselines.get(name)
-
-    def baseline_of(self, name: str) -> tuple:
-        """The baseline of a type: its own, or that of all types."""
-        return self._own_baselines.get(name, self._baseline)
-
-    def set_own_baseline(self, name: str, baseline) -> None:
-        """Give a type its own baseline."""
-        baseline = _pair(baseline)
-        if self._own_baselines.get(name) != baseline:
-            self._own_baselines[name] = baseline
-            self._emit()
-
-    def baselines(self) -> dict:
+    def baselines_of_checked(self) -> dict:
         """The baseline of each checked type, in the order of the table."""
-        return {name: self.baseline_of(name) for name in self.checked()}
-
-    def has_own(self, name: str, baseline: bool = True) -> bool:
-        """Whether a type has its own window, or its own baseline."""
-        return name in self._own or (baseline and name in self._own_baselines)
-
-    def reset(self, name: str, baseline: bool = True) -> None:
-        """Give a type the window of all types again, and the baseline of
-        all types."""
-        changed = self._own.pop(name, None) is not None
-        if baseline:
-            changed |= self._own_baselines.pop(name, None) is not None
-        if changed:
-            self._emit()
-
-    def copy_windows_from(self, other: "TypeWindows") -> None:
-        """The windows of another: its window of all types and the
-        windows of its types given their own; the checks and the
-        baselines stay."""
-        self._window = other.window()
-        self._own = other.own_windows()
-        self._emit()
+        return {name: self.windows.baseline_of(name) for name in self.checked()}
 
     # ------------------------------------------------------------------
     # The values of the forms
@@ -661,13 +721,14 @@ class TypeWindows(QtCore.QObject):
                 after it starts.
         """
         checked = self.checked()
+        own = self.windows.own_windows()
         if not checked:
             raise ValueError("Check at least one event type to fit.")
-        if not any(name in self._own for name in checked):
-            _check_pair(self._window, "The window of all types")
-            return {"window": self._window, "event_types": self.names()}
-        window = self.windows()
-        self._check(window, self._own, "window")
+        if not any(name in own for name in checked):
+            _check_pair(self.windows.window(), "The window of all types")
+            return {"window": self.windows.window(), "event_types": self.names()}
+        window = self.windows_of_checked()
+        self._check(window, own, "window")
         every = self._types_of_windows or self.names() is None
         types = None if every and checked == sorted(checked) else tuple(checked)
         return {"window": window, "event_types": types}
@@ -682,34 +743,35 @@ class TypeWindows(QtCore.QObject):
                 window or a baseline does not end after it starts.
         """
         checked = self.checked()
-        if self._types and not checked:
+        windows = self.windows
+        types = windows.types()
+        if types and not checked:
             raise ValueError("Check at least one event type.")
-        every = not (set(self._types) & self._unchecked)
-        if every and not any(name in self._own for name in checked):
-            window = self._window
+        own = windows.own_windows()
+        every = not (set(types) & self._unchecked)
+        if every and not any(name in own for name in checked):
+            window = windows.window()
             _check_pair(window, "The window of all types")
         else:
-            window = self.windows()
-            self._check(window, self._own, "window")
+            window = self.windows_of_checked()
+            self._check(window, own, "window")
         baseline = None
         if method is not None or keep_baseline:
-            if any(name in self._own_baselines for name in checked):
-                baseline = self.baselines()
-                self._check(baseline, self._own_baselines, "baseline")
+            own = windows.own_baselines()
+            if any(name in own for name in checked):
+                baseline = self.baselines_of_checked()
+                self._check(baseline, own, "baseline")
             else:
-                baseline = self._baseline
+                baseline = windows.baseline()
                 _check_pair(baseline, "The baseline of all types")
         return {"window": window, "method": method, "baseline_window": baseline}
 
     def set_template_recipe(self, window, event_types) -> None:
         """The window and the event types of a template recipe."""
+        self.windows.set_windows(window)
         if isinstance(window, dict):
-            self._window = _pair(next(iter(window.values()), self._window))
-            self._own = {name: _pair(w) for name, w in window.items()}
             names = sorted(window) if event_types is None else event_types
         else:
-            self._window = _pair(window)
-            self._own = {}
             names = event_types
         self._set_names(names)
         self._types_of_windows = isinstance(window, dict) and event_types is None
@@ -717,26 +779,9 @@ class TypeWindows(QtCore.QObject):
 
     def set_trace_recipe(self, window, baseline) -> None:
         """The window and the baseline window of a recipe of the traces."""
-        if isinstance(window, dict):
-            self._window = _pair(next(iter(window.values()), self._window))
-            self._own = {name: _pair(w) for name, w in window.items()}
-            names = sorted(window)
-        else:
-            self._window = _pair(window)
-            self._own = {}
-            names = None
-        self._set_baselines(baseline)
-        self._set_names(names)
+        self.windows.set_windows(window, baseline, baselines=True)
+        self._set_names(sorted(window) if isinstance(window, dict) else None)
         self._emit(rows=True)
-
-    def _set_baselines(self, baseline) -> None:
-        if isinstance(baseline, dict):
-            self._baseline = _pair(next(iter(baseline.values()), self._baseline))
-            self._own_baselines = {name: _pair(b) for name, b in baseline.items()}
-        else:
-            if baseline is not None:
-                self._baseline = _pair(baseline)
-            self._own_baselines = {}
 
     # ------------------------------------------------------------------
     # As text
@@ -745,15 +790,17 @@ class TypeWindows(QtCore.QObject):
         """The window of all types, ``"-1.0, 2.0"``, or, when a checked
         type has its own, the window of each checked type,
         ``"REWmag: -1.0, 2.0; pel: -0.5, 1.5"``."""
-        if any(name in self._own for name in self.checked()):
-            return window_text(self.windows())
-        return window_text(self._window)
+        own = self.windows.own_windows()
+        if any(name in own for name in self.checked()):
+            return window_text(self.windows_of_checked())
+        return window_text(self.windows.window())
 
     def baselines_text(self) -> str:
         """The baselines as ``windows_text`` gives the windows."""
-        if any(name in self._own_baselines for name in self.checked()):
-            return window_text(self.baselines())
-        return window_text(self._baseline)
+        own = self.windows.own_baselines()
+        if any(name in own for name in self.checked()):
+            return window_text(self.baselines_of_checked())
+        return window_text(self.windows.baseline())
 
     def set_text(self, windows: str, baselines: str | None = None) -> None:
         """The windows, and the baselines, as text: one window is that of
@@ -767,15 +814,9 @@ class TypeWindows(QtCore.QObject):
         if window is None:
             raise ValueError("The windows: give one, '-1, 2', or one per type, 'pel: -0.5, 1.5'.")
         baseline = None if baselines is None else parse_window(baselines, "The baselines")
+        self.windows.set_windows(window, baseline, baselines=baselines is not None)
         if isinstance(window, dict):
-            self._window = _pair(next(iter(window.values())))
-            self._own = dict(window)
             self._set_names(list(window))
-        else:
-            self._window = window
-            self._own = {}
-        if baselines is not None:
-            self._set_baselines(baseline)
         self._emit(rows=True)
 
 
@@ -816,15 +857,48 @@ class _SecondsBox(QtWidgets.QDoubleSpinBox):
     def set_own(self, own: bool) -> None:
         """Bold for a value of the type's own, grey italic for one it
         takes from all types."""
-        font = QtGui.QFont(self.font())
-        font.setBold(own)
-        font.setItalic(not own)
-        self.setFont(font)
-        palette = QtGui.QPalette(self.palette())
-        app = QtWidgets.QApplication.palette()
-        role = QtGui.QPalette.ColorRole.Text if own else QtGui.QPalette.ColorRole.PlaceholderText
-        palette.setColor(QtGui.QPalette.ColorRole.Text, app.color(role))
-        self.setPalette(palette)
+        _set_own(self, own)
+
+
+def _set_own(widget, own: bool) -> None:
+    """Bold for a value of a type's own, grey italic for one it takes
+    from all types."""
+    font = QtGui.QFont(widget.font())
+    font.setBold(own)
+    font.setItalic(not own)
+    widget.setFont(font)
+    palette = QtGui.QPalette(widget.palette())
+    app = QtWidgets.QApplication.palette()
+    role = QtGui.QPalette.ColorRole.Text if own else QtGui.QPalette.ColorRole.PlaceholderText
+    palette.setColor(QtGui.QPalette.ColorRole.Text, app.color(role))
+    palette.setColor(QtGui.QPalette.ColorRole.WindowText, app.color(role))
+    widget.setPalette(palette)
+
+
+class _SecondsLabel(QtWidgets.QLabel):
+    """A time in seconds that is shown, not edited: a window of the
+    traces in the table of the templates."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        self.setContentsMargins(4, 0, 6, 0)
+        self.setMinimumWidth(self.fontMetrics().horizontalAdvance("-000.00") + 12)
+
+        self._value = 0.0
+
+    def value(self) -> float:
+        return self._value
+
+    def set_quiet(self, value: float) -> None:
+        self._value = float(value)
+        self.setText(f"{value:.2f}" if round(value, 2) == value else f"{value:g}")
+
+    def is_own(self) -> bool:
+        return self.font().bold()
+
+    def set_own(self, own: bool) -> None:
+        _set_own(self, own)
 
 
 def _swatch(color: str | None) -> QtGui.QIcon:
@@ -834,24 +908,18 @@ def _swatch(color: str | None) -> QtGui.QIcon:
     return QtGui.QIcon(pixmap)
 
 
-def type_colors(types) -> dict:
-    """The colour of each event type: that of its place among the sorted
-    types, as the views and the trace of a recording colour them."""
-    return {name: type_color(n) for n, name in enumerate(sorted(types))}
-
-
 class WindowTextDialog(QtWidgets.QDialog):
-    """The windows of a ``TypeWindows`` as text, to copy or to paste: one
+    """The windows of a ``TypeChecks`` as text, to copy or to paste: one
     window, ``"-1, 2"``, or one per type, ``"REWmag: -1, 2; pel: -0.5,
     1.5"`` (the types not named are unchecked), and the baselines in the
     same form. The text is read when the dialog is accepted; one that
     does not read is not accepted, and the dialog says why."""
 
-    def __init__(self, model: TypeWindows, baselines: bool = False, parent=None):
+    def __init__(self, checks: TypeChecks, baselines: bool = False, parent=None):
         super().__init__(parent)
         self.setWindowTitle("The windows as text")
-        self.model = model
-        self.windows = QtWidgets.QLineEdit(model.windows_text())
+        self.checks = checks
+        self.windows = QtWidgets.QLineEdit(checks.windows_text())
         self.windows.setToolTip(
             "One window for every type, '-1, 2', or one per type, "
             "'REWmag: -1, 2; pel: -0.5, 1.5'; the types not named are unchecked"
@@ -860,7 +928,7 @@ class WindowTextDialog(QtWidgets.QDialog):
         layout = _form_layout(self)
         layout.addRow("Windows (s)", self.windows)
         if baselines:
-            self.baselines = QtWidgets.QLineEdit(model.baselines_text())
+            self.baselines = QtWidgets.QLineEdit(checks.baselines_text())
             self.baselines.setToolTip("The baselines, in the form of the windows")
             layout.addRow("Baselines (s)", self.baselines)
         self.error = QtWidgets.QLabel()
@@ -878,7 +946,7 @@ class WindowTextDialog(QtWidgets.QDialog):
 
     def accept(self) -> None:
         try:
-            self.model.set_text(
+            self.checks.set_text(
                 self.windows.text(), None if self.baselines is None else self.baselines.text()
             )
         except ValueError as e:
@@ -889,43 +957,50 @@ class WindowTextDialog(QtWidgets.QDialog):
 
 class WindowTable(QtWidgets.QWidget):
     """The event types of a run in a table, with the window of each: the
-    view of a ``TypeWindows`` in a run form and in the window editor.
+    view of a ``TypeChecks`` in a run form.
 
-    Above the table is the window of all types, and, with
-    ``set_baselines_shown(True)``, the baseline of all types. A row per
-    type holds its check box, its colour and its name, its number of
-    events after the steps, the start and the end of its window, and of
-    its baseline, and a button (↺) that gives it the window and the
-    baseline of all types again. A value of the type's own is bold, one
-    it takes from all types grey italic; changing one gives the type its
-    own. Under the table: All, None, "Copy from the traces" (or the
-    templates: the windows of the other form, ``set_partner``), "As
-    text…" and "Edit the windows…", which emits ``edit_requested``.
+    A row per type holds its check box, its colour and its name, its
+    number of events after the steps (with ``counts``), and the start
+    and the end of its window. A value of the type's own is bold, one it
+    takes from all types grey italic.
+
+    In the form of the traces (``editable``), the windows are edited
+    here: above the table is the window of all types and, with
+    ``set_baselines_shown(True)``, the baseline of all types; each row
+    has the start and the end of its baseline too, and a button (↺) that
+    gives the type the window and the baseline of all types again.
+    Changing a value gives the type its own. Under the table: All, None
+    and "As text…".
+
+    In the form of the templates, the windows are those of the traces,
+    shown and not edited, and the check boxes say which types are
+    fitted; "Set them on the traces…" emits ``traces_requested``.
 
     Args:
-        model: The types and their windows; None makes them.
+        checks: The types of the run and their windows; None makes them.
+        editable: Whether the windows are edited here.
         counts: Whether to show the numbers of events.
-        compact: Without "As text…", "Edit the windows…" and the note
-            under them, for the window editor.
 
     Signals:
-        edit_requested: "Edit the windows…" was clicked.
+        traces_requested: "Set them on the traces…" was clicked.
     """
 
-    edit_requested = QtCore.Signal()
+    traces_requested = QtCore.Signal()
 
-    def __init__(self, model: TypeWindows | None = None, *, counts: bool = True,
-                 compact: bool = False, parent=None):
+    def __init__(self, checks: TypeChecks | None = None, *, editable: bool = True,
+                 counts: bool = False, parent=None):
         super().__init__(parent)
-        self.model = TypeWindows() if model is None else model
+        self.checks = TypeChecks() if checks is None else checks
+        self.windows = self.checks.windows
+        self._editable = editable
         self._counts = counts
         self._baselines = False
-        self._partner = None
+        windows = self.windows
         # the window and the baseline of all types
-        self.all_start = _SecondsBox(self.model.window()[0])
-        self.all_end = _SecondsBox(self.model.window()[1])
-        self.all_base_start = _SecondsBox(self.model.baseline()[0])
-        self.all_base_end = _SecondsBox(self.model.baseline()[1])
+        self.all_start = _SecondsBox(windows.window()[0])
+        self.all_end = _SecondsBox(windows.window()[1])
+        self.all_base_start = _SecondsBox(windows.baseline()[0])
+        self.all_base_end = _SecondsBox(windows.baseline()[1])
         for box, what in (
             (self.all_start, "The start of the window"),
             (self.all_end, "The end of the window"),
@@ -937,15 +1012,17 @@ class WindowTable(QtWidgets.QWidget):
                 "without its own"
             )
             box.set_own(True)
-        self.all_start.valueChanged.connect(lambda v: self.model.set_window((v, self.model.window()[1])))
-        self.all_end.valueChanged.connect(lambda v: self.model.set_window((self.model.window()[0], v)))
+        self.all_start.valueChanged.connect(lambda v: windows.set_window((v, windows.window()[1])))
+        self.all_end.valueChanged.connect(lambda v: windows.set_window((windows.window()[0], v)))
         self.all_base_start.valueChanged.connect(
-            lambda v: self.model.set_baseline((v, self.model.baseline()[1]))
+            lambda v: windows.set_baseline((v, windows.baseline()[1]))
         )
         self.all_base_end.valueChanged.connect(
-            lambda v: self.model.set_baseline((self.model.baseline()[0], v))
+            lambda v: windows.set_baseline((windows.baseline()[0], v))
         )
-        top = QtWidgets.QHBoxLayout()
+        self.all_row = QtWidgets.QWidget()
+        top = QtWidgets.QHBoxLayout(self.all_row)
+        top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(QtWidgets.QLabel("All types"))
         top.addWidget(self.all_start)
         top.addWidget(QtWidgets.QLabel("to"))
@@ -960,6 +1037,7 @@ class WindowTable(QtWidgets.QWidget):
         row.addWidget(self.all_base_end)
         top.addWidget(self.baseline_row)
         top.addStretch(1)
+        self.all_row.setVisible(editable)
 
         self.table = QtWidgets.QTableWidget(0, len(_HEADERS))
         self.table.setHorizontalHeaderLabels(list(_HEADERS))
@@ -975,49 +1053,52 @@ class WindowTable(QtWidgets.QWidget):
         for column in range(1, len(_HEADERS)):
             header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         self.table.setToolTip(
-            "The event types after the steps of the Events pane: those checked are run. "
-            "A type that a step adds comes checked."
+            "The event types after the steps of the Events tab: those checked are "
+            + ("cut. " if editable else "fitted. ")
+            + "A type that a step adds comes checked."
         )
         self.table.itemChanged.connect(self._item_changed)
+        self.table.setColumnHidden(_RESET, not editable)
 
         self.all_button = QtWidgets.QPushButton("All")
         self.all_button.setToolTip("Check every event type")
-        self.all_button.clicked.connect(lambda: self.model.check_all(True))
+        self.all_button.clicked.connect(lambda: self.checks.check_all(True))
         self.none_button = QtWidgets.QPushButton("None")
         self.none_button.setToolTip("Uncheck every event type")
-        self.none_button.clicked.connect(lambda: self.model.check_all(False))
-        self.copy_button = QtWidgets.QPushButton("Copy from the other form")
-        self.copy_button.clicked.connect(self.copy_from_partner)
-        self.copy_button.setVisible(False)
+        self.none_button.clicked.connect(lambda: self.checks.check_all(False))
         self.text_button = QtWidgets.QPushButton("As text…")
         self.text_button.setToolTip("The windows as text, to copy or to paste")
         self.text_button.clicked.connect(self.edit_as_text)
-        self.text_button.setVisible(not compact)
-        self.edit_button = QtWidgets.QPushButton("Edit the windows…")
-        self.edit_button.setToolTip(
-            "A window with a lane per type: drag each window, and see where the other "
-            "events fall and the mean of the traces shown"
+        self.text_button.setVisible(editable)
+        self.traces_button = QtWidgets.QPushButton("Set them on the traces…")
+        self.traces_button.setToolTip(
+            "The Event-related traces tab, with the window of each type on its traces"
         )
-        self.edit_button.clicked.connect(self.edit_requested.emit)
-        self.edit_button.setVisible(not compact)
+        self.traces_button.clicked.connect(self.traces_requested.emit)
+        self.traces_button.setVisible(not editable)
+        self.note = QtWidgets.QLabel(
+            "The templates use the windows of the traces. Set them in the Event-related "
+            "traces tab, on the traces or in its form."
+        )
+        self.note.setWordWrap(True)
+        self.note.setVisible(not editable)
         buttons = QtWidgets.QHBoxLayout()
         buttons.addWidget(self.all_button)
         buttons.addWidget(self.none_button)
         buttons.addStretch(1)
-        buttons.addWidget(self.copy_button)
         buttons.addWidget(self.text_button)
+        buttons.addWidget(self.traces_button)
         self.hint = QtWidgets.QLabel("")
         self.hint.setWordWrap(True)
-        self.hint.setVisible(not compact)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addLayout(top)
+        layout.addWidget(self.note)
+        layout.addWidget(self.all_row)
         layout.addWidget(self.table)
         layout.addLayout(buttons)
-        layout.addWidget(self.edit_button)
         layout.addWidget(self.hint)
-        self.model.rows_changed.connect(self._fill)
-        self.model.changed.connect(self._update)
+        self.checks.rows_changed.connect(self._fill)
+        self.checks.changed.connect(self._update)
         self.set_baselines_shown(False)
         self._fill()
 
@@ -1026,30 +1107,33 @@ class WindowTable(QtWidgets.QWidget):
 
     def set_types(self, types, counts=None) -> None:
         """The event types after the steps, and their numbers of events."""
-        self.model.set_types(types, counts)
+        self.windows.set_types(types, counts)
 
     def set_names(self, names) -> None:
         """Check these types, in this order, and uncheck the others; None
         checks every type."""
-        self.model.set_names(names)
+        self.checks.set_names(names)
 
     def names(self) -> tuple | None:
         """The checked types, or None for all of them in name order."""
-        return self.model.names()
+        return self.checks.names()
 
     def checked(self) -> list:
         """The checked types, in the order of the table."""
-        return self.model.checked()
+        return self.checks.checked()
 
     def window_of(self, name: str) -> tuple:
         """The window of a type."""
-        return self.model.window_of(name)
+        return self.windows.window_of(name)
 
     # ------------------------------------------------------------------
 
+    def is_editable(self) -> bool:
+        return self._editable
+
     def set_baselines_shown(self, shown: bool) -> None:
         """Show the baselines, or not: those of the traces with a method."""
-        self._baselines = bool(shown)
+        self._baselines = bool(shown) and self._editable
         self.baseline_row.setVisible(self._baselines)
         for column in (_BASE_START, _BASE_END):
             self.table.setColumnHidden(column, not self._baselines)
@@ -1059,34 +1143,19 @@ class WindowTable(QtWidgets.QWidget):
     def baselines_shown(self) -> bool:
         return self._baselines
 
-    def set_partner(self, model: TypeWindows, name: str) -> None:
-        """The windows of the other form, which "Copy from the <name>"
-        copies."""
-        self._partner = model
-        self.copy_button.setText(f"Copy from the {name}")
-        self.copy_button.setToolTip(
-            f"Give these types the windows of the {name}: the window of all types and "
-            "those of the types given their own"
-        )
-        self.copy_button.setVisible(True)
-
-    def copy_from_partner(self) -> None:
-        """Copy the windows of the other form."""
-        if self._partner is not None:
-            self.model.copy_windows_from(self._partner)
-
     def edit_as_text(self) -> bool:
         """The dialog of the windows as text; whether it was accepted."""
-        dialog = WindowTextDialog(self.model, self._baselines, self)
+        dialog = WindowTextDialog(self.checks, self._baselines, self)
         return dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
 
     def row_of(self, name: str) -> int:
         """The row of a type in the table."""
-        return self.model.rows().index(name)
+        return self.checks.rows().index(name)
 
-    def box(self, name: str, column: int) -> _SecondsBox:
+    def box(self, name: str, column: int):
         """The box of a type in a column: ``START``, ``END``,
-        ``BASE_START`` or ``BASE_END``."""
+        ``BASE_START`` or ``BASE_END``; in the table of the templates, a
+        label of ``START`` or ``END``."""
         return self.table.cellWidget(self.row_of(name), column)
 
     def reset_button(self, name: str) -> QtWidgets.QToolButton:
@@ -1101,14 +1170,14 @@ class WindowTable(QtWidgets.QWidget):
         self._fill()
 
     def _fill(self) -> None:
-        model = self.model
-        names = model.rows()
-        colors = type_colors(model.types())
+        checks, windows = self.checks, self.windows
+        names = checks.rows()
+        colors = type_colors(windows.types())
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         self.table.setRowCount(len(names))
         for row, name in enumerate(names):
-            has_events = model.has_events(name)
+            has_events = windows.has_events(name)
             item = QtWidgets.QTableWidgetItem(name if has_events else f"{name} (no events)")
             item.setData(_NAME, name)
             item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
@@ -1116,7 +1185,7 @@ class WindowTable(QtWidgets.QWidget):
             if not has_events:
                 item.setToolTip("No events of this type after the steps")
             self.table.setItem(row, _TYPE, item)
-            count = model.count(name)
+            count = windows.count(name)
             item = QtWidgets.QTableWidgetItem("" if count is None else str(count))
             item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
             item.setTextAlignment(
@@ -1124,64 +1193,77 @@ class WindowTable(QtWidgets.QWidget):
             )
             self.table.setItem(row, _EVENTS, item)
             for column in _BOXES:
-                box = _SecondsBox()
-                box.setToolTip(
-                    f"The {_WHAT[column]} of {name!r} in seconds from the event; changing it "
-                    "gives the type its own"
-                )
-                box.valueChanged.connect(
-                    lambda value, name=name, column=column: self._box_changed(name, column, value)
-                )
+                if self._editable:
+                    box = _SecondsBox()
+                    box.setToolTip(
+                        f"The {_WHAT[column]} of {name!r} in seconds from the event; changing "
+                        "it gives the type its own"
+                    )
+                    box.valueChanged.connect(
+                        lambda value, name=name, column=column: self._box_changed(name, column, value)
+                    )
+                else:
+                    box = _SecondsLabel()
+                    box.setToolTip(
+                        f"The {_WHAT[column]} of {name!r} in seconds from the event, as the "
+                        "traces have it"
+                    )
                 self.table.setCellWidget(row, column, box)
-            button = QtWidgets.QToolButton()
-            button.setText("↺")
-            button.setAutoRaise(True)
-            button.setToolTip(f"Give {name!r} the window of all types again")
-            button.clicked.connect(lambda _=False, name=name: self.model.reset(name, self._baselines))
-            self.table.setCellWidget(row, _RESET, button)
+            if self._editable:
+                button = QtWidgets.QToolButton()
+                button.setText("↺")
+                button.setAutoRaise(True)
+                button.setToolTip(f"Give {name!r} the window of all types again")
+                button.clicked.connect(lambda _=False, name=name: windows.reset(name, self._baselines))
+                self.table.setCellWidget(row, _RESET, button)
         self.table.blockSignals(False)
         self._update()
 
     def _update(self) -> None:
         """Show the checks, the values and which are the types' own."""
-        model = self.model
-        names = model.rows()
+        checks, windows = self.checks, self.windows
+        names = checks.rows()
         if self.table.rowCount() != len(names):
             return
-        self.all_start.set_quiet(model.window()[0])
-        self.all_end.set_quiet(model.window()[1])
-        self.all_base_start.set_quiet(model.baseline()[0])
-        self.all_base_end.set_quiet(model.baseline()[1])
+        self.all_start.set_quiet(windows.window()[0])
+        self.all_end.set_quiet(windows.window()[1])
+        self.all_base_start.set_quiet(windows.baseline()[0])
+        self.all_base_end.set_quiet(windows.baseline()[1])
         self.table.blockSignals(True)
         for row, name in enumerate(names):
-            checked = model.is_checked(name)
+            checked = checks.is_checked(name)
             self.table.item(row, _TYPE).setCheckState(
                 QtCore.Qt.CheckState.Checked if checked else QtCore.Qt.CheckState.Unchecked
             )
-            window, baseline = model.window_of(name), model.baseline_of(name)
+            window, baseline = windows.window_of(name), windows.baseline_of(name)
             for column, value, own in (
-                (_START, window[0], model.own_window(name) is not None),
-                (_END, window[1], model.own_window(name) is not None),
-                (_BASE_START, baseline[0], model.own_baseline(name) is not None),
-                (_BASE_END, baseline[1], model.own_baseline(name) is not None),
+                (_START, window[0], windows.own_window(name) is not None),
+                (_END, window[1], windows.own_window(name) is not None),
+                (_BASE_START, baseline[0], windows.own_baseline(name) is not None),
+                (_BASE_END, baseline[1], windows.own_baseline(name) is not None),
             ):
                 box = self.table.cellWidget(row, column)
                 box.set_quiet(value)
                 box.set_own(own)
-                box.setEnabled(checked)
-            self.table.cellWidget(row, _RESET).setEnabled(model.has_own(name, self._baselines))
+                # the windows are those of both runs: one of a type that
+                # the traces do not cut is still set here
+                box.setEnabled(checked or self._editable)
+            if self._editable:
+                self.table.cellWidget(row, _RESET).setEnabled(windows.has_own(name, self._baselines))
         self.table.blockSignals(False)
-        own = [name for name in names if model.has_own(name, self._baselines)]
+        own = [name for name in names if windows.has_own(name, self._baselines)]
         values = "window or baseline" if self._baselines else "window"
-        if own:
+        if not self._editable:
+            self.hint.setText("Check boxes: the types fitted.")
+        elif own:
             self.hint.setText(
                 f"{len(own)} of {len(names)} types have their own {values} (bold); the "
                 "others take that of all types. ↺ gives a type that of all types again."
             )
         else:
             self.hint.setText(
-                f"Every type takes the {values} of all types; a value changed in the table "
-                "gives a type its own."
+                f"Every type takes the {values} of all types; a value changed in the table, "
+                "or a window dragged on the traces, gives a type its own."
             )
         self._fit_height()
 
@@ -1194,35 +1276,35 @@ class WindowTable(QtWidgets.QWidget):
         self.table.setFixedHeight(header + rows * row + 2 * self.table.frameWidth())
         names = max(
             [self.fontMetrics().horizontalAdvance("Event type")]
-            + [self.fontMetrics().horizontalAdvance(f"{n} (no events)") for n in self.model.rows()
-               if not self.model.has_events(n)]
-            + [self.fontMetrics().horizontalAdvance(n) for n in self.model.rows()]
+            + [self.fontMetrics().horizontalAdvance(f"{n} (no events)") for n in self.checks.rows()
+               if not self.windows.has_events(n)]
+            + [self.fontMetrics().horizontalAdvance(n) for n in self.checks.rows()]
         )
         # the columns as wide as their contents ask, which the header
         # gives them only once it is laid out
         header = self.table.horizontalHeader()
         width = min(names, 200) + 60 + sum(
             max(self.table.sizeHintForColumn(column), header.sectionSizeHint(column))
-            for column in range(1, len(_HEADERS)) if not self.table.isColumnHidden(column)
+            for column in range(1, self.table.columnCount()) if not self.table.isColumnHidden(column)
         )
         scroll = self.table.verticalScrollBar().sizeHint().width() if self.table.rowCount() > 8 else 0
         self.table.setMinimumWidth(width + scroll + 2 * self.table.frameWidth())
 
     def _box_changed(self, name: str, column: int, value: float) -> None:
-        model = self.model
+        windows = self.windows
         if column == _START:
-            model.set_own_window(name, (value, model.window_of(name)[1]))
+            windows.set_own_window(name, (value, windows.window_of(name)[1]))
         elif column == _END:
-            model.set_own_window(name, (model.window_of(name)[0], value))
+            windows.set_own_window(name, (windows.window_of(name)[0], value))
         elif column == _BASE_START:
-            model.set_own_baseline(name, (value, model.baseline_of(name)[1]))
+            windows.set_own_baseline(name, (value, windows.baseline_of(name)[1]))
         else:
-            model.set_own_baseline(name, (model.baseline_of(name)[0], value))
+            windows.set_own_baseline(name, (windows.baseline_of(name)[0], value))
 
     def _item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
         if item.column() != _TYPE:
             return
-        self.model.set_checked(item.data(_NAME), item.checkState() == QtCore.Qt.CheckState.Checked)
+        self.checks.set_checked(item.data(_NAME), item.checkState() == QtCore.Qt.CheckState.Checked)
 
 
 class RelabelForm(QtWidgets.QWidget):
@@ -1770,18 +1852,29 @@ class ErtForm(QtWidgets.QWidget):
 
     The event types are those after the steps, which ``set_types``
     gives, in a table with the window of each and, with a method, the
-    baseline of each (``WindowTable``): the window and the baseline of
-    all types are pairs while every type is checked and none has its own
-    (see ``TypeWindows.trace_values``). A recipe whose baseline is given
-    without a method is given back as it is until the method changes.
+    baseline of each (``WindowTable``), where the windows are edited:
+    the window and the baseline of all types are pairs while every type
+    is checked and none has its own (see ``TypeChecks.trace_values``).
+    The windows are those of the templates too. A recipe whose baseline
+    is given without a method is given back as it is until the method
+    changes.
+
+    The margin (``margin_value``) is not a part of the recipe: the app
+    cuts the traces wider than their windows by it, to see them past
+    each window (``ErtRecipe.wide``), and saves and exports them cut to
+    the windows.
+
+    Args:
+        windows: The windows of the types, shared with the form of the
+            templates; None makes them.
 
     Signals:
-        changed: A field changed, or the event types.
+        changed: A field changed, the event types or their windows.
     """
 
     changed = QtCore.Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, windows: TypeWindows | None = None, parent=None):
         super().__init__(parent)
         layout = _form_layout(self)
         self.method = QtWidgets.QComboBox()
@@ -1789,15 +1882,44 @@ class ErtForm(QtWidgets.QWidget):
         self.method.addItem("Subtract the baseline", "baseline")
         self.method.addItem("z-score to the baseline", "z")
         self.method.setToolTip("What each trace is made relative to")
-        self.event_types = WindowTable(TypeWindows())
+        self.margin_share = QtWidgets.QSpinBox()
+        self.margin_share.setRange(0, 500)
+        self.margin_share.setSuffix(" %")
+        self.margin_share.setValue(round(MARGIN[0] * 100))
+        self.margin_share.setToolTip("The margin each side of a window, as a share of its length")
+        self.margin_least = QtWidgets.QDoubleSpinBox()
+        self.margin_least.setRange(0.0, 1e4)
+        self.margin_least.setDecimals(1)
+        self.margin_least.setSuffix(" s")
+        self.margin_least.setValue(MARGIN[1])
+        self.margin_least.setToolTip("The least margin each side of a window")
+        margin = QtWidgets.QHBoxLayout()
+        margin.addWidget(self.margin_share)
+        margin.addWidget(QtWidgets.QLabel("each side, at least"))
+        margin.addWidget(self.margin_least)
+        margin.addStretch(1)
+        self.margin_note = QtWidgets.QLabel(
+            "The traces are cut this much wider than their windows, to be seen past them; "
+            "what is saved and exported is cut to the windows."
+        )
+        self.margin_note.setWordWrap(True)
+        self.event_types = WindowTable(TypeChecks(windows), editable=True)
         layout.addRow("Relative to", self.method)
-        layout.addRow("Windows (s)", self.event_types)
+        layout.addRow("Margin", margin)
+        layout.addRow("", self.margin_note)
+        layout.addRow(QtWidgets.QLabel("<b>Windows (s)</b>, of the traces and the templates"))
+        layout.addRow(self.event_types)
         # the baseline of a recipe without a method, given back until the
         # method changes
         self._kept_baseline = False
         self.method.currentIndexChanged.connect(self._method_changed)
         self._method_changed()
         _watch(self)
+
+    @property
+    def checks(self) -> TypeChecks:
+        """The types that the traces take, over the shared windows."""
+        return self.event_types.checks
 
     def _method_changed(self, *_) -> None:
         self._kept_baseline = False
@@ -1808,8 +1930,13 @@ class ErtForm(QtWidgets.QWidget):
         number of events of each."""
         self.event_types.set_types(types, counts)
 
+    def margin_value(self) -> tuple:
+        """``(share, seconds)`` of the margin, as ``ErtRecipe.wide`` takes
+        it."""
+        return (self.margin_share.value() / 100.0, self.margin_least.value())
+
     def values(self) -> dict:
-        return self.event_types.model.trace_values(
+        return self.checks.trace_values(
             self.method.currentData(), keep_baseline=self._kept_baseline
         )
 
@@ -1817,7 +1944,7 @@ class ErtForm(QtWidgets.QWidget):
         self.method.setCurrentIndex(
             0 if recipe.method is None else self.method.findData(recipe.method)
         )
-        self.event_types.model.set_trace_recipe(recipe.window, recipe.baseline_window)
+        self.checks.set_trace_recipe(recipe.window, recipe.baseline_window)
         self._kept_baseline = recipe.method is None and recipe.baseline_window is not None
         self.changed.emit()
 
@@ -1828,17 +1955,22 @@ class TemplateForm(QtWidgets.QWidget):
 
     The event types are those after the steps, which ``set_types``
     gives, in a table with the window of each (``WindowTable``): the
-    window is that of all types while no checked type has its own, else
-    a dict of the window of each checked type (see
-    ``TypeWindows.template_values``).
+    windows are those of the traces, shown and not edited, and the check
+    boxes say which types are fitted. The window is that of all types
+    while no checked type has its own, else a dict of the window of each
+    checked type (see ``TypeChecks.template_values``).
+
+    Args:
+        windows: The windows of the types, shared with the form of the
+            traces; None makes them.
 
     Signals:
-        changed: A field changed, or the event types.
+        changed: A field changed, the event types or their windows.
     """
 
     changed = QtCore.Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, windows: TypeWindows | None = None, parent=None):
         super().__init__(parent)
         layout = _form_layout(self)
         self.pooling = QtWidgets.QComboBox()
@@ -1875,7 +2007,7 @@ class TemplateForm(QtWidgets.QWidget):
         self.min_events.setRange(0, 1_000_000)
         self.min_events.setValue(10)
         self.min_events.setToolTip("The fewest events of a type that a template is fitted from")
-        self.event_types = WindowTable(TypeWindows())
+        self.event_types = WindowTable(TypeChecks(windows), editable=False)
         self.per_event = QtWidgets.QCheckBox("Fit the scale of every event")
         self.per_event.setChecked(True)
         self.non_negative = QtWidgets.QCheckBox("Hold the scales at zero or above")
@@ -1888,7 +2020,8 @@ class TemplateForm(QtWidgets.QWidget):
         basis.addWidget(self.basis, 1)
         basis.addWidget(QtWidgets.QLabel("functions"))
         basis.addWidget(self.n_basis)
-        layout.addRow("Windows (s)", self.event_types)
+        layout.addRow(QtWidgets.QLabel("<b>Windows (s)</b>"))
+        layout.addRow(self.event_types)
         layout.addRow("Pooling", self.pooling)
         layout.addRow("Group levels", self.levels)
         layout.addRow("Penalty", self.penalty)
@@ -1904,6 +2037,11 @@ class TemplateForm(QtWidgets.QWidget):
         self.basis.currentIndexChanged.connect(self._enable)
         self._enable()
         _watch(self)
+
+    @property
+    def checks(self) -> TypeChecks:
+        """The types that the templates fit, over the shared windows."""
+        return self.event_types.checks
 
     def set_types(self, types, counts=None) -> None:
         """The event types after the steps of the events recipe, and the
@@ -1938,7 +2076,7 @@ class TemplateForm(QtWidgets.QWidget):
         return None if basis is None else (basis, self.n_basis.value())
 
     def values(self) -> dict:
-        windows = self.event_types.model.template_values()
+        windows = self.checks.template_values()
         return {
             "window": windows["window"],
             "pooling": self.pooling_value(),
@@ -1971,7 +2109,7 @@ class TemplateForm(QtWidgets.QWidget):
             self.basis.setCurrentIndex(self.basis.findData(recipe.basis[0]))
             self.n_basis.setValue(recipe.basis[1])
         self.min_events.setValue(recipe.min_events)
-        self.event_types.model.set_template_recipe(recipe.window, recipe.event_types)
+        self.checks.set_template_recipe(recipe.window, recipe.event_types)
         self.per_event.setChecked(recipe.per_event)
         self.non_negative.setChecked(recipe.non_negative)
         self._enable()
