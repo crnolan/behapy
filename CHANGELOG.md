@@ -244,7 +244,9 @@ preprocess again under a new derivative name.
   with one row per recording and signal, `der.fs(signal)`, `der.events`.
   `der.without(subject="s3", task=["a", "b"])` is the derivative without
   the recordings that have one of those values, and without their
-  events.
+  events; `der.without(("s4", "6", "cs", "1", "DMS"))` leaves out one
+  recording by the values of its names. The events of many recordings
+  are read faster (from 9 s to about 1 s for 200 recordings).
 - The stored columns are `(signal, quantity)`, where they were
   `(signal, channel, quantity)`. The dF/F of every method is `dff`: the
   joint fit and `debleach` stored it as `g_est`. `raw_fit` of the signal
@@ -317,6 +319,31 @@ preprocess again under a new derivative name.
   change; without them the same events are found. On simulated
   sessions, the first `mag` within 5 s after each `pel` unless `lp`
   comes between found 1,211 entries where 855 is right.
+- `find_events` matches the events of all recordings in one pass, 15
+  to 25 times faster with many recordings. A column of the events that
+  is empty for some types, such as a trial number that only some types
+  have, no longer loses the matches of their events: `find_events`
+  found nothing for a reference type without the column.
+- `keep_events(events, types, where, name=, others=)` keeps the events
+  of some types that meet a condition, such as `"1 <= trial <= 4"` or
+  `'after("pel") <= 3'`, under their type or a new one, and names the
+  others or leaves them out. The condition reads the columns of the
+  events, `onset`, `duration`, `number` and `count` (of each event among
+  those of its type in its recording), the names of its recording,
+  `after(...)` and `before(...)` (the seconds to the next, or since the
+  last, event of other types) and `during(...)` (whether it falls within
+  an event of another type); nothing in it runs as Python code.
+  `check_condition`, `condition_names`, `event_values` and
+  `condition_table` say what a condition reads, and for which events.
+- `event_ends(events, types, name)` adds an event at the end of each
+  event of some types, such as `CS_off` at the end of each `CS`.
+- `leave_out_events(events, picks)` leaves out events picked one by
+  one, by recording, type and onset, and raises when a pick no longer
+  matches an event (or warns, or ignores it).
+  `leave_out_stretches(frame, stretches, keep=)` leaves out stretches of
+  time of one recording or of all: the events in them, or the samples of
+  data, which become NaN as rejected samples do; with `keep`, what lies
+  outside a range of time too.
 - `extract_erts` runs with a window per event type. It
   raises for a recording that fails, where it logged a warning and
   returned the other recordings. A recording without events
@@ -445,10 +472,13 @@ preprocess again under a new derivative name.
 - `JobPool` keeps worker processes (`spawn`) that run calls with
   progress (`PROGRESS` stands for the callback), keeps their log records
   and warnings per job, and cancels a job by ending its worker.
-- `EventsRecipe` (steps `Relabel`, `FindEvents`, `CombineTypes`, `SelectTypes`, after
-  leaving out the recordings of the values in `exclude_levels`, with
-  their events and data, and the events of the types in
-  `exclude_types`),
+- `EventsRecipe` (steps `Relabel`, `FindEvents`, `CombineTypes`,
+  `SelectTypes`, `KeepEvents`, `EventEnds` and `LeaveOutEvents`, after
+  leaving out the recordings of the values in `exclude_levels` and the
+  recordings in `exclude_recordings`, with their events and data, the
+  events of the types in `exclude_types`, the stretches of time in
+  `exclude_stretches`, events and data, and what lies outside
+  `time_range`),
   `ErtRecipe` and `TemplateRecipe` (with `non_negative`) hold the
   arguments of an analysis;
   `run(derivative)` makes the calls and `to_script(derivative, output)`
@@ -480,6 +510,16 @@ preprocess again under a new derivative name.
   is drawn and named (`MARK_STYLES`). The dashboard draws from it.
 - `RecordingEditor.refresh_trace()` makes the trace again when the
   downsampling factor of the project has changed.
+- `behapy.workbench.event_steps` makes what the Events tab of the app
+  shows, as frames: the events after each step of a recipe
+  (`step_trail`, which reuses the steps that did not change), what each
+  step added and took, the step that made each type and from what
+  (`type_origins`), the session raster (`raster_layers`), where the
+  events of the events files go up to the runs (`accounting`) with a
+  draft of the methods text (`methods_text`), the matches and delays of
+  a find step (`find_preview`), the data around events (`event_rows`),
+  and how picks made on the events after some steps map to the events
+  before them (`map_picks`).
 
 ### The desktop app (preprocessing)
 
@@ -496,16 +536,12 @@ preprocess again under a new derivative name.
 - The event extraction tab runs the recipes of the workbench on a
   derivative: the data (the derivative, the signal, dF/F or z, and the
   error of `Derivative.dff` when the recordings were normalised with
-  different methods, with the choice to analyse them together); the
-  event types of the events files with their numbers of events, and the
-  values of each recording level that has more than one (subject,
-  session, task, run, label) with their numbers of recordings, in one
-  tree, each checked to keep it or unchecked to leave it out before the
-  steps: a type with its events, a value with its recordings, their
-  events and their data; the
-  events recipe, its steps made in forms (rename by a recording level,
-  find events, combine types into a new one, keep some types) and the events per recording
-  and type after them (a step that fails says why); the event-related
+  different methods, with the choice to analyse them together), the recordings as a grid
+  of two recording levels (subjects by sessions, say), each recording
+  and each row or column checked to keep it or unchecked to leave it
+  out with its events and data, and the part of each recording
+  analysed, the whole or from one minute to another; the events and
+  their steps (the Events tab, below); the event-related
   traces, shown as the mean per type with the standard error or the
   standard deviation, over the events or over the means of units (the
   recordings, or the values of a recording level such as the subjects,
@@ -522,9 +558,8 @@ preprocess again under a new derivative name.
   and skipped, the scales and their distribution, and what the fit
   used. The forms of the runs fold away to give the views the width. A run takes
   place in a worker process, with progress, the time left at its pace so
-  far, and cancel. The data, the
-  events and the saved analyses are panes one above the other on the
-  left; each tab of results on the right has the form of its run beside
+  far, and cancel. The data and the saved analyses are panes one above
+  the other on the left; each tab of results on the right has the form of its run beside
   the view. The event types of the templates are a table to check, of
   the types after the steps, with All and None; a type that a step adds
   comes checked. With "A window per event type", the table has the start
@@ -532,6 +567,27 @@ preprocess again under a new derivative name.
   above until it is changed. The traces or templates shown are greyed out, with a
   note of what changed (the data, the events or the run form), once
   they are not what a run with the choices of now would give.
+- The Events tab, first of the results, shows the events of every
+  recording as a raster, a row per recording and a lane per type of the
+  events files, long events as bands, rejected data hatched and the
+  recordings left out in grey, after any step. The event types of the
+  events files are checked to keep them, with their numbers of events.
+  The steps are cards that say what each does as a sentence ("For each
+  pel, the first mag after it, within 5 s → REWmag") and what it added
+  and took; one is added, edited, moved or removed in place, and a step
+  that fails says why on its card. A step is edited beside a preview: a
+  find step with the links it makes in one recording, the delays sorted,
+  their histogram (with a tolerance to drag) and the share found per
+  recording; a keep step with the data around each event, those kept
+  above the others, the mean of each and the response by what the
+  condition reads. Events are picked out by hand, by a drag or Alt and a
+  click, with a reason, and kept as a step on the types of the events
+  files, or a stretch of time is left out, events and data. Under the
+  raster, the types after the steps (the step that made each, their
+  numbers, whether the traces and the templates take them), the events
+  per recording, and where the events go, from the events files to the
+  runs, with a draft of the methods text to copy. With more than 40,000
+  events the steps run in a thread and the window answers at once.
 - Under the views, the trace of one recording (chosen in a list, or by a
   click in the table of the recordings) is drawn with its events, as a
   raster above the trace (a row per type) or as spans on it (the window
