@@ -488,9 +488,11 @@ def _natural(value: str):
 
 
 def _plot(widget: pg.GraphicsLayoutWidget, row: int, col: int, **kwargs) -> pg.PlotItem:
-    plot = widget.addPlot(row=row, col=col, **kwargs)
+    # without a context menu from the start: each menu holds combo boxes,
+    # each of which takes a precise timer on Windows, and past the few a
+    # process may have, Qt warns of each it makes coarse
+    plot = widget.addPlot(row=row, col=col, enableMenu=False, **kwargs)
     plot.hideButtons()
-    plot.setMenuEnabled(False)
     return plot
 
 
