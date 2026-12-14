@@ -18,7 +18,7 @@ Level 1: statistics, then solve
     exactly, so pooled templates keep one intercept per recording). The statistics are kept per
     recording, so shrinkage or partial pooling can be added at the solve step without touching the
     data again. ``TemplateStatistics.project`` (or ``basis=`` at accumulation) applies a smooth
-    basis per event type (``bspline_basis``, ``raised_cosine_basis``).
+    basis per event type (``bspline_basis``, ``raised_cosine_basis``, ``break_basis``).
 
 Level 2: clusters
     ``fit_event_scales`` solves each cluster of events with overlapping windows (connected
@@ -73,6 +73,7 @@ __all__ = [
     "fit_event_scales",
     "bspline_basis",
     "raised_cosine_basis",
+    "break_basis",
 ]
 
 
@@ -237,6 +238,179 @@ def raised_cosine_basis(offsets: np.ndarray, n_basis: int) -> np.ndarray:
     return np.where(np.abs(u) < 1, np.cos(0.5 * np.pi * u) ** 2, 0.0)
 
 
+def _segment_count(length: float, first: float, growth: float, widest: float, after_break: bool) -> float:
+    """Number of knot intervals (not rounded) that the spacing rule of ``break_basis`` puts
+    into a segment of ``length``."""
+    if not after_break:
+        return length / widest
+    reach = (widest - first) / growth  # time since the break at which the spacing stops growing
+    if length <= reach:
+        return np.log1p(growth * length / first) / growth
+    return np.log(widest / first) / growth + (length - reach) / widest
+
+
+def _segment_knots(
+    length: float, k: int, first: float, growth: float, widest: float, after_break: bool
+) -> np.ndarray:
+    """The ``k - 1`` interior knots of a segment with ``k`` intervals, as times since its start."""
+    if k <= 1:
+        return np.zeros(0)
+    if not after_break:
+        return np.linspace(0.0, length, k + 1)[1:-1]
+    total = _segment_count(length, first, growth, widest, True)
+    reach = (widest - first) / growth
+    at_reach = np.log(widest / first) / growth
+    c = total * np.arange(1, k) / k  # equal steps of the cumulative count
+    grow = first * np.expm1(growth * np.minimum(c, at_reach)) / growth
+    return np.where(c <= at_reach, grow, reach + (c - at_reach) * widest)
+
+
+def _break_knots(
+    lo: float,
+    hi: float,
+    n_basis: int,
+    breaks: Sequence[float] = (0.0,),
+    first: float = 1.0,
+    ratio: float = 1.5,
+    degree: int = 3,
+    multiplicity: int = 3,
+) -> np.ndarray:
+    """Knot vector of ``break_basis`` for a window from ``lo`` to ``hi``, with ``degree + 1``
+    knots at each end. The arguments are those of ``break_basis``, in one unit."""
+    if not first > 0:
+        raise ValueError(f"first must be above 0, got {first}")
+    if not ratio > 1:
+        raise ValueError(f"ratio must be above 1, got {ratio}")
+    if not 1 <= multiplicity <= degree + 1:
+        raise ValueError(f"multiplicity must be from 1 to degree + 1 = {degree + 1}, got {multiplicity}")
+    if not lo < hi:
+        raise ValueError("The window needs at least two distinct offsets")
+    breaks = sorted({float(b) for b in breaks if lo < b < hi})
+    edges = [lo] + breaks + [hi]
+    lengths = np.diff(edges)
+    after = [i > 0 for i in range(len(lengths))]
+    k_total = n_basis - degree - (multiplicity - 1) * len(breaks)
+    if k_total < len(lengths):
+        least = degree + 1 + multiplicity * len(breaks)
+        raise ValueError(
+            f"{n_basis} functions are too few for {len(breaks)} breaks of multiplicity "
+            f"{multiplicity} inside the window; at least {least} are needed"
+        )
+    growth = ratio - 1.0
+    span = float(hi - lo)
+
+    def counts(growth, widest):
+        return np.array([_segment_count(L, first, growth, widest, a) for L, a in zip(lengths, after)])
+
+    def bisect(low, high, too_many):
+        a, b = np.log(low), np.log(high)
+        for _ in range(80):
+            m = 0.5 * (a + b)
+            a, b = (m, b) if too_many(np.exp(m)) else (a, m)
+        return float(np.exp(0.5 * (a + b)))
+
+    if counts(growth, span).sum() <= k_total:
+        widest = bisect(first, span, lambda w: counts(growth, w).sum() > k_total)
+    else:
+        # Too few functions for the rule: the spacing grows faster, so that the knots at the
+        # breaks stay dense and the resolution is lost far from them.
+        widest = span
+        growth = bisect(growth, 1e4, lambda g: counts(g, span).sum() > k_total)
+    want = counts(growth, widest)
+    want *= k_total / want.sum()
+    k = np.maximum(1, np.floor(want)).astype(int)
+    while k.sum() < k_total:  # largest remainders
+        k[np.argmax(want - k)] += 1
+    while k.sum() > k_total:
+        k[np.argmax(np.where(k > 1, k - want, -np.inf))] -= 1
+    interior = []
+    for i, (L, a_) in enumerate(zip(lengths, after)):
+        interior += list(edges[i] + _segment_knots(L, int(k[i]), first, growth, widest, a_))
+        if i < len(breaks):
+            interior += [breaks[i]] * multiplicity
+    return np.r_[[lo] * (degree + 1), interior, [hi] * (degree + 1)]
+
+
+def break_basis(
+    offsets: np.ndarray,
+    n_basis: int,
+    breaks: Sequence[float] = (0.0,),
+    *,
+    first: float = 1.0,
+    ratio: float = 1.5,
+    degree: int = 3,
+    multiplicity: int = 3,
+) -> np.ndarray:
+    """B-splines with knots dense just after each break, evaluated at ``offsets``.
+
+    For an event whose response is sharp at its onset or offset and slow in between, on a
+    window of many samples: a long event, such as a cue of a minute or two, with a burst when
+    it starts, a sustained level while it lasts and a change when it ends. ``bspline_basis``
+    spaces its knots evenly, which suits a response that is smooth over the whole window; over
+    a long window its knots are far apart, so a sharp burst is smoothed away and part of it is
+    moved before the onset. Here the knots are packed just after each break (the onset, and
+    the offset of an event of fixed duration) and spread out with the time since the break,
+    and the knot at each break is repeated ``multiplicity`` times, so that the template can
+    turn sharply there.
+
+    After a break the knot spacing is ``first`` samples and grows by ``ratio - 1`` times the
+    time since the break (so by about the factor ``ratio`` from one interval to the next), up
+    to a widest spacing that is then kept; before the first break the spacing is the widest
+    one. The widest spacing is the one that gives ``n_basis`` functions. When the functions
+    are too few for that even with a widest spacing of the whole window, the spacing grows
+    faster than ``ratio`` instead: the knots at the breaks stay dense and the resolution is
+    lost far from them. Each segment between breaks gets a whole number of intervals, and its
+    knots are placed at equal steps of the count of intervals that the rule gives.
+
+    On simulated two-minute events at 15.9 Hz, with a burst that peaks 0.3 s after the onset,
+    a sustained level and a fall at the offset, 24 to 32 functions with breaks at the onset
+    and the offset recovered the burst (16 functions recovered three quarters of it), and more
+    functions only added variance. A window of a few tens of samples needs no basis: one free
+    value per offset (None in a ``basis`` dict) fits it.
+
+    Limits: the break at the offset needs the duration of the event, so events whose duration
+    varies from one to the next are not covered (their offset is not at a fixed place in the
+    window). A break at the first offset of the window is ignored, so a window that starts at
+    the onset has no dense knots there. The defaults of ``first`` and ``ratio`` were chosen on
+    simulated data with a burst that peaks 0.3 s after the onset, at 15.9 Hz.
+
+    Args:
+        offsets: The sample offsets of the window, as for ``bspline_basis``. The window runs
+            from the smallest to the largest.
+        n_basis: The number of basis functions.
+        breaks: The breaks in samples relative to the onset, not necessarily whole numbers:
+            ``(0.0,)`` for the onset, ``(0.0, duration * fs)`` for an event of a fixed
+            ``duration`` in seconds. A break that is not strictly between the smallest and the
+            largest offset is ignored, and a break given more than once counts once.
+        first: The knot spacing at a break, in samples; about one sample or more, since with
+            a smaller spacing the narrowest functions fall between samples and the basis can
+            lose rank.
+        ratio: The growth of the knot spacing from one interval to the next after a break, at
+            least; above 1.
+        degree: The degree of the splines.
+        multiplicity: How often the knot at a break is repeated, from 1 to ``degree + 1``. With
+            ``degree`` (the default, with cubic splines) the slope and the curvature of the
+            template can jump at a break and its value stays continuous; with ``degree + 1``
+            the value can jump as well, at a higher condition number of the basis; 1 is an
+            ordinary knot.
+
+    Returns:
+        An array of shape (len(offsets), n_basis) whose rows sum to 1.
+
+    Raises:
+        ValueError: If ``n_basis`` is too small for the breaks and their multiplicity (at
+            least ``degree + 1 + multiplicity * m`` are needed, with ``m`` the number of
+            breaks inside the window; the message gives the number), or an argument is out of
+            its range.
+    """
+    x = np.asarray(offsets, dtype=float)
+    knots = _break_knots(x.min(), x.max(), n_basis, breaks, first, ratio, degree, multiplicity)
+    B = BSpline.design_matrix(x, knots, degree).toarray()
+    if B.shape[1] != n_basis:
+        raise AssertionError(f"{B.shape[1]} functions for {n_basis} asked")
+    return B
+
+
 # --------------------------------------------------------------------------------------------
 # Level 1: sufficient statistics
 # --------------------------------------------------------------------------------------------
@@ -263,7 +437,8 @@ class TemplateStatistics:
         fs: sampling rate.
         basis: (n_offsets, n_coef) basis applied to every type; or a list with one basis per
             event type, in the order of ``event_types``, each with a row per offset of that
-            type's window; or None (FIR, identity).
+            type's window (the identity for a type given None in a dict of bases); or None
+            (FIR, identity).
         A: (R, q, q); b: (R, q); yy: (R,) sum of y^2 over valid samples.
         yy_in_window, n_in_window: (R,) over valid samples inside any event window (the rows
             the fit without an intercept uses, as the dense code).
@@ -449,20 +624,26 @@ def _bases(basis, event_types: list, offsets: np.ndarray, in_window) -> tuple:
 
     Returns ``(basis, Tb)``: ``basis`` as one array or a list of one array per event type,
     and ``Tb`` the sparse (n FIR columns, n coefficient columns) block-diagonal map; or
-    ``(None, None)`` without a basis.
+    ``(None, None)`` without a basis. In a dict, None or a missing type stands for the
+    identity (one free value per offset of the type's window); a dict that gives no type an
+    array is no basis.
     """
     if basis is None:
         return None, None
     E = len(event_types)
     if isinstance(basis, Mapping):
-        missing = [e for e in event_types if e not in basis]
-        if missing:
-            raise ValueError(f"No basis for the event types {missing}")
-        blocks = [np.asarray(basis[e], dtype=float) for e in event_types]
-        for e, B in zip(event_types, blocks):
-            n = int(in_window[event_types.index(e)].sum()) if in_window is not None else offsets.size
+        if all(basis.get(e) is None for e in event_types):
+            return None, None
+        blocks = []
+        for i, e in enumerate(event_types):
+            n = int(in_window[i].sum()) if in_window is not None else offsets.size
+            if basis.get(e) is None:
+                blocks.append(np.eye(n))
+                continue
+            B = np.asarray(basis[e], dtype=float)
             if B.ndim != 2 or B.shape[0] != n:
                 raise ValueError(f"basis of {e!r} has shape {B.shape} for {n} offsets")
+            blocks.append(B)
         stored = blocks
     else:
         if in_window is not None:
@@ -511,7 +692,8 @@ def template_statistics(
         basis: optional (n_offsets, n_coef) basis applied per chunk (same result as
             ``.project(basis)`` on FIR statistics, with q^2 instead of p^2 memory); or a dict
             with one basis per event type, each with a row per offset of that type's window
-            (needed with a window per event type).
+            (needed with a window per event type), where None or a missing type is the identity
+            (one free value per offset) and a dict that gives no type an array is no basis.
         chunk_size: samples per accumulation chunk (None: whole recording at once). Memory per
             chunk is O(events in chunk x offsets) for the sparse design plus ``chunk_size`` floats.
         progress: optional ``progress(done, total, key)``, called after each recording with

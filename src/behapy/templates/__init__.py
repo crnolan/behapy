@@ -32,8 +32,8 @@ The functions here are built on the solvers of
 memory independent of the amount of data. Those modules have their own
 conventions (``data.attrs["fs"]``, an ``event_id`` column, templates
 named ``beta`` with a level ``event``) and are reached under their own
-names; of them only ``bspline_basis`` and ``raised_cosine_basis`` are
-exported here, for the argument ``basis``.
+names; of them only ``bspline_basis``, ``raised_cosine_basis`` and
+``break_basis`` are exported here, for the argument ``basis``.
 """
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ import pandas as pd
 from ..events import _checked_progress, check_events
 from . import pooling as _pl
 from . import solvers as _sv
-from .solvers import bspline_basis, raised_cosine_basis
+from .solvers import break_basis, bspline_basis, raised_cosine_basis
 
 __all__ = [
     "DEFAULT_LEVELS",
@@ -56,6 +56,7 @@ __all__ = [
     "Shrink",
     "TemplateFit",
     "TwoLevelFit",
+    "break_basis",
     "bspline_basis",
     "build_templates",
     "event_weights",
@@ -101,7 +102,11 @@ class Shrink:
     on the squared difference. A penalty is in units of events: a
     penalty of 60 weighs the template of the group like 60 events of the
     recording. 0 leaves the recording free, as ``"recording"`` does, and
-    infinity ties it to its group.
+    infinity ties it to its group. With a basis (the argument ``basis``
+    of ``build_templates``) the penalty is still in units of events:
+    each basis is made orthonormal, so that the penalty weighs the
+    squared difference of the templates over their samples, as without
+    a basis.
 
     Attributes:
         levels: The grouping of the recordings: as in ``Group``, or a
@@ -120,8 +125,14 @@ class Shrink:
             group to all recordings). Each value is one number, or one
             number per event type in the order of ``event_types``
             (sorted, when that is None). One number alone is used for
-            every edge. 0 is no pooling at that edge, ``inf`` full
-            pooling.
+            every edge and every event type. With events nested in
+            longer events, such as rewards during a long cue, one
+            penalty for both types can move differences between the
+            recordings in the template of the long event into the
+            template of the short one, where the long event is pooled
+            more than its recordings warrant; ``"cv"``, which chooses a
+            penalty per event type, and one number per event type avoid
+            it. 0 is no pooling at that edge, ``inf`` full pooling.
         block_s: The length in seconds of the time blocks of the
             cross-validation, counted from the first sample of each
             recording. The statistics are accumulated per block also
@@ -471,12 +482,62 @@ def _as_lists(penalties: Optional[list]) -> Optional[list]:
     return [[float(value) for value in edge] for edge in penalties]
 
 
+# A basis whose condition number is above this does not have full
+# column rank for Shrink.
+_MAX_CONDITION = 1e10
+
+
+def _orthonormal_bases(basis, types: list):
+    """``basis`` with each array replaced by the Q of its reduced QR.
+
+    The Q has the span of the array and orthonormal columns, so that a
+    penalty on the difference of coefficients is the penalty on the
+    difference of templates over their samples. One array stays one
+    array; a dict becomes a dict over ``types``, with None for a type
+    that has None or is missing. An array that is not two-dimensional
+    is left as it is, for the statistics to refuse.
+
+    Raises:
+        ValueError: If an array has values that are not finite or does
+            not have full column rank.
+    """
+    if basis is None:
+        return None
+
+    def orthonormal(B, whose):
+        B = np.asarray(B, dtype=float)
+        if B.ndim != 2:
+            return B
+        if not np.isfinite(B).all():
+            raise ValueError(f"The basis {whose} has values that are not finite")
+        n, k = B.shape
+        s = np.linalg.svd(B, compute_uv=False) if k <= n and k else np.zeros(1)
+        if k == 0 or k > n or not s[-1] > 0 or s[0] / s[-1] > _MAX_CONDITION:
+            raise ValueError(
+                f"The basis {whose} ({n} offsets, {k} functions) does not have "
+                "full column rank, which Shrink needs: give fewer functions or "
+                "functions that are linearly independent"
+            )
+        return np.linalg.qr(B, mode="reduced")[0]
+
+    if isinstance(basis, Mapping):
+        return {
+            e: None if basis.get(e) is None else orthonormal(basis[e], f"of {e!r}")
+            for e in types
+        }
+    return orthonormal(basis, "for every event type")
+
+
 def _shrunk_templates(
-    data, events, window, fs, shrink: Shrink, weights, event_types, progress=None
+    data, events, window, fs, shrink: Shrink, weights, event_types, progress=None,
+    basis=None,
 ) -> TemplateFit:
     """Templates per recording, shrunk along the tree of ``shrink.levels``.
 
     ``data``, ``events`` and ``weights`` are in the form of the solvers.
+    With ``basis``, each array is replaced by an orthonormal basis of
+    its span (``_orthonormal_bases``), and the templates are returned
+    over the offsets of each type's window, as without a basis.
     """
     id_names = list(data.index.names[:-1])
     tree_levels = _grouping_levels(shrink.levels, id_names, "shrink")
@@ -501,6 +562,7 @@ def _shrunk_templates(
         block_s=shrink.block_s,
         folds=shrink.folds,
     )
+    basis = _orthonormal_bases(basis, types)
 
     def nothing_fitted(types, penalties):
         return TemplateFit(
@@ -531,6 +593,7 @@ def _shrunk_templates(
             event_scales=weights,
             valid=None,
             event_types=types,
+            basis=basis,
             progress=progress,
         )
 
@@ -569,22 +632,35 @@ def _shrunk_templates(
     col_type = stats.col_type
     solution = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type)
     beta = solution.beta
+    bases = stats.type_bases()
+
+    def values(coefficients):
+        """Templates over the offsets of each type's window, one row per
+        row of ``coefficients``."""
+        if bases is None:
+            return coefficients
+        return np.concatenate(
+            [coefficients[:, col_type == i] @ B.T for i, B in enumerate(bases)],
+            axis=1,
+        )
+
+    n_offsets = len(stats.offsets)
     if stats.in_window is None:
         offsets_s = stats.offsets / stats.fs
         columns = {}
     else:
-        # a window per event type: the offset and the type of every column
-        offsets_s = stats.offsets[stats.columns % len(stats.offsets)] / stats.fs
-        columns = {"col_type": col_type}
+        # a window per event type: the offset and the type of every value
+        offsets_s = stats.offsets[stats.columns % n_offsets] / stats.fs
+        columns = {"col_type": stats.columns // n_offsets}
     if stats.id_names:
         templates = _pl.templates_series(
-            beta, stats.keys, stats.id_names, types, offsets_s, **columns
+            values(beta), stats.keys, stats.id_names, types, offsets_s, **columns
         )
     else:
         # one recording without recording levels: templates_series needs
         # a level to key the recording by
         templates = _pl.templates_series(
-            beta, [(0,)], ["recording"], types, offsets_s, **columns
+            values(beta), [(0,)], ["recording"], types, offsets_s, **columns
         ).droplevel("recording")
     # templates_series returns the recordings in the order of the data
     # and the event types in the order of ``types``; the result is
@@ -596,11 +672,13 @@ def _shrunk_templates(
     for names, keys, nodes in zip(tree_levels, level_keys, solution.nodes):
         group_templates.append(
             _own_names(
-                _pl.templates_series(nodes, keys, names, types, offsets_s, **columns).sort_index()
+                _pl.templates_series(
+                    values(nodes), keys, names, types, offsets_s, **columns
+                ).sort_index()
             )
         )
     root = _pl.templates_series(
-        solution.nodes[-1], [(0,)], ["all"], types, offsets_s, **columns
+        values(solution.nodes[-1]), [(0,)], ["all"], types, offsets_s, **columns
     )
     group_templates.append(_own_names(root.droplevel("all").sort_index()))
     n_events, n_unmatched = _counts(stats)
@@ -687,15 +765,29 @@ def build_templates(
             event window enter the fit. ``Shrink`` needs True.
         basis: Optional array of shape (number of offsets in the window,
             number of basis functions), used for every event type: the
-            template is ``basis @ coefficients`` (see ``bspline_basis``
-            and ``raised_cosine_basis``). With a window per event type,
-            a dict with one such array per event type fitted, each with
-            a row per offset of the window of its type. None fits one
-            free value per offset. Not available with ``Shrink``.
+            template is ``basis @ coefficients`` (see ``bspline_basis``,
+            ``raised_cosine_basis`` and ``break_basis``). Or a dict with
+            a basis per event type: an array with a row per offset of
+            the window of that type, or None for one free value per
+            offset of that type; a type missing from the dict has None.
+            With a window per event type the basis is such a dict. None,
+            or a dict without an array for any type fitted, fits one
+            free value per offset of every type. A type whose window
+            has a few tens of samples needs no basis; a long window is
+            better served by ``break_basis`` than by one free value per
+            offset or by the uniform knots of ``bspline_basis``. With
+            ``Shrink`` each array is replaced by an orthonormal basis of
+            the same span (the Q of its QR), so that the penalty weighs
+            the difference between templates over their samples, as it
+            does without a basis: the templates do not depend on which
+            basis of a span is given, and each array needs full column
+            rank.
         min_events: A template value is fitted only if more than this
             many valid samples of the pooled recordings have an event at
             its offset; other offsets are left out of the result. With a
-            basis, an event type is fitted if any of its offsets passes.
+            basis (an array, or a dict with an array for any type
+            fitted), every event type, those with None included, is
+            fitted if any of its offsets passes.
             Not used with ``Shrink``, which returns every offset of
             every event type for every recording.
         weights: Optional weight per event, a Series of finite numbers
@@ -737,24 +829,26 @@ def build_templates(
             has more than one column or times that do not increase on
             the sampling grid; a window of a dict is not ``(start,
             end)`` with start before end or holds no sample offset, or a
-            type in ``event_types`` has no window in it; or ``weights``
-            or ``basis`` do not fit.
-        NotImplementedError: With ``Shrink`` and ``intercept=False`` or
-            a basis.
+            type in ``event_types`` has no window in it; ``weights``
+            or ``basis`` do not fit; or, with ``Shrink``, an array of
+            ``basis`` does not have full column rank.
+        NotImplementedError: With ``Shrink`` and ``intercept=False``.
     """
     pooling = _pooling_value(pooling)
     progress = _checked_progress(progress)
+    if isinstance(basis, Mapping) and all(b is None for b in basis.values()):
+        basis = None
     data_s, events_s, weights_s = _for_solvers(data, events, fs, weights)
     window = _window_value(window)
     event_types = _window_types(window, events_s, event_types)
     if isinstance(pooling, Shrink):
-        if not intercept or basis is not None:
+        if not intercept:
             raise NotImplementedError(
-                "Shrink needs the intercept per recording (intercept=True) "
-                "and is not available with a basis"
+                "Shrink needs the intercept per recording (intercept=True)"
             )
         return _shrunk_templates(
-            data_s, events_s, window, fs, pooling, weights_s, event_types, progress
+            data_s, events_s, window, fs, pooling, weights_s, event_types, progress,
+            basis=basis,
         )
     if pooling == "all":
         by = None
@@ -846,7 +940,15 @@ def fit_event_scales(
         non_negative: If True (the default), every scale is zero or
             above, and a scale of 0 is one held at that bound. If False,
             the scales are the unconstrained least-squares solution,
-            negative ones included, as in earlier versions.
+            negative ones included, as in earlier versions. When the
+            response to a single event is small against the noise,
+            holding the scales at zero or above raises their mean,
+            because the negative half of the noise is cut off: on
+            simulated rewards of 0.66% dF/F in noise of about 1% dF/F,
+            24% of the scales were at zero and the mean of the scales
+            was 1.22 times the true mean, against 1.01 with False.
+            Where the mean scale of a condition is the result, False is
+            the unbiased choice.
         progress: None, or a function called as ``progress(done, total,
             recording)`` after each recording: ``done`` recordings of
             ``total``, and ``recording`` the tuple of the values of its
@@ -957,7 +1059,10 @@ def two_level_fit(
             scale of every event. If False, only the templates are
             fitted.
         non_negative: As in ``fit_event_scales``: if True (the
-            default), every scale is zero or above. Not used when
+            default), every scale is zero or above, which raises the
+            mean of the scales when single responses are small against
+            the noise; where the mean scale of a condition is the
+            result, False is the unbiased choice. Not used when
             ``per_event`` is False.
         progress: As in ``build_templates``, passed to both calls, so
             that ``done`` counts the recordings again for level 2.
