@@ -41,12 +41,14 @@ from behapy.desktop import main  # noqa: E402
 from behapy.desktop import analysis as analysis_module  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
+from behapy.desktop.events_tab import USE_EVENT_TYPES  # noqa: E402
 from behapy.desktop.icon import ICON_SIZES, app_icon, set_app_id  # noqa: E402
 from behapy.desktop.recipe_forms import (  # noqa: E402
     BASE_END,
     BASE_START,
     CHECK_TYPES,
     END,
+    NO_TYPES,
     RESET,
     START,
     STEP_FORMS,
@@ -56,6 +58,7 @@ from behapy.desktop.recipe_forms import (  # noqa: E402
     TypeBases,
     TypeChecks,
     TypeWindows,
+    USE_TYPES,
     WindowTable,
     WindowTextDialog,
     basis_text,
@@ -765,6 +768,12 @@ def _cut_every_type(w: AnalysisWindow) -> None:
     w.ert_form.event_types.all_button.click()
 
 
+def _use_every_type(w: AnalysisWindow) -> None:
+    """Check every event type of the events files in the Events tab, whose
+    types are opt-in."""
+    w.events_tab.types_card.all_button.click()
+
+
 def test_the_forms_give_the_recipes_back(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
@@ -786,6 +795,7 @@ def test_the_forms_give_the_recipes_back(analysis, tmp_path):
 def test_the_data_and_the_events(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     assert w.derivative_box.currentText() == "d"
     assert w.signal_box.currentText() == "sig"
     assert w.recordings_grid.keys == [tuple(k[:5]) for k in pre.recordings.index]
@@ -835,17 +845,49 @@ def test_the_event_types_left_out(analysis, tmp_path):
     counts = raw.value_counts()
     types = sorted(set(raw))
     assert w.raw_types() == types
-    card = w.events_tab.types_card
-    # the types of the events files, each with its number of events, all kept
+    card, tab = w.events_tab.types_card, w.events_tab
+    # the types of the events files, each with its number of events, are
+    # opt-in: with no saved steps none is checked, and every event is left out
     assert list(card.boxes) == types
     assert [box.text() for box in card.boxes.values()] == [f"{n}  {counts[n]:,}" for n in types]
-    assert all(box.isChecked() for box in card.boxes.values())
+    assert not any(box.isChecked() for box in card.boxes.values())
+    assert w.excluded_types == set(types) and w.types_opt_in()
+    assert w.events_recipe() == type(EVENTS)(exclude_types=types)
+    assert card.checked() == []
+    # hints where the events would be: the card, the raster, the types
+    # after the steps, the forms and the views of the runs
+    assert card.note.text().startswith(f"{USE_EVENT_TYPES}: none is checked")
+    assert w.events_message.text() == "No events: no type of the events files is checked."
+    assert tab.no_types.isVisibleTo(tab) and USE_EVENT_TYPES in tab.no_types.text()
+    assert tab.type_checks == {} and tab.types_table.rowCount() == 0
+    assert tab.types_hint.isVisibleTo(tab) and USE_EVENT_TYPES in tab.types_hint.text()
+    assert len(tab.layers.grey_ticks[0]) + len(tab.layers.grey_spans[0]) == len(pre.events)
+    assert w.windows.types() == [] and w.no_types()
+    for kind in ("erts", "templates"):
+        button = getattr(w, f"run_{kind}_button")
+        assert button.text() == USE_TYPES and not button.isEnabled()
+        assert not w.run(kind) and w.job is None and w.state.text() == NO_TYPES
+    assert w.ert_form.event_types.hint.text() == NO_TYPES
+    assert w.template_form.event_types.hint.text() == NO_TYPES
+    assert w.ert_view.hint.text() == NO_TYPES
+    assert w.ert_view.panels.empty_text() == NO_TYPES
+    # one checked: its events, and the hints go
+    card.boxes["pel"].setChecked(True)
+    assert w.excluded_types == set(types) - {"pel"}
+    assert card.note.text().startswith(f"{len(types)} types in 2 recordings, 1 checked")
+    assert w.events_message.text() == f"{counts['pel']} events of 1 types (llp, mag, rlp left out)."
+    assert not tab.no_types.isVisibleTo(tab) and list(tab.type_checks) == ["pel"]
+    assert not tab.types_hint.isVisibleTo(tab) and tab.types_table.rowCount() == 1
+    assert w.windows.types() == ["pel"] and not w.no_types()
+    assert w.run_templates_button.text() == "Run the templates" and w.run_templates_button.isEnabled()
+    assert w.run_erts_button.text() == CHECK_TYPES
+    assert w.ert_view.hint.text().startswith(CHECK_TYPES)
+    # All and None check and uncheck every type
+    card.all_button.click()
+    assert w.excluded_types == set() and all(box.isChecked() for box in card.boxes.values())
     assert w.events_recipe() == type(EVENTS)()
-    # unchecked, all of them, and checked again
-    for box in card.boxes.values():
-        box.setChecked(False)
-    assert w.excluded_types == set(types)
-    assert w.events_message.text().startswith("0 events")
+    card.none_button.click()
+    assert w.excluded_types == set(types) and card.checked() == []
     for box in card.boxes.values():
         box.setChecked(True)
     assert w.excluded_types == set()
@@ -882,9 +924,70 @@ def test_the_event_types_left_out(analysis, tmp_path):
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
 
 
+def test_the_checks_of_the_events_files_saved_read_again_and_in_another_derivative(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    dataset = pre.dataset
+    w = analysis(tmp_path)
+    card = w.events_tab.types_card
+    types = w.raw_types()
+    assert card.checked() == [] and w.types_opt_in()
+    # two checked, without a step: the runs take them
+    card.boxes["pel"].setChecked(True)
+    card.boxes["mag"].setChecked(True)
+    kept = EventsRecipe(exclude_types=sorted(set(types) - {"mag", "pel"}))
+    assert w.events_recipe() == kept and w.windows.types() == ["mag", "pel"]
+    # read again, the checks stay; a type new to the events files comes unchecked
+    w.refresh()
+    assert card.checked() == ["mag", "pel"]
+    events_file = dataset.events_path(REC)
+    with events_file.open("a") as f:
+        f.write("291.0,0.1,newlp\n")
+    w.refresh()
+    assert "newlp" in card.boxes and not card.boxes["newlp"].isChecked()
+    assert card.checked() == ["mag", "pel"] and "newlp" in w.events_recipe().exclude_types
+    # saved without a step and opened again: exactly its checks
+    _cut_every_type(w)
+    assert _run(w, "erts").state is JobState.DONE
+    assert w.save_analysis("checks")
+    w.wait_for_analyses()
+    other = analysis(tmp_path)
+    assert other.events_tab.types_card.checked() == []
+    assert other.open_analysis("checks")
+    assert other.steps == [] and other.events_tab.types_card.checked() == ["mag", "pel"]
+    assert other.events_recipe() == w.events_recipe() and not other.types_opt_in()
+    assert other.recipe("erts") == w.recipe("erts")
+    # a type that its recipe does not leave out comes checked, as its
+    # script keeps it; in the first window, still opt-in, unchecked
+    with events_file.open("a") as f:
+        f.write("292.0,0.1,newer\n")
+    other.refresh()
+    assert other.events_tab.types_card.boxes["newer"].isChecked()
+    assert "newer" not in other.events_recipe().exclude_types
+    w.refresh()
+    assert not card.boxes["newer"].isChecked() and card.checked() == ["mag", "pel"]
+    # more than three left out are counted, not named
+    assert w.events_message.text().endswith(" types (4 types left out).")
+    # another derivative: with no steps, none is checked; with steps, the
+    # checks stay, as the steps were made on them
+    logging.disable(logging.WARNING)
+    try:
+        preprocess_recordings(dataset, name="e")
+    finally:
+        logging.disable(logging.NOTSET)
+    w.refresh()
+    w.derivative_box.setCurrentText("e")
+    assert w.derivative.name == "e" and card.checked() == []
+    card.boxes["pel"].setChecked(True)
+    w.add_step(CombineTypes(["pel"], "pel_any"))
+    w.derivative_box.setCurrentText("d")
+    assert w.derivative.name == "d" and card.checked() == ["pel"]
+    assert w.windows.types() == ["pel", "pel_any"]
+
+
 def test_the_events_tab(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     tab = w.events_tab
     levels = list(RecordingId.LEVELS)
     # a row of the raster per recording, its events in the lanes of the types
@@ -1011,6 +1114,7 @@ def test_the_steps_run_in_a_thread(analysis, tmp_path):
     without counts, and the events once the run is done."""
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     w.BACKGROUND_EVENTS = 0
     tab = w.events_tab
     w.add_step(STEPS[0])
@@ -1039,6 +1143,7 @@ def test_the_steps_run_in_a_thread(analysis, tmp_path):
 def test_the_time_left_of_a_run(analysis, tmp_path, monkeypatch):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     clock = [100.0]
     monkeypatch.setattr(analysis_module.time, "monotonic", lambda: clock[0])
     rec = ("s1", "a", "t", "1", "RDMS")
@@ -1059,6 +1164,7 @@ def test_the_time_left_of_a_run(analysis, tmp_path, monkeypatch):
 def test_the_recordings_left_out(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     # the names with more than one value: subjects down the side, labels across
@@ -1123,6 +1229,7 @@ def test_recordings_of_different_methods(analysis, tmp_path):
         tmp_path, overrides={REC2: {"normalisation": {"isosbestic": "debleach"}}}
     )
     w = analysis(tmp_path)
+    _use_every_type(w)
     _cut_every_type(w)
     assert set(pre.recordings["method"]) == {"sequential", "debleach"}
     with pytest.raises(ValueError) as caught:
@@ -1139,6 +1246,7 @@ def test_recordings_of_different_methods(analysis, tmp_path):
 def test_a_step_that_combines_types(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     dialog = StepDialog("CombineTypes", None, ["mag", "pel"])
     assert "Types here: mag, pel" in [label.text() for label in dialog.findChildren(QtWidgets.QLabel)]
     dialog.form.types.setText("mag, pel")
@@ -1165,6 +1273,7 @@ def test_a_step_that_combines_types(analysis, tmp_path):
 def test_the_means_over_units_and_by_groups(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     _cut_every_type(w)
@@ -1215,6 +1324,7 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     dataset = pre.dataset
     w = analysis(tmp_path)
+    _use_every_type(w)
     # with a raw type left out, which the saved recipe keeps; the types
     # cut are those checked
     recipe = dataclasses.replace(
@@ -1287,6 +1397,7 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
 def test_the_event_types_of_the_erts_are_opt_in(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     types = ["NOREWmag", "REWmag", "chain_ipsilp", "first_ipsilp", "pel"]
@@ -1341,13 +1452,17 @@ def test_the_event_types_of_the_erts_are_opt_in(analysis, tmp_path):
     assert fitted.checks.is_checked("mag_any")
     assert w.recipe("erts").event_types == ("REWmag", "pel")
     w.remove_step(len(w.steps) - 1)
-    # the project read again keeps the checks; opened again, none is checked
+    # the project read again keeps the checks, here and of the events
+    # files; opened again, none is checked, here or of the events files
     w.refresh()
-    assert traces.checks.checked() == ["REWmag", "pel"]
+    assert traces.checks.checked() == ["REWmag", "pel"] and w.excluded_types == set()
     assert w.save_analysis("two")
     w.wait_for_analyses()
     w.open_project(tmp_path)
-    assert w.steps == [] and traces.checks.rows() == ["llp", "mag", "pel", "rlp"]
+    assert w.steps == [] and w.events_tab.types_card.checked() == []
+    assert traces.checks.rows() == [] and w.run_erts_button.text() == USE_TYPES
+    _use_every_type(w)
+    assert traces.checks.rows() == ["llp", "mag", "pel", "rlp"]
     assert traces.checks.checked() == [] and fitted.checks.checked() == traces.checks.rows()
     assert w.run_erts_button.text() == CHECK_TYPES
     # a saved analysis opened: exactly its types checked, its recipe back
@@ -1396,6 +1511,7 @@ def test_the_top_of_templates_of_groups_and_of_all(qtbot):
 def test_the_templates_and_the_export(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     recipe = RECIPES["shrink"]
     for step in STEPS:
         w.add_step(step)
@@ -1485,6 +1601,7 @@ def test_the_templates_and_the_export(analysis, tmp_path):
 def test_templates_with_a_window_per_type(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     recipe = RECIPES["templates_per_type"]
     for step in STEPS:
         w.add_step(step)
@@ -1530,6 +1647,7 @@ def test_templates_with_a_window_per_type(analysis, tmp_path):
 def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     assert w.ert_form.checks.windows is w.template_form.checks.windows is w.windows
@@ -1619,6 +1737,7 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
     # is given back as it is until a type is checked or unchecked
     recipe = RECIPES["templates_per_type"]
     other = analysis(tmp_path)
+    _use_every_type(other)
     for step in STEPS:
         other.add_step(step)
     other.template_form.set_recipe(recipe)
@@ -1640,6 +1759,7 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
 def test_a_window_of_a_type_changed_greys_both_runs_out(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     form = w.template_form
@@ -1945,6 +2065,7 @@ def test_the_bases_of_the_types(qtbot):
 def test_the_bases_of_the_templates_in_the_app(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     form = w.template_form
@@ -2272,6 +2393,7 @@ def test_the_windows_on_the_traces_in_the_app(analysis, qtbot, tmp_path):
     pre = _preprocessed(tmp_path)
     dataset = pre.dataset
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     events = EVENTS.run(pre)
@@ -2496,6 +2618,7 @@ def _check(table, name, checked=True) -> None:
 def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     form = w.template_form
 
     def after(steps):
@@ -2547,6 +2670,7 @@ def test_the_event_types_to_fit_are_those_after_the_steps(analysis, tmp_path):
 def test_a_result_out_of_date_is_greyed_out(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     form = w.template_form
@@ -2610,6 +2734,7 @@ def test_a_result_out_of_date_is_greyed_out(analysis, tmp_path):
 def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     for step in STEPS:
         w.add_step(step)
     app = QtWidgets.QApplication.instance()
@@ -2681,6 +2806,7 @@ def test_the_plots_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
 def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     view = w.recording_view
     levels = list(RecordingId.LEVELS)
     assert [view.recording.itemData(i) for i in range(view.recording.count())] == [REC, REC2]
@@ -2764,6 +2890,7 @@ def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path
 def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
+    _use_every_type(w)
     form = w.template_form
     form.pooling.setCurrentIndex(form.pooling.findData("shrink"))
     form.intercept.setChecked(False)

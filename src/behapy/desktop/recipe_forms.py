@@ -68,7 +68,9 @@ __all__ = [
     "BASIS_KINDS",
     "BasisDialog",
     "CHECK_TYPES",
+    "NO_TYPES",
     "TypeBases",
+    "USE_TYPES",
     "VALUES",
     "basis_text",
     "END",
@@ -111,6 +113,14 @@ _POOLINGS = {
 # what the run of the ERTs asks for while no type is checked: its button
 # says it, and the form refuses with it
 CHECK_TYPES = "Check the event types to cut"
+# what the runs ask for while the events after the steps have no type
+# (none of the events files is checked, as none is at first): their
+# buttons say it, and the forms and the views of the ERTs say NO_TYPES
+USE_TYPES = "Check the event types on the Events tab"
+NO_TYPES = (
+    "No event types after the steps of the Events tab: check the types to use in its "
+    "Events files."
+)
 # the event_types of no recipe given back
 _UNGIVEN = object()
 
@@ -1724,7 +1734,9 @@ class WindowTable(QtWidgets.QWidget):
         self.table.blockSignals(False)
         own = [name for name in names if windows.has_own(name, self._baselines)]
         values = "window or baseline" if self._baselines else "window"
-        if not self._editable and self.bases is not None:
+        if not names:
+            self.hint.setText(NO_TYPES)
+        elif not self._editable and self.bases is not None:
             self.hint.setText(
                 "Check boxes: the types fitted. Basis: grey italic follows the window (free "
                 "when it is short, break when it is long); bold is a type's own, and ↺ gives "

@@ -4,7 +4,9 @@ It runs the recipes of ``behapy.workbench`` on a derivative of the
 project: the data (a derivative, a signal, ``dff`` or ``z``, and whether
 recordings normalised with different methods may be analysed together),
 the events recipe (its steps, with the events of each type per
-recording after them), the event-related transients (ERTs,
+recording after them; the types of the events files are opt-in, each
+unchecked until checked, unless the recipe of a saved analysis was
+opened), the event-related transients (ERTs,
 ``extract_erts``) and the templates with the scales of the events
 (``two_level_fit``). The ERTs and the templates have one set of windows
 of the event types (``TypeWindows``), edited in the form of the ERTs or
@@ -63,7 +65,7 @@ from behapy.workbench.summaries import event_counts, template_fit
 
 from . import export as _export
 from .events_tab import EventsTab, RecordingsGrid, keep_summary
-from .recipe_forms import CHECK_TYPES, ErtForm, TemplateForm, TypeWindows, names_text
+from .recipe_forms import CHECK_TYPES, NO_TYPES, USE_TYPES, ErtForm, TemplateForm, TypeWindows, names_text
 from .theme import error_style, theme
 from .views import ErtView, RecordingView, TemplateView, type_color
 from .widgets import FrameModel, LogPane, QtLogHandler
@@ -253,6 +255,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # and the values of the names of the recordings left out, by name
         self.excluded_types: set = set()
         self.excluded_levels: dict = {}
+        # the types of the events files are opt-in: with no steps, in a
+        # project opened or another derivative, none is checked (each is
+        # in excluded_types), and a type read later that is not among
+        # those seen comes unchecked; once the events recipe of a saved
+        # analysis is put in, a type it does not leave out is kept, as
+        # its script keeps it
+        self._types_opt_in = True
+        self._types_seen: set = set()
         # recordings left out one by one (tuples of their names), stretches
         # of time left out (recording or None, start, end, reason) and the
         # time analysed of each recording ((start, end) in s, or None)
@@ -654,14 +664,16 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"behapy: event extraction {self.dataset.root}")
         self.steps = []
         self.excluded_types = set()
+        self._types_opt_in = True
+        self._types_seen = set()
         self.excluded_levels = {}
         self.excluded_recordings = set()
         self.stretches = []
         self.time_range = None
         self._set_time_fields()
         self._trail = None
-        # a project opened: the types of the ERTs are opt-in again, as they
-        # are not when the project is read again
+        # a project opened: the types of the events files and of the ERTs
+        # are opt-in again, as they are not when the project is read again
         self._checks_source = None
         self.cancel_edit()
         self._show(None)
@@ -709,7 +721,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.cancel_edit()
         name = self.derivative_box.currentText()
         source = (None if self.dataset is None else str(self.dataset.root), name)
-        if source != self._checks_source:
+        another = source != self._checks_source
+        if another:
             # the types of another derivative are opt-in for the ERTs again
             self._checks_source = source
             self.ert_form.checks.reset()
@@ -724,6 +737,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if self.derivative is not None:
             raw = self.derivative.events.index.get_level_values("event_id").value_counts()
             self._raw_counts = {name: int(n) for name, n in sorted(raw.items())}
+        # another derivative without steps starts with no type checked
+        self._raw_types_read(fresh=another and not self.steps)
+        if self.derivative is not None:
             self.signal_box.addItems(self.derivative.signals)
             if signal in self.derivative.signals:
                 self.signal_box.setCurrentText(signal)
@@ -855,10 +871,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         )
 
     def set_events_recipe(self, recipe: EventsRecipe) -> None:
-        """Put an events recipe into the Events tab and the Data pane."""
+        """Put an events recipe into the Events tab and the Data pane: the
+        types of the events files checked are those it does not leave
+        out, and a type read later comes checked, as its script keeps it."""
         self.cancel_edit()
         self.steps = list(recipe.steps)
         self.excluded_types = set(recipe.exclude_types)
+        self._types_opt_in = False
         self.excluded_recordings = {tuple(r) for r in recipe.exclude_recordings}
         self.stretches = list(recipe.exclude_stretches)
         self.time_range = recipe.time_range
@@ -946,10 +965,38 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._feed_panels(fs=True)
         self.update_events()
 
+    def _raw_types_read(self, fresh: bool) -> None:
+        """The checks of the types of the events files just read: with
+        ``fresh`` none is checked; otherwise the checks stay, and while
+        the types are opt-in a type not seen before comes unchecked."""
+        raw = set(self._raw_counts)
+        if fresh:
+            self._types_opt_in = True
+            self.excluded_types = set(raw)
+            self._types_seen = set(raw)
+        elif self._types_opt_in:
+            self.excluded_types |= raw - self._types_seen
+            self._types_seen |= raw
+
+    def types_opt_in(self) -> bool:
+        """Whether a type of the events files read later comes unchecked
+        (no saved recipe was put in), rather than checked."""
+        return self._types_opt_in
+
     def set_excluded_types(self, types) -> None:
         """Leave out the events of these types of the events files, and
         keep those of the others."""
         self.excluded_types = set(types)
+        self.update_events()
+
+    def keep_every_type(self, kept: bool = True) -> None:
+        """Check (keep) or uncheck (leave out) every type of the events
+        files."""
+        raw = set(self.raw_types())
+        if kept:
+            self.excluded_types -= raw
+        else:
+            self.excluded_types |= raw
         self.update_events()
 
     def set_type_kept(self, name: str, kept: bool) -> None:
@@ -1178,13 +1225,20 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.windows.set_types(sorted(counts.index), counts.to_dict())
             self.events_message.setStyleSheet("")
             excluded = recipe.exclude_types
-            left_out = f" ({', '.join(excluded)} left out)" if excluded else ""
+            # the names of a few types left out, the number of many
+            names = ", ".join(excluded) if len(excluded) <= 3 else _n(len(excluded), "type")
+            left_out = f" ({names} left out)" if excluded else ""
             n_out = len(self._left_out())
             recordings = f" {_n(n_out, 'recording')} left out." if n_out else ""
-            self.events_message.setText(
-                f"{len(frame)} events of {frame.index.get_level_values('event_id').nunique()} "
-                f"types{left_out}.{recordings}"
-            )
+            if self._raw_counts and set(excluded) >= set(self._raw_counts):
+                self.events_message.setText(
+                    f"No events: no type of the events files is checked.{recordings}"
+                )
+            else:
+                self.events_message.setText(
+                    f"{len(frame)} events of {frame.index.get_level_values('event_id').nunique()} "
+                    f"types{left_out}.{recordings}"
+                )
         counts = event_counts(frame)
         columns = list(self.counts_model.frame().columns)
         self.counts_model.set_frame(counts)
@@ -1208,6 +1262,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if self.derivative is None or trail is None:
             tab.layers = None
             tab.raster.clear()
+            tab.no_types.setVisible(False)
             return
         tab.draw_raster(
             self.derivative.events, trail.after(tab.after()), self._origins, self._rejected,
@@ -1501,6 +1556,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def run(self, kind: str) -> bool:
         """Run the recipe of ``kind`` on the derivative in a worker."""
         if self.derivative is None or (self.job is not None and not self.job[0].finished):
+            return False
+        if self.no_types():
+            self._message(NO_TYPES, error=True)
             return False
         try:
             recipe = self.recipe(kind)
@@ -2019,6 +2077,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         checks = self.ert_form.checks
         return bool(checks.windows.types()) and not checks.checked()
 
+    def no_types(self) -> bool:
+        """Whether the events after the steps have no type to cut or fit:
+        none of the events files is checked, say."""
+        return self.derivative is not None and not self.windows.types()
+
     def _update_actions(self) -> None:
         running = self.job is not None and not self.job[0].finished
         ready = self.derivative is not None
@@ -2026,13 +2089,20 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             button = getattr(self, f"run_{kind}_button", None)
             if button is None:
                 continue
-            # the run of the ERTs says why it cannot run
-            none = kind == "erts" and ready and self.unchecked_erts()
-            button.setText(CHECK_TYPES if none else _RUN_TEXTS[kind])
-            button.setToolTip(
-                "Check the types in the table above; each is cut around its events" if none else ""
-            )
-            button.setEnabled(ready and not running and not none)
+            # a run says why it cannot run: no types after the steps, or
+            # none checked to cut
+            if ready and self.no_types():
+                text, tip = USE_TYPES, (
+                    "The events after the steps have no type: check the types of the events "
+                    "files to use, in Events files on the Events tab"
+                )
+            elif kind == "erts" and ready and self.unchecked_erts():
+                text, tip = CHECK_TYPES, "Check the types in the table above; each is cut around its events"
+            else:
+                text, tip = _RUN_TEXTS[kind], ""
+            button.setText(text)
+            button.setToolTip(tip)
+            button.setEnabled(ready and not running and text == _RUN_TEXTS[kind])
         self.cancel_button.setEnabled(running)
         shown = getattr(self, "shown", None)
         self.save_button.setEnabled(shown is not None and shown["result"] is not None)

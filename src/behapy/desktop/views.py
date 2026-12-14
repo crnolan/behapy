@@ -28,7 +28,7 @@ from behapy.workbench.summaries import (
     template_top,
 )
 
-from .recipe_forms import CHECK_TYPES
+from .recipe_forms import CHECK_TYPES, NO_TYPES
 from .theme import PALETTE, STALE_OPACITY, colors, error_style, restyle, type_color
 from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
@@ -320,7 +320,9 @@ class ErtView(QtWidgets.QWidget):
     def hint_text(self) -> str:
         """What the view shows instead of its plots while it has no
         traces to show."""
-        if self.checks is not None and self.checks.windows.types() and not self.checks.checked():
+        if self.checks is not None and not self.checks.windows.types():
+            return NO_TYPES
+        if self.checks is not None and not self.checks.checked():
             return f"{CHECK_TYPES}, in the table of the form beside, then run the ERTs."
         return "Run the ERTs to see them here."
 

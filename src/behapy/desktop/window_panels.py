@@ -30,6 +30,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from behapy.workbench.recipes import MARGIN, widened
 from behapy.workbench.summaries import only_recordings, relative_onsets, window_overlaps
 
+from .recipe_forms import NO_TYPES
 from .theme import STALE_OPACITY, colors, restyle, type_colors
 
 if TYPE_CHECKING:
@@ -289,7 +290,7 @@ class WindowPanels(QtWidgets.QWidget):
         if self.rows():
             return ""
         if self.checks is None or not self.checks.windows.types():
-            return "No event types: the events after the steps of the Events tab have none."
+            return NO_TYPES
         return (
             "Check the event types to cut, in the table of the form beside: a panel per type "
             "checked, to set its window on its traces."

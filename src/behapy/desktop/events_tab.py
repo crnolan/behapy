@@ -45,7 +45,8 @@ from .views import type_color
 from .widgets import FrameModel
 
 __all__ = [
-    "EventsTab", "FindPreview", "KeepPreview", "RecordingsGrid", "StepCard", "keep_summary", "type_colors",
+    "EventsTab", "FindPreview", "KeepPreview", "RawTypesCard", "RecordingsGrid", "StepCard", "USE_EVENT_TYPES",
+    "keep_summary", "type_colors",
 ]
 
 LEVELS = list(RecordingId.LEVELS)
@@ -77,6 +78,9 @@ _ROLES = {
 }
 # the most rows of the raster of a find preview
 _MAX_ROWS = 2000
+# what the card of the events files asks for while none of their types
+# is checked
+USE_EVENT_TYPES = "Check the event types to use"
 
 
 def type_colors(types) -> dict:
@@ -173,29 +177,52 @@ class StepCard(QtWidgets.QFrame):
 
 
 class RawTypesCard(QtWidgets.QFrame):
-    """The types of the events files, each checked unless it is left out.
+    """The types of the events files, each checked unless it is left out,
+    and buttons that check or uncheck them all. The types are opt-in:
+    with no saved steps each comes unchecked, and while none is checked
+    the note says to check those to use (``USE_EVENT_TYPES``).
 
     Signals:
         toggled(str, bool): A type was checked (True) or unchecked.
+        all_toggled(bool): Every type was checked (True) or unchecked.
     """
 
     toggled = QtCore.Signal(str, bool)
+    all_toggled = QtCore.Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
         self.boxes: dict = {}
+        self._n_recordings = 0
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 6)
         layout.addWidget(QtWidgets.QLabel("<b>Events files</b>"))
         self.grid = QtWidgets.QGridLayout()
         layout.addLayout(self.grid)
+        # under the types, as under the table of the types of the ERTs
+        self.all_button = QtWidgets.QPushButton("All")
+        self.all_button.setToolTip("Check every event type of the events files")
+        self.all_button.clicked.connect(lambda: self.all_toggled.emit(True))
+        self.none_button = QtWidgets.QPushButton("None")
+        self.none_button.setToolTip("Uncheck every event type: every event is left out")
+        self.none_button.clicked.connect(lambda: self.all_toggled.emit(False))
+        buttons = QtWidgets.QHBoxLayout()
+        for button in (self.all_button, self.none_button):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
         self.note = QtWidgets.QLabel("")
         self.note.setWordWrap(True)
-        self.note.setStyleSheet("color: gray;")
         layout.addWidget(self.note)
+        self._show_note()
+
+    def checked(self) -> list:
+        """The types checked, sorted."""
+        return [name for name, box in self.boxes.items() if box.isChecked()]
 
     def set_types(self, counts: dict, excluded: set, colors_of: dict, n_recordings: int) -> None:
+        self._n_recordings = n_recordings
         if counts == getattr(self, "_counts", None):
             # the same types: their state and colour only
             for name, box in self.boxes.items():
@@ -203,6 +230,7 @@ class RawTypesCard(QtWidgets.QFrame):
                 box.setChecked(name not in excluded)
                 box.blockSignals(False)
                 box.setIcon(QtGui.QIcon(swatch(colors_of.get(name, "#999999"))))
+            self._show_note()
             return
         self._counts = dict(counts)
         for box in self.boxes.values():
@@ -213,14 +241,30 @@ class RawTypesCard(QtWidgets.QFrame):
             box = QtWidgets.QCheckBox(f"{name}  {counts[name]:,}")
             box.setIcon(QtGui.QIcon(swatch(colors_of.get(name, "#999999"))))
             box.setChecked(name not in excluded)
-            box.setToolTip(f"Uncheck to leave out every {name} event of the events files")
+            box.setToolTip(f"Check to use the {name} events; unchecked, every one of them is left out")
             box.toggled.connect(lambda kept, name=name: self.toggled.emit(name, kept))
+            box.toggled.connect(lambda _: self._show_note())
             self.grid.addWidget(box, i // 2, i % 2)
             self.boxes[name] = box
-        self.note.setText(
-            f"{_n(len(counts), 'type')} in {_n(n_recordings, 'recording')}; uncheck a type to "
-            "leave all of it out"
-        )
+        self._show_note()
+
+    def _show_note(self) -> None:
+        """The number of types and of those checked; while there are types
+        and none is checked, what to do, not in grey."""
+        n, k = len(self.boxes), len(self.checked())
+        for button in (self.all_button, self.none_button):
+            button.setEnabled(bool(n))
+        hint = bool(n) and not k
+        self.note.setStyleSheet("" if hint else "color: gray;")
+        where = f"{_n(n, 'type')} in {_n(self._n_recordings, 'recording')}"
+        if hint:
+            self.note.setText(
+                f"{USE_EVENT_TYPES}: none is checked, so every event is left out. {where}."
+            )
+        else:
+            self.note.setText(
+                f"{where}, {k:,} checked; a type unchecked is left out, with all its events"
+            )
 
 
 # ----------------------------------------------------------------------
@@ -1051,6 +1095,13 @@ class EventsTab(QtWidgets.QWidget):
         top.addWidget(self.drag_box)
         top.addStretch(1)
         self.type_bar.addWidget(QtWidgets.QLabel("Types shown:"))
+        # in place of the checks while the steps give no type
+        self.no_types = QtWidgets.QLabel(
+            f"none. {USE_EVENT_TYPES} in Events files, on the right; the others are grey."
+        )
+        self.no_types.setStyleSheet("color: gray;")
+        self.no_types.setVisible(False)
+        self.type_bar.addWidget(self.no_types)
         self.type_bar.addStretch(1)
         self.help = QtWidgets.QLabel("")
         self.help.setWordWrap(True)
@@ -1106,6 +1157,7 @@ class EventsTab(QtWidgets.QWidget):
         # the steps
         self.types_card = RawTypesCard()
         self.types_card.toggled.connect(lambda name, kept: self.owner.set_type_kept(name, kept))
+        self.types_card.all_toggled.connect(lambda kept: self.owner.keep_every_type(kept))
         self.step_list = QtWidgets.QListWidget()
         self.step_list.setSpacing(3)
         # the cards show the steps; the text of an item is under its card
@@ -1229,8 +1281,21 @@ class EventsTab(QtWidgets.QWidget):
         where.addWidget(methods)
         where.setStretchFactor(0, 3)
         where.setStretchFactor(1, 2)
+        # in place of the rows while the steps give no type
+        self.types_hint = QtWidgets.QLabel(
+            f"No event types after the steps. {USE_EVENT_TYPES} in Events files, on the right."
+        )
+        self.types_hint.setWordWrap(True)
+        self.types_hint.setContentsMargins(6, 4, 6, 4)
+        self.types_hint.setVisible(False)
+        types_page = QtWidgets.QWidget()
+        types_layout = QtWidgets.QVBoxLayout(types_page)
+        types_layout.setContentsMargins(0, 0, 0, 0)
+        types_layout.setSpacing(0)
+        types_layout.addWidget(self.types_hint)
+        types_layout.addWidget(self.types_table, 1)
         self.tables = QtWidgets.QTabWidget()
-        self.tables.addTab(self.types_table, "Types after the steps")
+        self.tables.addTab(types_page, "Types after the steps")
         self.tables.addTab(counts, "Per recording")
         self.tables.addTab(where, "Where the events go")
         self.tables.currentChanged.connect(lambda _: self._fill_accounting())
@@ -1376,6 +1441,7 @@ class EventsTab(QtWidgets.QWidget):
         types = [*sorted(self.layers.spans), *sorted(self.layers.ticks)]
         if [*self.type_checks] != types:
             self.set_type_checks(types, colors_of)
+        self.no_types.setVisible(not types)
         self.raster.set_layers(self.layers, colors_of, shown=self.shown_types())
         lanes = sorted(self.layers.lanes, key=lambda n: self.layers.lanes[n][0])
         long = ", ".join(sorted(self.layers.spans))
@@ -1413,11 +1479,13 @@ class EventsTab(QtWidgets.QWidget):
         last = trail.last if trail is not None else None
         table = self.types_table
         table.setRowCount(0)
+        self.types_hint.setVisible(False)
         if last is None:
             return
         if counts is None:
             counts = event_counts(last)
         names = sorted(set(last.index.get_level_values("event_id")))
+        self.types_hint.setVisible(not names)
         table.setRowCount(len(names))
         steps = getattr(trail, "steps", ())
         for i, name in enumerate(names):
