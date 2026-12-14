@@ -21,7 +21,9 @@ class MainWindow(QtWidgets.QMainWindow):
     the others; the preprocessing tab reads the project again when it is
     shown, so that the recordings just imported are there, and the event
     extraction tab does, so that a derivative that was just preprocessed
-    is there. With a project, the app opens on the preprocessing tab;
+    is there (it reads the derivative chosen again only when its files,
+    the events files, the rejections or the config changed since it was
+    read). With a project, the app opens on the preprocessing tab;
     without one, on the import tab.
 
     Args:
@@ -75,7 +77,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _tab_changed(self, index: int) -> None:
         widget = self.tabs.widget(index)
         if widget is self.analysis:
-            self.analysis.refresh()
+            # the derivative is read again only when its files changed
+            self.analysis.refresh(force=False)
         elif widget is self.preprocess and self.preprocess.session is not None:
             self.preprocess.refresh_status()
 

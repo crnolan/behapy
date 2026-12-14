@@ -296,6 +296,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._trail_threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-events")
         self._trail_job = None
         self._trail_n = 0
+        # the raster zooms to the whole sessions once the events of a
+        # derivative read are first drawn, when the steps run in a thread
+        self._zoom_pending = False
+        # what the derivative was read from (Dataset.derivative_state), so
+        # that the tab shown again reads it again only when that changed
+        self._read_print = None
         # the types of the events files and their events
         self._raw_counts: dict = {}
         self._own_pool = pool is None
@@ -362,7 +368,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         toolbar = self.addToolBar("Main")
         toolbar.setObjectName("analysis toolbar")
         self.open_action = toolbar.addAction("Open project…", self._choose_project)
-        toolbar.addAction("Read the project again", self.refresh)
+        # always a read, unlike the tab shown again
+        self.read_again_action = toolbar.addAction("Read the project again", lambda: self.refresh(force=True))
 
         # the left side: the data and the saved analyses, one pane above
         # the other
@@ -685,8 +692,16 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def root(self):
         return None if self.dataset is None else self.dataset.root
 
-    def refresh(self) -> None:
-        """Read the derivatives and the analyses of the project again."""
+    def refresh(self, force: bool = True) -> None:
+        """Read the derivatives and the analyses of the project again.
+
+        Args:
+            force: Read the derivative chosen again in any case. Without
+                it (the tab shown again), the derivative is read again
+                only when what it was read from changed on disk
+                (``Dataset.derivative_state``): the steps, the views and
+                the zoom stay as they are otherwise.
+        """
         if self.dataset is None:
             return
         current = self.derivative_box.currentText()
@@ -704,8 +719,21 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self.derivative_box.setCurrentText(choice)
                 break
         self.derivative_box.blockSignals(False)
-        self.choose_derivative()
+        if force or not self._read_unchanged():
+            self.choose_derivative()
         self.refresh_analyses()
+
+    def _read_unchanged(self) -> bool:
+        """Whether the derivative chosen is the one read last, and what it
+        was read from is as it was then."""
+        name = self.derivative_box.currentText()
+        if self.derivative is None or self._read_print is None or name != self.derivative.name:
+            return False
+        started = time.perf_counter()
+        same = self.dataset.derivative_state(name) == self._read_print
+        logger.debug(f"The derivative checked in {time.perf_counter() - started:.2f} s: "
+                     f"{'unchanged' if same else 'changed'}.")
+        return same
 
     def choose_derivative(self, name: str | None = None) -> None:
         """Read a derivative: its recordings, signals and events."""
@@ -729,9 +757,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         signal = self.signal_box.currentText()
         self.signal_box.blockSignals(True)
         self.signal_box.clear()
+        self._read_print = None
         if self.dataset is not None and name:
             try:
+                # taken before the read: a file changed during it is read
+                # again the next time
+                fingerprint = self.dataset.derivative_state(name)
                 self.derivative = self.dataset.derivative(name)
+                self._read_print = fingerprint
             except Exception as e:  # what does not load is shown, not raised
                 self._data_error(f"The derivative {name!r} does not load: {e}")
         if self.derivative is not None:
@@ -761,7 +794,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.check_data()
         self._feed_panels(fs=True)
         self.update_events()
-        self.events_tab.zoom_default()
+        if self._trail_job is not None:
+            # the steps run in a thread: the raster has not the end of the
+            # sessions yet, so it zooms once their events are first drawn
+            self._zoom_pending = True
+        else:
+            self.events_tab.zoom_default()
 
     def _data_changed(self) -> None:
         self.check_data()
@@ -1249,7 +1287,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self._taken_shown = None
         self._show_taken(recipe, trail, counts)
         tab.set_stretches(recipe.exclude_stretches)
-        self.redraw_raster()
+        # the first draw after a derivative was read in a thread zooms to
+        # the whole sessions; later draws keep the zoom
+        self.redraw_raster(zoom=self._zoom_pending)
+        self._zoom_pending = False
         self._feed_panels(events=True)
         logger.debug(f"The events shown in {time.perf_counter() - started:.2f} s.")
         self.update_stale()

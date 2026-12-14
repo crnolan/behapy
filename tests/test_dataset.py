@@ -1150,6 +1150,51 @@ class LoadPreprocessedTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(TypeError):
                     der.without(**bad)
 
+    def test_the_state_of_a_derivative_changes_with_what_it_reads(self):
+        other = RecordingId("s2", "a", "t", "1", "L")
+        third = RecordingId("s3", "a", "t", "1", "L")
+
+        def later(fn):
+            st = os.stat(fn)
+            os.utime(fn, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+        with tempfile.TemporaryDirectory() as root:
+            dataset = _project(root, [REC, other, third])
+            for rec in (REC, other):
+                dataset.preprocess(rec, "dff")
+            _write_events(root, REC)
+            # a stat of each file, not a read
+            with mock.patch.object(pd, "read_csv", side_effect=AssertionError("read")), \
+                    mock.patch.object(pd, "read_parquet", side_effect=AssertionError("read")), \
+                    mock.patch.object(json, "load", side_effect=AssertionError("read")):
+                state = dataset.derivative_state("dff")
+            self.assertEqual(dataset.derivative_state("dff"), state)
+            self.assertEqual(Dataset(root).derivative_state("dff"), state)
+            changes = {
+                "events file touched": lambda: later(dataset.events_path(REC)),
+                "events file written": lambda: _write_events(root, other),
+                "rejections rewritten": lambda: dataset.save_rejections(
+                    REC, IntervalTree.from_tuples([(50.0, 53.0), (60.0, 61.0)])
+                ),
+                "rejections removed": lambda: dataset.rejections_path(other).unlink(),
+                "config touched": lambda: later(dataset.config_path()),
+                "json touched": lambda: later(dataset.preprocessed_path(REC, "dff", "json")),
+                "samples touched": lambda: later(dataset.preprocessed_path(other, "dff")),
+                "recording added": lambda: dataset.preprocess(third, "dff"),
+            }
+            for what, change in changes.items():
+                with self.subTest(what):
+                    change()
+                    now = dataset.derivative_state("dff")
+                    self.assertNotEqual(now, state)
+                    self.assertEqual(dataset.derivative_state("dff"), now)
+                    state = now
+            # what another derivative, a raw file or an analysis holds does not count
+            dataset.preprocess(REC, "other")
+            later(dataset.raw_path(REC))
+            self.assertEqual(dataset.derivative_state("dff"), state)
+            self.assertNotEqual(dataset.derivative_state("other"), state)
+
     def test_derivative_returns_a_derivative(self):
         recs = [RecordingId("s2", "a", "t", "1", "L"), REC]
         with tempfile.TemporaryDirectory() as root:

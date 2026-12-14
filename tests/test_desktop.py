@@ -1211,6 +1211,99 @@ def test_the_steps_run_in_a_thread(analysis, tmp_path):
     w.cancel_edit()
 
 
+def test_the_raster_zooms_once_the_events_read_in_a_thread_are_drawn(analysis, tmp_path, monkeypatch):
+    pre = _preprocessed(tmp_path)
+    end = pre.events.index.get_level_values("onset").total_seconds().max()
+    # the steps run in a thread from the opening on: the raster has not
+    # the end of the sessions when the derivative is read, and zooms to
+    # them once their events are first drawn
+    monkeypatch.setattr(AnalysisWindow, "BACKGROUND_EVENTS", 0)
+    w = analysis(tmp_path)
+    tab = w.events_tab
+    w.wait_for_events()
+    x0, x1 = tab.raster.x_range()
+    assert x0 <= 0 and x1 >= end and not w._zoom_pending
+    # later draws keep the zoom of the person
+    tab.raster.set_x_range(100.0, 200.0)
+    tab.types_card.boxes["pel"].setChecked(True)
+    assert w._trail_job is not None
+    w.wait_for_events()
+    assert tab.raster.x_range() == pytest.approx((100.0, 200.0))
+    # the project read again zooms to the whole sessions again
+    w.read_again_action.trigger()
+    w.wait_for_events()
+    x0, x1 = tab.raster.x_range()
+    assert x0 <= 0 and x1 >= end
+
+
+def test_the_tab_shown_again_reads_the_derivative_only_when_it_changed(analysis, tmp_path, monkeypatch):
+    pre = _preprocessed(tmp_path)
+    dataset = pre.dataset
+    w = analysis(tmp_path)
+    tab = w.events_tab
+    tab.types_card.boxes["pel"].setChecked(True)
+    reads, rejections = [], []
+    derivative_of, rejected_of = Dataset.derivative, analysis_module.rejected_intervals
+
+    def counted_derivative(self, *args, **kwargs):
+        reads.append(args)
+        return derivative_of(self, *args, **kwargs)
+
+    def counted_rejections(derivative):
+        rejections.append(derivative.name)
+        return rejected_of(derivative)
+
+    monkeypatch.setattr(Dataset, "derivative", counted_derivative)
+    monkeypatch.setattr(analysis_module, "rejected_intervals", counted_rejections)
+
+    def later(fn) -> None:
+        st = os.stat(fn)
+        os.utime(fn, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    # shown again with nothing changed: nothing is read, and the steps,
+    # the checks and the zoom stay
+    derivative = w.derivative
+    assert w._read_print == dataset.derivative_state("d")
+    tab.raster.set_x_range(50.0, 60.0)
+    w.refresh(force=False)
+    assert reads == [] and rejections == [] and w.derivative is derivative
+    assert tab.types_card.checked() == ["pel"]
+    assert tab.raster.x_range() == pytest.approx((50.0, 60.0))
+    # an events file touched: read again, then not again
+    later(dataset.events_path(REC))
+    w.refresh(force=False)
+    assert len(reads) == 1 and len(rejections) == 1 and w.derivative is not derivative
+    w.refresh(force=False)
+    assert len(reads) == 1
+    # a rejections file rewritten, as the preprocessing tab saves it: read
+    # again, with the new interval
+    tree = dataset.load_rejections(REC)
+    tree.addi(10.0, 12.0, None)
+    dataset.save_rejections(REC, tree)
+    w.refresh(force=False)
+    assert len(reads) == 2 and len(rejections) == 2
+    assert [10.0, 12.0] in w._rejected[astuple(REC)].tolist()
+    # a recording of the derivative written again, or the config: read again
+    later(dataset.preprocessed_path(REC2, "d", "json"))
+    w.refresh(force=False)
+    assert len(reads) == 3
+    later(dataset.config_path())
+    w.refresh(force=False)
+    assert len(reads) == 4
+    # "Read the project again" reads in any case
+    w.read_again_action.trigger()
+    assert len(reads) == 5 and len(rejections) == 5
+    # what was read is what a fresh read gives
+    w.refresh(force=False)
+    assert len(reads) == 5
+    fresh = derivative_of(Dataset(tmp_path), "d")
+    pd.testing.assert_frame_equal(w.derivative.events, fresh.events)
+    pd.testing.assert_frame_equal(w.derivative.recordings, fresh.recordings)
+    assert {k: v.tolist() for k, v in w._rejected.items()} == {
+        k: v.tolist() for k, v in rejected_of(fresh).items()
+    }
+
+
 def test_the_time_left_of_a_run(analysis, tmp_path, monkeypatch):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
@@ -3012,6 +3105,11 @@ def test_the_main_window_keeps_the_tabs_on_one_project(qtbot, pools, analysis_po
     w.tabs.setCurrentWidget(w.analysis)
     assert w.analysis.derivative_box.currentText() == "e"
     assert w.analysis.derivative is not None
+    # shown again with nothing changed, the derivative is not read again
+    derivative = w.analysis.derivative
+    w.tabs.setCurrentWidget(w.preprocess)
+    w.tabs.setCurrentWidget(w.analysis)
+    assert w.analysis.derivative is derivative
     w.close()
 
 
