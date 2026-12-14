@@ -41,6 +41,7 @@ from behapy.desktop import main  # noqa: E402
 from behapy.desktop import analysis as analysis_module  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
+from behapy.desktop import events_tab as events_tab_module  # noqa: E402
 from behapy.desktop.events_tab import USE_EVENT_TYPES  # noqa: E402
 from behapy.desktop.icon import ICON_SIZES, app_icon, set_app_id  # noqa: E402
 from behapy.desktop.recipe_forms import (  # noqa: E402
@@ -861,7 +862,9 @@ def test_the_event_types_left_out(analysis, tmp_path):
     assert tab.no_types.isVisibleTo(tab) and USE_EVENT_TYPES in tab.no_types.text()
     assert tab.type_checks == {} and tab.types_table.rowCount() == 0
     assert tab.types_hint.isVisibleTo(tab) and USE_EVENT_TYPES in tab.types_hint.text()
-    assert len(tab.layers.grey_ticks[0]) + len(tab.layers.grey_spans[0]) == len(pre.events)
+    # the raster draws none of the unchecked types, not even in grey
+    assert len(tab.layers.grey_ticks[0]) + len(tab.layers.grey_spans[0]) == 0
+    assert tab.layers.lanes == {}
     assert w.windows.types() == [] and w.no_types()
     for kind in ("erts", "templates"):
         button = getattr(w, f"run_{kind}_button")
@@ -922,6 +925,74 @@ def test_the_event_types_left_out(analysis, tmp_path):
     card.boxes["llp"].setChecked(True)
     assert w.events_recipe() == type(EVENTS)(STEPS)
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
+
+
+def _grey(layers) -> int:
+    return len(layers.grey_ticks[0]) + len(layers.grey_spans[0])
+
+
+def test_the_raster_draws_the_checked_types_and_the_others_in_grey_when_asked(analysis, tmp_path, monkeypatch):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    tab, card = w.events_tab, w.events_tab.types_card
+    raw = pre.events.index.get_level_values("event_id")
+    counts = raw.value_counts()
+    seconds = pre.events.index.get_level_values("onset").total_seconds()
+    # none checked: nothing drawn, and the box, off at first, would draw
+    # them all in grey; the time axis still reaches the last event
+    assert not tab.grey_box.isChecked() and tab.grey_box.isEnabled()
+    assert tab.layers.ticks == {} and _grey(tab.layers) == 0 and tab.layers.lanes == {}
+    assert tab.layers.end >= seconds.max()
+    assert "the unchecked types are not drawn" in tab.help.text()
+    assert f"{len(pre.events):,} events" in tab.grey_box.toolTip()
+    tab.grey_box.setChecked(True)
+    assert _grey(tab.layers) == len(pre.events) and set(tab.layers.lanes) == set(raw)
+    assert "by an unchecked type too" in tab.help.text()
+    # the 240 events are too few for the warning
+    assert not tab.grey_warning.isVisibleTo(tab)
+    tab.grey_box.setChecked(False)
+    # pel checked: only its events, in its lane
+    card.boxes["pel"].setChecked(True)
+    assert list(tab.layers.ticks) == ["pel"] and len(tab.layers.ticks["pel"][0]) == counts["pel"]
+    assert _grey(tab.layers) == 0 and list(tab.layers.lanes) == ["pel"]
+    # the events of a checked type that a stretch or a step takes stay grey
+    w.leave_out_stretches([(astuple(REC), 100.0, 150.0, "")])
+    pel = pre.events.xs("pel", level="event_id")
+    rec = pel.xs(astuple(REC), level=list(RecordingId.LEVELS)).index.total_seconds()
+    in_stretch = int(((rec >= 100) & (rec < 150)).sum())
+    assert in_stretch and _grey(tab.layers) == in_stretch
+    assert len(tab.layers.ticks["pel"][0]) == counts["pel"] - in_stretch
+    shown = w.raster_events()
+    picks = [(tuple(i[:5]), "pel", i[5].total_seconds()) for i in shown.index[-2:]]
+    w.leave_out_picks(picks, "by hand")
+    assert _grey(tab.layers) == in_stretch + 2 and list(tab.layers.lanes) == ["pel"]
+    # the box brings back the unchecked types, grey, in their lanes
+    tab.grey_box.setChecked(True)
+    assert _grey(tab.layers) == in_stretch + 2 + len(pre.events) - counts["pel"]
+    assert set(tab.layers.lanes) == set(raw) and list(tab.layers.ticks) == ["pel"]
+    # above the threshold, a warning names the biggest unchecked types
+    monkeypatch.setattr(events_tab_module, "GREY_EVENTS_WARNING", 100)
+    w.redraw_raster()
+    unchecked = counts.drop("pel").sort_values(ascending=False, kind="stable")
+    assert tab.grey_warning.isVisibleTo(tab)
+    assert tab.grey_warning.text().startswith(f"{unchecked.sum():,} unchecked events (")
+    assert tab.grey_warning.text().endswith("): drawing them may be slow")
+    for name, n in unchecked.items():
+        assert f"{name} {n:,}" in tab.grey_warning.text()
+    # not with the box off, nor below the threshold
+    tab.grey_box.setChecked(False)
+    assert not tab.grey_warning.isVisibleTo(tab)
+    tab.grey_box.setChecked(True)
+    assert tab.grey_warning.isVisibleTo(tab)
+    monkeypatch.setattr(events_tab_module, "GREY_EVENTS_WARNING", int(unchecked.sum()) + 1)
+    w.redraw_raster()
+    assert not tab.grey_warning.isVisibleTo(tab)
+    # every type checked: the box has nothing to draw
+    card.all_button.click()
+    assert not tab.grey_box.isEnabled() and not tab.grey_warning.isVisibleTo(tab)
+    # the box keeps its state while the app is open, a project opened again too
+    w.open_project(tmp_path)
+    assert tab.grey_box.isChecked() and _grey(tab.layers) == len(pre.events)
 
 
 def test_the_checks_of_the_events_files_saved_read_again_and_in_another_derivative(analysis, tmp_path):

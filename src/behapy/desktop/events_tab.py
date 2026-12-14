@@ -81,6 +81,13 @@ _MAX_ROWS = 2000
 # what the card of the events files asks for while none of their types
 # is checked
 USE_EVENT_TYPES = "Check the event types to use"
+# the raster draws the unchecked types of the events files (in grey) only
+# when asked; from this many events of them, a warning says that drawing
+# them may be slow. On ZQ004 (243 recordings), the 453,690 events of its
+# three LED types add about 0.2 s to each draw of the raster, and the
+# raster is drawn again with every change in the tab: this many add about
+# 0.1 s, about when a delay starts to be felt
+GREY_EVENTS_WARNING = 200_000
 
 
 def type_colors(types) -> dict:
@@ -1096,13 +1103,22 @@ class EventsTab(QtWidgets.QWidget):
         top.addStretch(1)
         self.type_bar.addWidget(QtWidgets.QLabel("Types shown:"))
         # in place of the checks while the steps give no type
-        self.no_types = QtWidgets.QLabel(
-            f"none. {USE_EVENT_TYPES} in Events files, on the right; the others are grey."
-        )
+        self.no_types = QtWidgets.QLabel(f"none. {USE_EVENT_TYPES} in Events files, on the right.")
         self.no_types.setStyleSheet("color: gray;")
         self.no_types.setVisible(False)
         self.type_bar.addWidget(self.no_types)
         self.type_bar.addStretch(1)
+        # the types unchecked in Events files are not drawn unless asked: a
+        # few can hold most of the events (the LEDs of a session); the box
+        # keeps its state while the app is open, not in the recipes
+        self.grey_box = QtWidgets.QCheckBox("Show the unchecked types in grey")
+        self.grey_box.toggled.connect(lambda _: self.owner.redraw_raster())
+        self.grey_warning = QtWidgets.QLabel("")
+        self.grey_warning.setWordWrap(True)
+        self.grey_warning.setVisible(False)
+        grey_row = QtWidgets.QHBoxLayout()
+        grey_row.addWidget(self.grey_box)
+        grey_row.addWidget(self.grey_warning, 1)
         self.help = QtWidgets.QLabel("")
         self.help.setWordWrap(True)
         self.help.setStyleSheet("color: gray;")
@@ -1148,6 +1164,7 @@ class EventsTab(QtWidgets.QWidget):
         raster_layout.setContentsMargins(0, 0, 0, 0)
         raster_layout.addLayout(top)
         raster_layout.addLayout(self.type_bar)
+        raster_layout.addLayout(grey_row)
         raster_layout.addWidget(self.help)
         raster_layout.addWidget(self.raster, 1)
         self.center = QtWidgets.QStackedWidget()
@@ -1431,30 +1448,79 @@ class EventsTab(QtWidgets.QWidget):
     def shown_types(self) -> set:
         return {name for name, box in self.type_checks.items() if box.isChecked()}
 
-    def draw_raster(self, raw, shown, origins, rejected, recipe, left_out, colors_of) -> None:
-        """Draw the raster of the events ``shown``, the others of the
-        events files in grey."""
+    def draw_raster(self, raw, shown, origins, rejected, recipe, left_out, colors_of, counts=None) -> None:
+        """Draw the raster of the events ``shown``, and in grey the others
+        of the events files of the types checked; those of the types
+        unchecked (``recipe.exclude_types``) only with ``grey_box``
+        checked, and otherwise not at all. ``counts`` are the numbers of
+        events of each type of the events files, for the warning about
+        drawing many (counted from ``raw`` when not given)."""
+        unchecked = tuple(recipe.exclude_types) if recipe is not None else ()
+        every = self.grey_box.isChecked()
         self.layers = raster_layers(
             self.order, self.raster.y0, raw, shown, origins, rejected=rejected, recipe=recipe,
-            left_out=left_out,
+            left_out=left_out, skip_types=() if every else unchecked,
         )
         types = [*sorted(self.layers.spans), *sorted(self.layers.ticks)]
         if [*self.type_checks] != types:
             self.set_type_checks(types, colors_of)
         self.no_types.setVisible(not types)
         self.raster.set_layers(self.layers, colors_of, shown=self.shown_types())
+        if counts is None and unchecked:
+            counts = raw.index.get_level_values("event_id").value_counts().to_dict()
+        self._show_unchecked(unchecked, counts or {})
         lanes = sorted(self.layers.lanes, key=lambda n: self.layers.lanes[n][0])
         long = ", ".join(sorted(self.layers.spans))
+        if not unchecked:
+            grey = "Grey: left out by a step, a stretch or a recording."
+        elif every:
+            grey = "Grey: left out, by an unchecked type too."
+        else:
+            grey = "Grey: left out by a step, a stretch or a recording; the unchecked types are not drawn."
         self.help.setText(
             f"Lanes, top to bottom: {', '.join(lanes) or 'none'}"
             + (f"; {long} shaded behind" if long else "")
-            + ". Hatched: data rejected. Grey: left out. Click a row to draw it below."
+            + f". Hatched: data rejected. {grey} Click a row to draw it below."
         )
         self.help.setToolTip(
-            "Grey: events left out by a recording, a type, a stretch or a step, and time left out. "
+            "Grey: the events of the checked types that are gone after the steps shown (a step, a "
+            "stretch of time or a recording left out took them), and the time left out. The types "
+            "unchecked in Events files are drawn, in grey, only with 'Show the unchecked types "
+            "in grey' checked. "
             "Click a row to draw its trace under the views; the wheel zooms in time, Shift and the "
             "wheel scrolls the rows, a double click shows everything; Alt and a click picks an event."
         )
+
+    def _show_unchecked(self, unchecked, counts: dict) -> None:
+        """The box of the unchecked types: what they hold, and with the box
+        checked, a warning when they are many (``GREY_EVENTS_WARNING``)."""
+        n_of = {name: int(counts.get(name, 0)) for name in unchecked}
+        total = sum(n_of.values())
+        biggest = sorted(n_of, key=lambda name: (-n_of[name], name))
+        listed = ", ".join(f"{name} {n_of[name]:,}" for name in biggest[:3])
+        if len(biggest) > 3:
+            listed += f" and {_n(len(biggest) - 3, 'more type')}"
+        self.grey_box.setEnabled(bool(unchecked))
+        if unchecked:
+            self.grey_box.setToolTip(
+                f"Draw the events of the types unchecked in Events files too, in grey: {total:,} "
+                f"events ({listed}). Off, they are not drawn, which keeps the raster quick when "
+                "they are many."
+            )
+        else:
+            self.grey_box.setToolTip("Every type of the events files is checked")
+        many = bool(unchecked) and self.grey_box.isChecked() and total >= GREY_EVENTS_WARNING
+        if many:
+            self.grey_warning.setStyleSheet(error_style(warning=True))
+            self.grey_warning.setText(f"{total:,} unchecked events ({listed}): drawing them may be slow")
+        self.grey_warning.setVisible(many)
+
+    def clear_raster(self) -> None:
+        """Draw nothing: no derivative, or no steps run yet."""
+        self.layers = None
+        self.raster.clear()
+        self.no_types.setVisible(False)
+        self.grey_warning.setVisible(False)
 
     def set_stretches(self, stretches) -> None:
         self.stretch_table.setRowCount(len(stretches))
@@ -1699,6 +1765,7 @@ class EventsTab(QtWidgets.QWidget):
 
     def refresh_colors(self) -> None:
         self.raster.refresh_colors()
+        self.grey_warning.setStyleSheet(error_style(warning=True))
         restyle(self.find_preview.widget)
         restyle(self.keep_preview.widget)
 

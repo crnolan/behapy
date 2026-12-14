@@ -1260,13 +1260,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         tab = self.events_tab
         trail = self._trail
         if self.derivative is None or trail is None:
-            tab.layers = None
-            tab.raster.clear()
-            tab.no_types.setVisible(False)
+            tab.clear_raster()
             return
         tab.draw_raster(
             self.derivative.events, trail.after(tab.after()), self._origins, self._rejected,
-            trail.base, self._left_out(), self._colors,
+            trail.base, self._left_out(), self._colors, counts=self._raw_counts,
         )
         if zoom:
             tab.zoom_default()

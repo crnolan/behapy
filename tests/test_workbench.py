@@ -1671,6 +1671,50 @@ class EventStepsTests(unittest.TestCase):
         np.testing.assert_array_equal(in_intervals(events, spans), [True, False, False, False])
         np.testing.assert_array_equal(in_intervals(events, spans, (-0.1, 0.1)), [True, False, True, False])
 
+    def test_the_raster_skips_the_types_it_is_told_to(self):
+        from behapy.workbench.event_steps import _in_events, raster_layers, step_trail, type_origins
+
+        events = self.pre.events
+        keys = sorted({tuple(k[:5]) for k in events.index})
+        y0 = np.arange(len(keys), dtype=float)
+        out = ["llp", "rlp"]
+        recipe = EventsRecipe(KEPT.steps[:1], exclude_types=out,
+                              exclude_stretches=[(astuple(REC), 100.0, 150.0, "")])
+        trail = step_trail(recipe, events)
+        origins = type_origins(trail, recipe.steps)
+        every = raster_layers(keys, y0, events, trail.last, origins, recipe=trail.base)
+        checked = raster_layers(keys, y0, events, trail.last, origins, recipe=trail.base, skip_types=out)
+
+        def grey(layers):
+            return len(layers.grey_ticks[0]) + len(layers.grey_spans[0])
+
+        # the same events in colour; in grey, those of the types skipped are
+        # gone, those that the stretch and the step took stay; no lane for
+        # the types skipped, and the same time axis
+        self.assertEqual(checked.ticks.keys(), every.ticks.keys())
+        for name in every.ticks:
+            np.testing.assert_array_equal(checked.ticks[name][0], every.ticks[name][0])
+        ids = events.index.get_level_values("event_id")
+        n_out = int(ids.isin(out).sum())
+        self.assertEqual(grey(every) - grey(checked), n_out)
+        taken = int((~ids.isin(out)).sum()) - len(trail.last)
+        self.assertGreater(taken, 0)
+        self.assertEqual(grey(checked), taken)
+        self.assertEqual(set(every.lanes), set(ids))
+        self.assertEqual(set(checked.lanes), set(ids) - set(out))
+        self.assertEqual(checked.end, every.end)
+        # every type skipped: nothing drawn, the time axis kept
+        nothing = raster_layers(keys, y0, events, trail.base.apply(events).iloc[:0], origins,
+                                skip_types=sorted(set(ids)))
+        self.assertEqual((grey(nothing), nothing.ticks, nothing.lanes), (0, {}, {}))
+        self.assertEqual(nothing.end, events.index.get_level_values("onset").max().total_seconds())
+        # whether each event is after the steps, as the index says
+        index = pd.MultiIndex.from_tuples(keys, names=LEVELS)
+        np.testing.assert_array_equal(
+            _in_events(events, trail.last, index),
+            events.index.droplevel("event_id").isin(trail.last.index.droplevel("event_id")),
+        )
+
     def test_events_picked_after_the_steps_as_those_before(self):
         from behapy.workbench.event_steps import group_picks, map_picks, step_trail, type_origins
 
