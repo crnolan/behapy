@@ -520,3 +520,33 @@ class LineEndTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConcatByKeyTests(unittest.TestCase):
+    """The events of recordings put together, as pd.concat puts them."""
+
+    def test_as_pd_concat(self):
+        from behapy.containers import concat_by_key
+
+        def events(onsets, types, **columns):
+            index = pd.MultiIndex.from_arrays(
+                [pd.to_timedelta(onsets, unit="s"), types], names=["onset", "event_id"]
+            )
+            return pd.DataFrame({"duration": 0.1, **columns}, index=index)
+
+        frames = {
+            ("s1", "a", "t", "1", "L"): events([1.0, 2.5, 2.5], ["pel", "mag", "pel"]),
+            ("s1", "b", "t", "1", "L"): events([0.5], ["mag"], trial=[3]),
+            ("s2", "a", "t", "1", "L"): events([], []),
+            ("s2", "b", "t", "1", "L"): events([7.0, 3.0], ["lp", "lp"]),
+        }
+        names = ["subject", "session", "task", "run", "label"]
+        expected = pd.concat(frames, names=names)
+        got = concat_by_key(frames, names)
+        pd.testing.assert_frame_equal(got, expected, check_exact=True)
+        self.assertEqual([lv.dtype for lv in got.index.levels], [lv.dtype for lv in expected.index.levels])
+        # one key per level of one name
+        one = {"x": frames[("s1", "a", "t", "1", "L")], "y": frames[("s1", "b", "t", "1", "L")]}
+        pd.testing.assert_frame_equal(concat_by_key(one, ["k"]), pd.concat(one, names=["k"]))
+        with self.assertRaises(ValueError):
+            concat_by_key({}, names)

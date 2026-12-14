@@ -51,9 +51,11 @@ from behapy.desktop.trace import PyramidCurve, TraceView  # noqa: E402
 from behapy.desktop.window import PreprocessWindow  # noqa: E402
 from behapy.workbench import (  # noqa: E402
     CombineTypes,
+    EventsRecipe,
     FindEvents,
     JobPool,
     JobState,
+    LeaveOutEvents,
     Mode,
     TemplateRecipe,
     preprocess_recordings,
@@ -731,16 +733,15 @@ def _run(w: AnalysisWindow, kind: str):
 def test_the_forms_give_the_recipes_back(analysis, tmp_path):
     _preprocessed(tmp_path)
     w = analysis(tmp_path)
-    steps = [*STEPS, *RECIPES["events_in_bins"].steps, *RECIPES["events_combined"].steps[2:]]
+    steps = [*STEPS, *RECIPES["events_in_bins"].steps, *RECIPES["events_combined"].steps[2:],
+             *RECIPES["events_kept"].steps]
     for step in steps:
         form = STEP_FORMS[type(step).__name__](step)
         assert form.value() == step
     for name, recipe in RECIPES.items():
         if not hasattr(recipe, "signal"):
             continue
-        w.steps = list(recipe.events.steps)
-        w.excluded_types = set(recipe.events.exclude_types)
-        w.set_excluded_levels(recipe.events.levels())
+        w.set_events_recipe(recipe.events)
         w.quantity_box.setCurrentText(recipe.quantity)
         kind = "templates" if isinstance(recipe, TemplateRecipe) else "erts"
         (w.template_form if kind == "templates" else w.ert_form).set_recipe(recipe)
@@ -752,7 +753,7 @@ def test_the_data_and_the_events(analysis, tmp_path):
     w = analysis(tmp_path)
     assert w.derivative_box.currentText() == "d"
     assert w.signal_box.currentText() == "sig"
-    pd.testing.assert_frame_equal(w.recordings_model.frame(), pre.recordings)
+    assert w.recordings_grid.keys == [tuple(k[:5]) for k in pre.recordings.index]
     assert "2 recordings of 'sig' at 10 Hz" in w.data_message.text()
     # steps made in their dialog; one the step refuses keeps it open
     dialog = StepDialog("FindEvents", None, ["mag", "pel"])
@@ -795,40 +796,29 @@ def test_the_data_and_the_events(analysis, tmp_path):
 def test_the_event_types_left_out(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
-    role = QtCore.Qt.ItemDataRole.UserRole
-    checked, unchecked = QtCore.Qt.CheckState.Checked, QtCore.Qt.CheckState.Unchecked
     raw = pre.events.index.get_level_values("event_id")
     counts = raw.value_counts()
     types = sorted(set(raw))
     assert w.raw_types() == types
-    group = w.tree_group("event_id")
-
-    def items() -> dict:
-        # the tree is made again when the types left out are set
-        group = w.tree_group("event_id")
-        return {group.child(i).data(0, role): group.child(i) for i in range(group.childCount())}
-
+    card = w.events_tab.types_card
     # the types of the events files, each with its number of events, all kept
-    assert w.include_tree.topLevelItem(0) is group and group.isExpanded()
-    assert group.text(0) == f"Event types ({len(types)})"
-    assert list(items()) == types
-    assert [item.text(0) for item in items().values()] == [f"{n}  ({counts[n]} events)" for n in types]
-    assert all(item.checkState(0) == checked for item in items().values())
-    assert group.checkState(0) == checked
+    assert list(card.boxes) == types
+    assert [box.text() for box in card.boxes.values()] == [f"{n}  {counts[n]:,}" for n in types]
+    assert all(box.isChecked() for box in card.boxes.values())
     assert w.events_recipe() == type(EVENTS)()
-    # the box of the group unchecks all of them, and checks them again
-    group.setCheckState(0, unchecked)
-    assert all(item.checkState(0) == unchecked for item in items().values())
+    # unchecked, all of them, and checked again
+    for box in card.boxes.values():
+        box.setChecked(False)
     assert w.excluded_types == set(types)
     assert w.events_message.text().startswith("0 events")
-    group.setCheckState(0, checked)
+    for box in card.boxes.values():
+        box.setChecked(True)
     assert w.excluded_types == set()
     for step in STEPS:
         w.add_step(step)
     # unchecked: its events are left out before the steps
-    items()["llp"].setCheckState(0, unchecked)
+    card.boxes["llp"].setChecked(False)
     assert w.excluded_types == {"llp"}
-    assert group.checkState(0) == QtCore.Qt.CheckState.PartiallyChecked
     recipe = w.events_recipe()
     assert recipe == type(EVENTS)(STEPS, exclude_types=["llp"])
     events = recipe.run(pre)
@@ -849,10 +839,164 @@ def test_the_event_types_left_out(analysis, tmp_path):
     # a name that another derivative held is kept, and not in the recipe
     w.set_excluded_types({"llp", "gone"})
     assert w.events_recipe().exclude_types == ("llp",)
+    assert not card.boxes["llp"].isChecked()
     # checked again
-    items()["llp"].setCheckState(0, checked)
+    card.boxes["llp"].setChecked(True)
     assert w.events_recipe() == type(EVENTS)(STEPS)
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(EVENTS.run(pre)))
+
+
+def test_the_events_tab(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    tab = w.events_tab
+    levels = list(RecordingId.LEVELS)
+    # a row of the raster per recording, its events in the lanes of the types
+    assert tab.raster.keys == [astuple(REC), astuple(REC2)]
+    raw = pre.events.index.get_level_values("event_id")
+    assert sorted(tab.layers.ticks) == sorted(set(raw))
+    assert sum(len(t[0]) for t in tab.layers.ticks.values()) == len(pre.events)
+    assert len(tab.layers.rejected[0]) == 2
+    for step in STEPS[:2]:
+        w.add_step(step)
+    # a card per step, what it changed, and the raster after any of them
+    card = tab.step_list.itemWidget(tab.step_list.item(1))
+    trail_counts = EventsRecipe(STEPS[:2]).run(pre).index.get_level_values("event_id").value_counts()
+    assert f"+{trail_counts['REWmag']:,} REWmag" in card.counts.text()
+    assert "% of pel matched" in card.counts.text()
+    assert tab.after() == 2 and "REWmag" in tab.layers.ticks
+    tab.after_box.setCurrentIndex(tab.after_box.findData(0))
+    assert "REWmag" not in tab.layers.ticks
+    tab.after_box.setCurrentIndex(tab.after_box.findData(2))
+    # the types after the steps, and where they come from
+    names = [tab.types_table.item(i, 0).text() for i in range(tab.types_table.rowCount())]
+    assert names == sorted(trail_counts.index)
+    made = {names[i]: tab.types_table.item(i, 1).text() for i in range(len(names))}
+    assert made["REWmag"] == "2. Find events around others: found (mag)"
+    assert made["pel"] == "events file"
+    # where the events go, made when its tab is shown
+    tab.tables.setCurrentIndex(2)
+    # a row per type: of the events files, and made by a step
+    assert set(tab.accounting_model.frame().index) == set(trail_counts.index) | set(raw)
+    assert tab.methods.toPlainText().startswith("Events were taken from 2 of 2 recordings")
+    # a new find step, edited beside its preview
+    assert w.edit_step(kind="FindEvents")
+    form = tab.editor.form
+    assert tab.side.currentIndex() == 1 and tab.center.currentIndex() == 1
+    form.source.setText("pel")
+    form.reference.setText("rlp")
+    form.direction.setCurrentIndex(form.direction.findData("backward"))
+    form.within.setChecked(True)
+    form.tolerance.setText("20")
+    form.concatenate_as.setText("lp_before")
+    w.preview_step(wait=True)
+    assert tab.editor.error.text() == ""
+    assert "pel found a rlp" in tab.editor.note.text()
+    assert "find_events(" in tab.editor.script.toPlainText()
+    summary = tab.find_preview.summary
+    found = FindEvents("rlp", "pel", direction="backward", tolerance=20.0, concatenate_as="lp_before")
+    expected = found.apply(EventsRecipe(STEPS[:2]).run(pre))
+    assert summary["found"] == int((expected.index.get_level_values("event_id") == "lp_before").sum())
+    # a form that does not read says why, and Done keeps it open
+    form.concatenate_as.setText("")
+    w.preview_step(wait=True)
+    assert "concatenate_as or bins" in tab.editor.error.text()
+    assert not w.finish_edit() and tab.side.currentIndex() == 1
+    form.concatenate_as.setText("lp_before")
+    assert w.finish_edit()
+    assert w.steps == [*STEPS[:2], found] and tab.side.currentIndex() == 0
+    # a keep step: its preview reads the traces in a thread
+    assert w.edit_step(kind="KeepEvents")
+    form = tab.editor.form
+    form.types.setText("pel")
+    form.where.setText("onset < 150")
+    form.name.setText("pel_early")
+    form.others.setText("pel_late")
+    w.preview_step(wait=True)
+    assert tab.center.currentIndex() == 2
+    assert "pel_early kept" in tab.keep_preview.note.text()
+    w.cancel_edit()
+    assert len(w.steps) == 3 and tab.center.currentIndex() == 0
+    # events picked after the steps are left out as the events they were made from
+    last = EventsRecipe(w.steps).run(pre)
+    rew = last.xs("REWmag", level="event_id", drop_level=False).iloc[:2]
+    picks = [(tuple(i[:5]), i[6], i[5].total_seconds()) for i in rew.index]
+    steps = list(w.steps)
+    w.leave_out_picks(picks, "dropped")
+    hand = w.steps[0]
+    assert isinstance(hand, LeaveOutEvents) and hand.n_events == 2 and w.steps[1:] == steps
+    assert {p[1] for p in hand.picks} == {"mag"} and hand.picks[0][3] == "dropped"
+    assert len(EventsRecipe(w.steps[:1]).run(pre)) == len(pre.events) - 2
+    assert tab.after() == 4
+    # with a step of them, the next picks go into it
+    mag = last.xs("mag", level="event_id", drop_level=False).iloc[-1:]
+    w.leave_out_picks([(tuple(i[:5]), "mag", i[5].total_seconds()) for i in mag.index])
+    assert len(w.steps) == 4 and w.steps[0].n_events == 3
+    # a stretch of a recording left out: its events and its data
+    w.leave_out_stretches([(astuple(REC), 100.0, 150.0, "asleep")])
+    assert w.events_recipe().exclude_stretches == ((astuple(REC), 100.0, 150.0, "asleep"),)
+    assert tab.stretch_table.rowCount() == 1 and tab.stretch_table.item(0, 3).text() == "asleep"
+    events = w.events_recipe().run(pre)
+    onsets = events.xs(astuple(REC), level=levels).index.get_level_values("onset").total_seconds()
+    assert not ((onsets >= 100) & (onsets < 150)).any()
+    tab.stretch_table.selectRow(0)
+    tab._remove_stretches()
+    assert w.stretches == [] and tab.stretch_table.rowCount() == 0
+    # the time analysed, in minutes
+    w.part_time.setChecked(True)
+    w.time_from.setText("1")
+    w.time_to.setText("4")
+    w._time_changed()
+    assert w.events_recipe().time_range == (60.0, 240.0)
+    w.time_to.setText("x")
+    w._time_changed()
+    assert "number of minutes" in w.time_message.text()
+    assert w.events_recipe().time_range == (60.0, 240.0)
+    w.whole_time.setChecked(True)
+    assert w.events_recipe().time_range is None
+    # saved with an analysis, and opened again with it
+    w.set_time_range((30.0, None))
+    w.leave_out_stretches([(None, 200.0, 210.0, "")])
+    saved = w.recipe("erts")
+    saved.save_analysis(pre, saved.run(pre), "cut")
+    w.set_events_recipe(EventsRecipe())
+    assert w.steps == [] and w.time_range is None
+    assert w.open_analysis("cut")
+    assert w.recipe("erts") == saved
+    assert w.time_from.text() == "0.5" and w.part_time.isChecked()
+    # a row of the raster draws its recording
+    tab.raster.rowClicked.emit(astuple(REC2), 10.0)
+    assert w.recording_view.current() == REC2
+
+
+def test_the_steps_run_in_a_thread(analysis, tmp_path):
+    """With many events the steps run in a thread: the cards show at once
+    without counts, and the events once the run is done."""
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    w.BACKGROUND_EVENTS = 0
+    tab = w.events_tab
+    w.add_step(STEPS[0])
+    w.add_step(STEPS[1])
+    # the cards at once, and what is shown waits for the run
+    assert tab.step_list.count() == 2 and not tab.step_list.isEnabled()
+    assert "Going through the steps" in w.events_message.text()
+    w.wait_for_events()
+    assert tab.step_list.isEnabled() and w._trail_job is None
+    expected = EventsRecipe(STEPS[:2]).run(pre)
+    assert len(w._trail.last) == len(expected)
+    card = tab.step_list.itemWidget(tab.step_list.item(1))
+    assert "REWmag" in card.counts.text()
+    # a run overtaken by another is not shown: only the last is
+    w.remove_step(1)
+    w.add_step(STEPS[1])
+    w.wait_for_events()
+    assert len(w._trail.last) == len(expected)
+    # what needs the events waits for them
+    w.remove_step(1)
+    tab.step_list.setCurrentRow(0)
+    assert w.edit_step() and w._trail_job is None
+    w.cancel_edit()
 
 
 def test_the_time_left_of_a_run(analysis, tmp_path, monkeypatch):
@@ -878,30 +1022,33 @@ def test_the_time_left_of_a_run(analysis, tmp_path, monkeypatch):
 def test_the_recordings_left_out(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
-    role = QtCore.Qt.ItemDataRole.UserRole
-    unchecked = QtCore.Qt.CheckState.Unchecked
     for step in STEPS:
         w.add_step(step)
-    # the names with more than one value, each value with its recordings
+    # the names with more than one value: subjects down the side, labels across
     assert w.level_values() == {"subject": ["s1", "s2"], "label": ["LDMS", "RDMS"]}
-    assert w.tree_group("session") is None
-    subjects = w.tree_group("subject")
-    assert subjects.text(0) == "subject (2)" and not subjects.isExpanded()
-    assert [subjects.child(i).text(0) for i in range(2)] == ["s1  (1 recording)", "s2  (1 recording)"]
-    # one left out: its events and its data
-    assert subjects.child(1).data(0, role) == "s2"
-    subjects.child(1).setCheckState(0, unchecked)
+    grid = w.recordings_grid
+    assert grid.levels() == ("subject", "label")
+    assert grid.row_values == ["s1", "s2"] and grid.column_values == ["LDMS", "RDMS"]
+    table = grid.table
+    counts = EVENTS.run(pre).groupby(level=list(RecordingId.LEVELS)).size()
+    assert table.item(0, 1).text() == f"{counts[astuple(REC)]:,}"
+    assert table.item(1, 0).text() == f"{counts[astuple(REC2)]:,}"
+    assert not table.item(0, 0).flags() & QtCore.Qt.ItemFlag.ItemIsEnabled
+    # a subject left out by its header: its events and its data
+    grid._header_clicked(0, 1)
     assert w.excluded_levels == {"subject": {"s2"}}
     recipe = w.events_recipe()
     assert recipe == type(EVENTS)(STEPS, exclude_levels={"subject": "s2"})
     assert "1 recordings of 'sig' at 10 Hz" in w.data_message.text() or (
         "1 recording" in w.data_message.text()
     )
-    assert "(1 left out under Events)" in w.data_message.text()
+    assert "(1 left out)" in w.data_message.text()
     events = recipe.run(pre)
     assert set(events.index.get_level_values("subject")) == {"s1"}
     assert w.events_message.text().endswith(" 1 recording left out.")
     pd.testing.assert_frame_equal(w.counts_model.frame(), event_counts(events))
+    assert table.verticalHeaderItem(1).text().startswith("☐")
+    assert table.item(1, 0).text() == "out"
     view = w.recording_view
     assert [view.recording.itemData(i) for i in range(view.recording.count())] == [REC]
     job = _run(w, "erts")
@@ -909,6 +1056,15 @@ def test_the_recordings_left_out(analysis, tmp_path):
     erts = w.shown["tables"]["erts"]
     assert set(erts.index.get_level_values("subject")) == {"s1"}
     pd.testing.assert_frame_equal(erts, w.recipe("erts").run(pre), check_exact=True)
+    # the header again keeps it; a cell leaves out its recording alone
+    grid._header_clicked(0, 1)
+    assert w.excluded_levels == {"subject": set()}
+    grid.table.item(1, 0).setCheckState(QtCore.Qt.CheckState.Unchecked)
+    assert w.excluded_recordings == {astuple(REC2)}
+    assert w.events_recipe() == type(EVENTS)(STEPS, exclude_recordings=[REC2])
+    assert w.events_message.text().endswith(" 1 recording left out.")
+    grid.table.item(1, 0).setCheckState(QtCore.Qt.CheckState.Checked)
+    assert w.excluded_recordings == set()
     # every recording left out
     w.set_excluded_levels({"label": ["LDMS", "RDMS"]})
     assert "No recording that is kept" in w.data_message.text()
@@ -920,8 +1076,7 @@ def test_the_recordings_left_out(analysis, tmp_path):
     assert w.events_recipe().exclude_levels == ()
     assert w.open_analysis("without-s2")
     assert w.excluded_levels == {"subject": {"s2"}}
-    assert subjects is not w.tree_group("subject")
-    assert w.tree_group("subject").child(1).checkState(0) == unchecked
+    assert grid.table.verticalHeaderItem(1).text().startswith("☐")
     assert w.recipe("erts") == saved
 
 
@@ -1068,10 +1223,8 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     assert other.open_analysis("ana")
     assert other.recipe("erts") == recipe
     assert other.excluded_types == {"rlp"}
-    group = other.tree_group("event_id")
-    states = {group.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole): group.child(i).checkState(0)
-              for i in range(group.childCount())}
-    assert states["rlp"] == QtCore.Qt.CheckState.Unchecked and states["llp"] == QtCore.Qt.CheckState.Checked
+    boxes = other.events_tab.types_card.boxes
+    assert not boxes["rlp"].isChecked() and boxes["llp"].isChecked()
     pd.testing.assert_frame_equal(other.shown["tables"]["erts"], expected, check_exact=True)
     assert "the saved analysis 'ana'" in other.shown_label.text()
     assert sorted(other.ert_view.mean_curves) == ["REWmag", "pel"]
@@ -1596,8 +1749,9 @@ def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path
     view.events_as.setCurrentIndex(2)
     assert view.raster == {} and view.spans == {}
     view.events_as.setCurrentIndex(0)
-    # another recording, clicked in the table of the Data tab, and z
-    w.recordings_table.selectRow(1)
+    # another recording, clicked in the grid of the Data pane, and z
+    grid = w.recordings_grid
+    grid.table.setCurrentCell(grid.row_values.index(REC2.subject), grid.column_values.index(REC2.label))
     assert view.current() == REC2
     w.quantity_box.setCurrentText("z")
     np.testing.assert_array_equal(view.trace.curves["trace"].values, pre.load(REC2).z("sig").to_numpy())
@@ -1734,7 +1888,8 @@ def test_only_public_names_of_the_core_and_the_workbench():
     }
     assert set(found) == {
         "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
-        "icon.py", "importing.py", "recipe_forms.py", "theme.py", "trace.py", "views.py",
+        "events_tab.py", "icon.py", "importing.py", "raster.py", "recipe_forms.py", "theme.py",
+        "trace.py", "views.py",
         "widgets.py", "window.py",
     }
     assert {k: v for k, v in found.items() if v} == {}
@@ -1800,3 +1955,17 @@ def test_main_parses_a_root():
     assert _parser().parse_args(["x"]).root == "x"
     assert callable(main)
 
+
+
+def test_a_find_step_reads_as_what_it_finds():
+    # forward finds the first reference event after each source event
+    assert describe_step(
+        FindEvents("mag", "pel", tolerance=5, concatenate_as="REWmag", add_inverse_as="NOREWmag")
+    ) == "For each pel, the first mag after it, within 5 s → REWmag; the other mag → NOREWmag"
+    assert describe_step(
+        FindEvents("lp", "mag", direction="backward", reject=["pel"], allow_exact_matches=False,
+                   concatenate_as="late_lp")
+    ) == "For each mag, the last lp before it, unless pel comes between, not at the same time → late_lp"
+    assert describe_step(
+        FindEvents("mag", ["pel", "suc"], bins=[0, 1, 5], labels=["fast", "slow"])
+    ) == "For each pel, suc, the first mag after it; named by the delay: fast, slow"

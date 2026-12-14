@@ -34,7 +34,15 @@ from PySide6 import QtCore, QtWidgets
 
 from behapy.dataset import RecordingId
 from behapy.templates import Group, Shrink
-from behapy.workbench import CombineTypes, FindEvents, Relabel, SelectTypes
+from behapy.workbench import (
+    CombineTypes,
+    EventEnds,
+    FindEvents,
+    KeepEvents,
+    LeaveOutEvents,
+    Relabel,
+    SelectTypes,
+)
 from behapy.workbench.recipes import BASES
 
 from .theme import error_style
@@ -42,8 +50,11 @@ from .theme import error_style
 __all__ = [
     "CombineTypesForm",
     "ErtForm",
+    "EventEndsForm",
     "EventTypeList",
     "FindEventsForm",
+    "KeepEventsForm",
+    "LeaveOutEventsForm",
     "RelabelForm",
     "STEP_FORMS",
     "SelectTypesForm",
@@ -231,6 +242,29 @@ def parse_penalty(text: str):
 # The steps of an events recipe
 
 
+def describe_find(step: FindEvents) -> str:
+    """What a find step finds, as a sentence: "For each pel, the first
+    mag after it, within 5 s → REWmag; the other mag → NOREWmag"."""
+    source, reference = names_text(step.source), names_text(step.reference)
+    if step.direction == "forward":
+        text = f"For each {source}, the first {reference} after it"
+    else:
+        text = f"For each {source}, the last {reference} before it"
+    if step.tolerance is not None:
+        text += f", within {step.tolerance:g} s"
+    if step.reject:
+        text += f", unless {names_text(step.reject)} comes between"
+    if not step.allow_exact_matches:
+        text += ", not at the same time"
+    if step.bins is not None:
+        text += f"; named by the delay: {names_text(step.labels)}"
+    elif step.concatenate_as is not None:
+        text += f" → {step.concatenate_as}"
+    if step.add_inverse_as is not None:
+        text += f"; the other {reference} → {step.add_inverse_as}"
+    return text
+
+
 def describe_step(step) -> str:
     """One line that says what a step does."""
     if isinstance(step, Relabel):
@@ -240,24 +274,31 @@ def describe_step(step) -> str:
         ]
         return f"Rename by {step.level}: " + "; ".join(parts)
     if isinstance(step, FindEvents):
-        where = "after" if step.direction == "forward" else "before"
-        text = f"Find {names_text(step.reference)} with {names_text(step.source)} {where}"
-        if step.reject:
-            text += f", none of {names_text(step.reject)} between"
-        if step.tolerance is not None:
-            text += f", within {step.tolerance:g} s"
-        if step.concatenate_as is not None:
-            text += f" → {step.concatenate_as}"
-        if step.add_inverse_as is not None:
-            text += f" (else {step.add_inverse_as})"
-        if step.bins is not None:
-            text += f"; latency in bins {names_text(step.labels)}"
-        return text
+        return describe_find(step)
     if isinstance(step, CombineTypes):
         text = f"Combine {names_text(step.types)} → {step.name}"
         return text if step.keep else text + " (replacing them)"
     if isinstance(step, SelectTypes):
         return "Keep " + names_text(step.types)
+    if isinstance(step, KeepEvents):
+        text = f"{names_text(step.types)} where {step.where}"
+        if step.name is not None:
+            text += f" → {step.name}"
+        if step.others is not None:
+            text += f"; the others → {step.others}"
+        elif step.keep:
+            text += f" (keeping {names_text(step.types)})"
+        else:
+            text += "; the others are left out"
+        return text
+    if isinstance(step, EventEnds):
+        text = f"The end of each {names_text(step.types)} → {step.name}"
+        return text if step.keep else text + " (replacing them)"
+    if isinstance(step, LeaveOutEvents):
+        reasons = sorted({pick[3] for pick in step.picks if pick[3]})
+        n = step.n_events
+        text = f"Leave out {n} event{'s' if n != 1 else ''} by hand"
+        return text + (f" ({', '.join(reasons)})" if reasons else "")
     raise TypeError(f"Not a step: {step!r}.")
 
 
@@ -280,6 +321,8 @@ def _watch(form: QtWidgets.QWidget) -> None:
         form.changed.emit()
 
     for field in form.findChildren(QtWidgets.QLineEdit):
+        field.textChanged.connect(changed)
+    for field in form.findChildren(QtWidgets.QPlainTextEdit):
         field.textChanged.connect(changed)
     for field in form.findChildren(QtWidgets.QComboBox):
         field.currentIndexChanged.connect(changed)
@@ -550,6 +593,7 @@ class RelabelForm(QtWidgets.QWidget):
 
     kind = "Relabel"
     title = "Rename event types by a recording level"
+    changed = QtCore.Signal()
 
     def __init__(self, step: Relabel | None = None, types=(), parent=None):
         super().__init__(parent)
@@ -569,58 +613,139 @@ class RelabelForm(QtWidgets.QWidget):
         if step is not None:
             self.level.setCurrentText(step.level)
             self.names.setPlainText(relabel_text(step.names))
+        _watch(self)
 
     def value(self) -> Relabel:
         return Relabel(self.level.currentText(), parse_relabel(self.names.toPlainText()))
 
 
+def _types_completer(field: QtWidgets.QLineEdit, types) -> None:
+    """Complete the last of the names typed in ``field`` from ``types``."""
+    types = sorted(types)
+    if not types:
+        return
+    completer = QtWidgets.QCompleter(types, field)
+    completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+    completer.setCompletionMode(QtWidgets.QCompleter.CompletionMode.PopupCompletion)
+
+    def typed(text: str) -> None:
+        last = re.split(r"[,\s]+", text)[-1]
+        completer.setCompletionPrefix(last)
+        if last and field.hasFocus():
+            completer.complete()
+
+    def chosen(name: str) -> None:
+        parts = re.split(r"([,\s]+)", field.text())
+        parts[-1] = name
+        field.setText("".join(parts))
+
+    completer.setWidget(field)
+    field.textEdited.connect(typed)
+    completer.activated.connect(chosen)
+
+
+def _checked_line(check: QtWidgets.QCheckBox, field: QtWidgets.QLineEdit) -> None:
+    """A field that its check box turns on: typing in it checks it, and
+    the field is greyed while it is unchecked."""
+    field.setEnabled(check.isChecked())
+    check.toggled.connect(field.setEnabled)
+
+    def typed(text: str) -> None:
+        if text.strip() and not check.isChecked():
+            check.setChecked(True)
+
+    field.textChanged.connect(typed)
+
+
 class FindEventsForm(QtWidgets.QWidget):
-    """A ``FindEvents`` step: ``find_events``, its events added as a type."""
+    """A ``FindEvents`` step, as a sentence: "For each pel, find the
+    first mag after it, within 5 s, unless lp comes between them; name
+    the events found REWmag, and the other mag NOREWmag"."""
 
     kind = "FindEvents"
-    title = "Find events by the events around them"
+    title = "Find events around others"
+    changed = QtCore.Signal()
 
     def __init__(self, step: FindEvents | None = None, types=(), parent=None):
         super().__init__(parent)
-        layout = _form_layout(self)
-        self.reference = _line("The event types whose events are kept or binned")
-        self.source = _line("The event types that are looked for beside each reference event")
-        self.reject = _line(
-            "Event types that, found between a reference event and its source "
-            "event, make it no match"
-        )
+        grid = QtWidgets.QGridLayout(self)
+        grid.setColumnStretch(1, 1)
+        self.source = _line("The event types each of whose events looks for one of the others: 'pel'")
+        self.reference = _line("The event types whose events are found: 'mag'")
+        self.reject = _line("Event types whose events, between the two, make it no match: 'lp'")
+        for field in (self.source, self.reference, self.reject):
+            _types_completer(field, types)
         self.direction = QtWidgets.QComboBox()
-        self.direction.addItems(["forward", "backward"])
+        self.direction.addItem("first", "forward")
+        self.direction.addItem("last", "backward")
         self.direction.setToolTip(
-            "forward: the source event after the reference event; backward: before it"
+            "first … after it: each source event finds the next reference event; "
+            "last … before it: the reference event just before it"
         )
-        self.exact = QtWidgets.QCheckBox("A source event at the same time matches")
+        self.side = QtWidgets.QLabel("after it")
+        self.within = QtWidgets.QCheckBox("within")
+        self.tolerance = _line("The longest time between the two events, in seconds", "")
+        self.tolerance.setMaximumWidth(90)
+        self.unless = QtWidgets.QCheckBox("unless")
+        self.concatenate_as = _line("The new event type of the events found: 'REWmag'")
+        self.inverse = QtWidgets.QCheckBox("Name the other")
+        self.add_inverse_as = _line("The new event type of the events of the reference types not found")
+        self.split = QtWidgets.QCheckBox("Split the found by delay")
+        self.bins = _line("A number of bins of the delay, or their edges in seconds: '0, 1, 2, 5'")
+        self.labels = _line("The new event type of each bin: 'fast, mid, slow'")
+        self.exact = QtWidgets.QCheckBox("An event at the same moment counts")
         self.exact.setChecked(True)
-        self.tolerance = _line("The longest time between the two events in seconds; empty: no limit")
-        self.concatenate_as = _line("The new event type of the reference events that match")
-        self.add_inverse_as = _line(
-            "The new event type of the reference events that do not match (one reference type)"
-        )
-        self.bins = _line(
-            "Empty, a number of bins of the latency, or their edges in seconds ('0, 1, 10')"
-        )
-        self.labels = _line("The new event type of each bin")
-        layout.addRow("Reference types", self.reference)
-        layout.addRow("Source types", self.source)
-        layout.addRow("Rejecting types", self.reject)
-        layout.addRow("Direction", self.direction)
-        layout.addRow("", self.exact)
-        layout.addRow("Tolerance (s)", self.tolerance)
-        layout.addRow("Matches as", self.concatenate_as)
-        layout.addRow("Others as", self.add_inverse_as)
-        layout.addRow("Latency bins", self.bins)
-        layout.addRow("Bin labels", self.labels)
-        layout.addRow(QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}"))
+        _checked_line(self.within, self.tolerance)
+        _checked_line(self.unless, self.reject)
+        _checked_line(self.inverse, self.add_inverse_as)
+        _checked_line(self.split, self.bins)
+        _checked_line(self.split, self.labels)
+        row = 0
+        grid.addWidget(QtWidgets.QLabel("For each"), row, 0)
+        grid.addWidget(self.source, row, 1, 1, 3)
+        row += 1
+        grid.addWidget(QtWidgets.QLabel("find the"), row, 0)
+        line = QtWidgets.QHBoxLayout()
+        line.addWidget(self.direction)
+        line.addWidget(self.reference, 1)
+        line.addWidget(self.side)
+        grid.addLayout(line, row, 1, 1, 3)
+        row += 1
+        grid.addWidget(self.within, row, 0)
+        line = QtWidgets.QHBoxLayout()
+        line.addWidget(self.tolerance)
+        line.addWidget(QtWidgets.QLabel("s"))
+        line.addStretch(1)
+        grid.addLayout(line, row, 1, 1, 3)
+        row += 1
+        grid.addWidget(self.unless, row, 0)
+        line = QtWidgets.QHBoxLayout()
+        line.addWidget(self.reject, 1)
+        line.addWidget(QtWidgets.QLabel("comes between them"))
+        grid.addLayout(line, row, 1, 1, 3)
+        row += 1
+        grid.addWidget(QtWidgets.QLabel("Name the events found"), row, 0)
+        grid.addWidget(self.concatenate_as, row, 1, 1, 3)
+        row += 1
+        grid.addWidget(self.inverse, row, 0)
+        grid.addWidget(self.add_inverse_as, row, 1, 1, 3)
+        row += 1
+        grid.addWidget(self.split, row, 0)
+        grid.addWidget(self.bins, row, 1)
+        grid.addWidget(self.labels, row, 2, 1, 2)
+        row += 1
+        grid.addWidget(self.exact, row, 0, 1, 4)
+        row += 1
+        self.types_label = QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}")
+        self.types_label.setWordWrap(True)
+        grid.addWidget(self.types_label, row, 0, 1, 4)
+        self.direction.currentIndexChanged.connect(self._direction_changed)
+        self.reference.textChanged.connect(self._reference_changed)
         if step is not None:
             self.reference.setText(names_text(step.reference))
             self.source.setText(names_text(step.source))
             self.reject.setText(names_text(step.reject))
-            self.direction.setCurrentText(step.direction)
+            self.direction.setCurrentIndex(self.direction.findData(step.direction))
             self.exact.setChecked(step.allow_exact_matches)
             self.tolerance.setText("" if step.tolerance is None else _number(step.tolerance))
             self.concatenate_as.setText(step.concatenate_as or "")
@@ -630,28 +755,268 @@ class FindEventsForm(QtWidgets.QWidget):
             elif step.bins is not None:
                 self.bins.setText(str(step.bins))
             self.labels.setText(names_text(step.labels))
+        self._reference_changed()
+        _watch(self)
+
+    def _direction_changed(self, *_) -> None:
+        self.side.setText("after it" if self.direction.currentData() == "forward" else "before it")
+
+    def _reference_changed(self, *_) -> None:
+        names = parse_names(self.reference.text()) if self.reference.text().strip() else ()
+        self.inverse.setText(f"Name the other {names_text(names)}" if len(names) == 1 else "Name the others")
 
     def value(self) -> FindEvents:
-        bins_text = self.bins.text().strip()
         bins = None
+        bins_text = self.bins.text().strip() if self.split.isChecked() else ""
         if bins_text:
             if re.fullmatch(r"\d+", bins_text):
                 bins = int(bins_text)
             else:
                 bins = tuple(_float(b, "The bins") for b in re.split(r"[,\s]+", bins_text) if b)
-        tolerance = self.tolerance.text().strip()
+        tolerance = self.tolerance.text().strip() if self.within.isChecked() else ""
+        labels = self.labels.text().strip() if self.split.isChecked() else ""
+        inverse = self.add_inverse_as.text().strip() if self.inverse.isChecked() else ""
         return FindEvents(
             parse_names(self.reference.text()),
             parse_names(self.source.text()),
-            reject=parse_names(self.reject.text()),
-            direction=self.direction.currentText(),
+            reject=parse_names(self.reject.text()) if self.unless.isChecked() else (),
+            direction=self.direction.currentData(),
             allow_exact_matches=self.exact.isChecked(),
-            tolerance=_float(tolerance, "The tolerance") if tolerance else None,
+            tolerance=_float(tolerance, "The time 'within'") if tolerance else None,
             concatenate_as=self.concatenate_as.text().strip() or None,
-            add_inverse_as=self.add_inverse_as.text().strip() or None,
+            add_inverse_as=inverse or None,
             bins=bins,
-            labels=parse_names(self.labels.text()) if self.labels.text().strip() else None,
+            labels=parse_names(labels) if labels else None,
         )
+
+
+# what "Add a condition" puts into the condition of a keep step, with the
+# name of the menu entry
+CONDITIONS = (
+    ("Time in the session", "60 <= onset < 600"),
+    ("Number among its type", "number <= 4"),
+    ("Delay to the next event of another type", 'after("mag") <= 2'),
+    ("Delay since the last event of another type", 'before("mag") > 5'),
+    ("Inside an event of another type", 'during("CS")'),
+    ("A recording name", 'session in ("1", "2")'),
+)
+
+
+class KeepEventsForm(QtWidgets.QWidget):
+    """A ``KeepEvents`` step: the events of some types that meet a
+    condition, named, and the others named or left out."""
+
+    kind = "KeepEvents"
+    title = "Keep events where…"
+    changed = QtCore.Signal()
+
+    def __init__(self, step: KeepEvents | None = None, types=(), parent=None, *, columns=()):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.types = _line("The event types whose events are tested: 'CS'")
+        _types_completer(self.types, types)
+        self.where = _line(
+            "What an event must meet to be kept, such as '1 <= trial <= 4', 'onset < 600', "
+            "'after(\"mag\") <= 2' or 'during(\"CS\")'"
+        )
+        self.add_condition = QtWidgets.QToolButton()
+        self.add_condition.setText("Add a condition")
+        self.add_condition.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QtWidgets.QMenu(self.add_condition)
+        for text, condition in CONDITIONS:
+            menu.addAction(text, lambda condition=condition: self.insert(condition))
+        self.columns_menu = menu.addMenu("A column of the events file")
+        self.add_condition.setMenu(menu)
+        self.name = _line("The new type of the events kept; empty: they keep their type")
+        self.others_named = QtWidgets.QRadioButton("are named")
+        self.others_out = QtWidgets.QRadioButton("are left out")
+        self.others_named.setChecked(True)
+        self.others = _line("The new type of the events not kept: 'CS_late'")
+        self.others_named.toggled.connect(self.others.setEnabled)
+        self.keep = QtWidgets.QCheckBox("Keep their events as they are too, beside the new types")
+        self.keep.setToolTip("The events are copied into the new types rather than renamed")
+        self.leak = QtWidgets.QLabel(
+            "Events left out are still in the data: their response goes into the templates "
+            "of the events around them. Naming them keeps them in the fit."
+        )
+        self.leak.setWordWrap(True)
+        self.leak.setStyleSheet(error_style(warning=True))
+        self.names_label = QtWidgets.QLabel("")
+        self.names_label.setWordWrap(True)
+        layout.addRow("Of the events of", self.types)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.where, 1)
+        row.addWidget(self.add_condition)
+        layout.addRow("keep those where", row)
+        layout.addRow("Name the events kept", self.name)
+        others = QtWidgets.QHBoxLayout()
+        others.addWidget(self.others_named)
+        others.addWidget(self.others, 1)
+        others.addWidget(self.others_out)
+        layout.addRow("The others", others)
+        layout.addRow("", self.keep)
+        layout.addRow(self.leak)
+        layout.addRow(self.names_label)
+        self.set_context(types, columns)
+        if step is not None:
+            self.types.setText(names_text(step.types))
+            self.where.setText(step.where)
+            self.name.setText(step.name or "")
+            if step.others is None and not step.keep:
+                self.others_out.setChecked(True)
+            self.others.setText(step.others or "")
+            self.keep.setChecked(step.keep)
+        self.others_out.toggled.connect(self._show_leak)
+        self.keep.toggled.connect(self._show_leak)
+        self._show_leak()
+        _watch(self)
+
+    def set_context(self, types, columns=()) -> None:
+        """The types and the columns of the events that the step is given."""
+        self.columns_menu.clear()
+        for column in columns:
+            self.columns_menu.addAction(column, lambda column=column: self.insert(f"{column} == 1"))
+        self.columns_menu.setEnabled(bool(columns))
+        names = ["onset", "duration", "number", "count", *columns]
+        self.names_label.setText(
+            f"It can read {', '.join(names)}, the names of the recording (subject, session …), "
+            f"and after(\"type\"), before(\"type\") and during(\"type\"). "
+            f"Types here: {names_text(sorted(types)) or 'none'}"
+        )
+
+    def insert(self, condition: str) -> None:
+        """Add a condition to those typed, with "and"."""
+        text = self.where.text().strip()
+        self.where.setText(f"{text} and {condition}" if text else condition)
+        self.where.setFocus()
+
+    def _show_leak(self, *_) -> None:
+        self.leak.setVisible(self.others_out.isChecked() and not self.keep.isChecked())
+
+    def value(self) -> KeepEvents:
+        others = self.others.text().strip() if self.others_named.isChecked() else ""
+        return KeepEvents(
+            parse_names(self.types.text()),
+            self.where.text().strip(),
+            name=self.name.text().strip() or None,
+            others=others or None,
+            keep=self.keep.isChecked(),
+        )
+
+
+class EventEndsForm(QtWidgets.QWidget):
+    """An ``EventEnds`` step: an event at the end of each long one."""
+
+    kind = "EventEnds"
+    title = "The ends of long events"
+    changed = QtCore.Signal()
+
+    def __init__(self, step: EventEnds | None = None, types=(), parent=None):
+        super().__init__(parent)
+        layout = _form_layout(self)
+        self.types = _line("The event types whose events last: 'CS'")
+        _types_completer(self.types, types)
+        self.name = _line("The new event type at the end of each: 'CS_off'")
+        self.keep = QtWidgets.QCheckBox("Keep the long events too")
+        self.keep.setChecked(True)
+        layout.addRow("At the end of each", self.types)
+        layout.addRow("an event named", self.name)
+        layout.addRow("", self.keep)
+        layout.addRow(QtWidgets.QLabel(f"Types here: {names_text(sorted(types)) or 'none'}"))
+        if step is not None:
+            self.types.setText(names_text(step.types))
+            self.name.setText(step.name)
+            self.keep.setChecked(step.keep)
+        _watch(self)
+
+    def value(self) -> EventEnds:
+        return EventEnds(parse_names(self.types.text()), self.name.text().strip(), keep=self.keep.isChecked())
+
+
+def recording_text(key) -> str:
+    """A recording by the names that tell recordings apart: "s3 · 4"."""
+    return " · ".join(str(v) for v in key)
+
+
+class LeaveOutEventsForm(QtWidgets.QWidget):
+    """A ``LeaveOutEvents`` step: the events picked by hand, a row per
+    pick; picks are made in the raster of the Events tab."""
+
+    kind = "LeaveOutEvents"
+    title = "Leave out by hand"
+    changed = QtCore.Signal()
+
+    def __init__(self, step: LeaveOutEvents | None = None, types=(), parent=None, *, short=None):
+        super().__init__(parent)
+        # the names of a recording as shown: those that vary
+        self.short = short or recording_text
+        self.picks: list = list(step.picks) if step is not None else []
+        self.table = QtWidgets.QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Recording", "Type", "From", "To", "Events", "Reason"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemChanged.connect(self._reason_typed)
+        self.remove_button = QtWidgets.QPushButton("Remove")
+        self.remove_button.clicked.connect(self.remove_selected)
+        help_label = QtWidgets.QLabel(
+            "Events picked in the view: choose 'picks events' to drag over them, or Alt+click one. "
+            "The recipe keeps each pick by recording, type and onset, so the script leaves out the "
+            "same events; if an events file changes and a pick no longer matches an event, the step "
+            "says so rather than leaving out a neighbour."
+        )
+        help_label.setWordWrap(True)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(help_label)
+        layout.addWidget(self.table, 1)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.remove_button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self._fill()
+
+    def _fill(self) -> None:
+        from .raster import time_text
+
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.picks))
+        for i, (rec, name, onsets, reason) in enumerate(self.picks):
+            values = [self.short(rec), name, time_text(min(onsets), True),
+                      time_text(max(onsets), True) if len(onsets) > 1 else "", str(len(onsets)), reason]
+            for j, value in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(value)
+                flags = QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
+                if j == 5:
+                    flags |= QtCore.Qt.ItemFlag.ItemIsEditable
+                item.setFlags(flags)
+                self.table.setItem(i, j, item)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.blockSignals(False)
+
+    def _reason_typed(self, item) -> None:
+        if item.column() == 5:
+            rec, name, onsets, _ = self.picks[item.row()]
+            self.picks[item.row()] = (rec, name, onsets, item.text().strip())
+            self.changed.emit()
+
+    def add(self, picks) -> None:
+        """Add picks, ``(recording, type, onsets, reason)``."""
+        self.picks.extend(picks)
+        self._fill()
+        self.changed.emit()
+
+    def remove_selected(self) -> None:
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()}, reverse=True)
+        for row in rows:
+            del self.picks[row]
+        if rows:
+            self._fill()
+            self.changed.emit()
+
+    def value(self) -> LeaveOutEvents:
+        return LeaveOutEvents(self.picks)
 
 
 class CombineTypesForm(QtWidgets.QWidget):
@@ -660,6 +1025,7 @@ class CombineTypesForm(QtWidgets.QWidget):
 
     kind = "CombineTypes"
     title = "Combine event types into a new one"
+    changed = QtCore.Signal()
 
     def __init__(self, step: CombineTypes | None = None, types=(), parent=None):
         super().__init__(parent)
@@ -679,6 +1045,7 @@ class CombineTypesForm(QtWidgets.QWidget):
             self.types.setText(names_text(step.types))
             self.name.setText(step.name)
             self.keep.setChecked(step.keep)
+        _watch(self)
 
     def value(self) -> CombineTypes:
         return CombineTypes(parse_names(self.types.text()), self.name.text().strip(), self.keep.isChecked())
@@ -689,6 +1056,7 @@ class SelectTypesForm(QtWidgets.QWidget):
 
     kind = "SelectTypes"
     title = "Keep some event types only"
+    changed = QtCore.Signal()
 
     def __init__(self, step: SelectTypes | None = None, types=(), parent=None):
         super().__init__(parent)
@@ -700,13 +1068,17 @@ class SelectTypesForm(QtWidgets.QWidget):
             self.types.setText(names_text(step.types))
         elif types:
             self.types.setText(names_text(sorted(types)))
+        _watch(self)
 
     def value(self) -> SelectTypes:
         return SelectTypes(parse_names(self.types.text()))
 
 
 STEP_FORMS = {
-    form.kind: form for form in (RelabelForm, FindEventsForm, CombineTypesForm, SelectTypesForm)
+    form.kind: form for form in (
+        RelabelForm, FindEventsForm, CombineTypesForm, SelectTypesForm, KeepEventsForm,
+        EventEndsForm, LeaveOutEventsForm,
+    )
 }
 
 

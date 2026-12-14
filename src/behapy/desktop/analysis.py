@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, replace
 
@@ -33,32 +34,39 @@ from behapy.workbench import (
     PROGRESS,
     ErtRecipe,
     EventsRecipe,
+    FindEvents,
     JobPool,
     JobState,
+    KeepEvents,
+    LeaveOutEvents,
     TemplateRecipe,
     recipe_from_dict,
     recipe_to_dict,
+)
+from behapy.workbench.event_steps import (
+    find_preview,
+    group_picks,
+    map_picks,
+    rejected_intervals,
+    step_trail,
+    type_origins,
 )
 from behapy.workbench.recipes import QUANTITIES
 from behapy.workbench.summaries import event_counts, template_fit
 
 from . import export as _export
-from .recipe_forms import ErtForm, StepDialog, TemplateForm, describe_step
+from .events_tab import EventsTab, RecordingsGrid, keep_summary
+from .recipe_forms import ErtForm, TemplateForm, names_text
 from .theme import error_style, theme
-from .views import ErtView, RecordingView, TemplateView
+from .views import ErtView, RecordingView, TemplateView, type_color
 from .widgets import FrameModel, LogPane, QtLogHandler
 
 __all__ = ["AnalysisWindow"]
 
 logger = logging.getLogger(__name__)
 
-_STEP_NAMES = {
-    "Relabel": "Rename by a recording level…",
-    "FindEvents": "Find events…",
-    "CombineTypes": "Combine types into a new one…",
-    "SelectTypes": "Keep some types…",
-}
 _KINDS = {"erts": ErtRecipe, "templates": TemplateRecipe}
+_LEVELS = list(RecordingId.LEVELS)
 POLL_MS = 100
 
 
@@ -137,16 +145,56 @@ def _n(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
-def _group_state(group: QtWidgets.QTreeWidgetItem) -> None:
-    """Check a group of the tree when all of it is checked, partly when some is."""
-    states = {group.child(i).checkState(0) for i in range(group.childCount())}
-    if states <= {QtCore.Qt.CheckState.Checked}:
-        state = QtCore.Qt.CheckState.Checked
-    elif QtCore.Qt.CheckState.Checked in states:
-        state = QtCore.Qt.CheckState.PartiallyChecked
-    else:
-        state = QtCore.Qt.CheckState.Unchecked
-    group.setCheckState(0, state)
+def _minutes(text: str) -> float | None:
+    """Minutes typed, in seconds; None when empty."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return float(text) * 60.0
+    except ValueError:
+        raise ValueError(f"A time is a number of minutes, not {text!r}.") from None
+
+
+def _warning() -> str:
+    from .theme import colors
+
+    return colors().warning
+
+
+def _preview(step, before: pd.DataFrame, data=None, fs=None) -> dict:
+    """What a step does to its events: the events after it, or why it
+    fails; for a find step, what it finds (``find_preview``), and for a
+    keep step what it keeps, with the traces ``data`` (``keep_summary``)."""
+    try:
+        after = step.apply(before)
+    except Exception as e:  # what a step refuses is shown with its form
+        return {"error": f"{type(e).__name__}: {e}", "after": None}
+    out = {"error": "", "after": after}
+    if isinstance(step, FindEvents):
+        out["find"] = find_preview(before, after, step)
+    elif isinstance(step, KeepEvents):
+        out["keep"] = keep_summary(before, step, data, fs)
+    return out
+
+
+def _read_traces(dataset, name: str, keys, signal: str, quantity: str) -> tuple:
+    """The trace of each recording, from time 0, and the sampling rate."""
+    data, fs = {}, None
+    for key in keys:
+        pre = dataset.load_preprocessed(RecordingId(*key), name)
+        if signal not in set(pre.data.columns.get_level_values(0)):
+            continue
+        trace = pre.z(signal) if quantity == "z" else pre[signal]["dff"]
+        values = trace.to_numpy(dtype=float)
+        start = trace.index[0] if len(trace) else 0.0
+        start = start.total_seconds() if hasattr(start, "total_seconds") else float(start)
+        pad = int(round(start * pre.fs))
+        if pad > 0:
+            values = np.concatenate([np.full(pad, np.nan), values])
+        data[tuple(key)] = values
+        fs = pre.fs
+    return data, fs
 
 
 def _fit_info(fit) -> dict:
@@ -196,6 +244,41 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # and the values of the names of the recordings left out, by name
         self.excluded_types: set = set()
         self.excluded_levels: dict = {}
+        # recordings left out one by one (tuples of their names), stretches
+        # of time left out (recording or None, start, end, reason) and the
+        # time analysed of each recording ((start, end) in s, or None)
+        self.excluded_recordings: set = set()
+        self.stretches: list = []
+        self.time_range = None
+        # the events step by step, where each type comes from, the rejected
+        # data of the derivative and the colours of the types
+        self._trail = None
+        self._origins: dict = {}
+        self._rejected = None
+        self._colors: dict = {}
+        # the step edited in the Events tab: (kind, index of the step or
+        # None for a new one, index it goes to), and its preview, made in
+        # a thread: (number, future)
+        self._editing = None
+        self._preview_threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-preview")
+        self._preview_job = None
+        self._preview_n = 0
+        self._preview_timer = QtCore.QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(250)
+        self._preview_timer.timeout.connect(self.preview_step)
+        # the traces of the recordings for a preview, read in a thread, by
+        # (derivative, signal, quantity): a future of a dict
+        self._data_jobs: dict = {}
+        self._data_threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-traces")
+        self._waiting_data = False
+        # the steps run in a thread when the events are many: (number,
+        # derivative, recipe, future) of the run that is on its way
+        self._trail_threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-events")
+        self._trail_job = None
+        self._trail_n = 0
+        # the types of the events files and their events
+        self._raw_counts: dict = {}
         self._own_pool = pool is None
         self.pool = JobPool(1) if pool is None else pool
         self.job = None
@@ -248,13 +331,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.open_action = toolbar.addAction("Open project…", self._choose_project)
         toolbar.addAction("Read the project again", self.refresh)
 
-        # the left side: the data, the events and the saved analyses, one
-        # pane above the other
+        # the left side: the data and the saved analyses, one pane above
+        # the other
         self.panes = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         self.panes.setChildrenCollapsible(False)
         for pane, title in (
             (self._data_tab(), "Data"),
-            (self._events_tab(), "Events"),
             (self._saved_tab(), "Saved analyses"),
         ):
             box = QtWidgets.QGroupBox(title)
@@ -262,7 +344,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             box_layout.setContentsMargins(4, 4, 4, 4)
             box_layout.addWidget(pane)
             self.panes.addWidget(box)
-        self.panes.setSizes([300, 480, 200])
+        self.panes.setSizes([640, 260])
 
         # the right side: the run, the views with the form of each run
         # beside them, saving and export
@@ -285,7 +367,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.template_tab = self._result_tab(
             self.template_view, self.template_form, "templates", "Run the templates"
         )
+        self.events_tab = EventsTab(self)
+        self.step_list = self.events_tab.step_list
+        self.events_message = self.events_tab.events_message
+        self.counts_model = self.events_tab.counts_model
+        self.counts_table = self.events_tab.counts_table
         self.results = QtWidgets.QTabWidget()
+        self.results.addTab(self.events_tab, "Events")
         self.results.addTab(self.ert_tab, "Event-related traces")
         self.results.addTab(self.template_tab, "Templates")
         self.results.addTab(self.script, "Script")
@@ -324,13 +412,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         layout.addWidget(self.state)
         layout.addWidget(self.shown_label)
         self.recording_view = RecordingView()
-        self.recording_view.changed.connect(self.update_recording_view)
+        self.recording_view.changed.connect(self._recording_changed)
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         split.addWidget(self.results)
         split.addWidget(self.recording_view)
         split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 2)
-        split.setSizes([540, 360])
+        split.setStretchFactor(1, 1)
+        split.setSizes([680, 240])
         layout.addWidget(split, 1)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.name, 1)
@@ -346,7 +434,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         main.addWidget(self.panes)
         main.addWidget(right)
         main.setStretchFactor(1, 1)
-        main.setSizes([400, 1100])
+        main.setSizes([360, 1140])
         self.setCentralWidget(main)
 
         self.log = LogPane()
@@ -360,6 +448,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
 
     def refresh_colors(self) -> None:
         """Draw the views again in the colours of the mode of the app."""
+        self.events_tab.refresh_colors()
         self.ert_view.refresh_colors()
         self.template_view.refresh_colors()
         self.update_stale()
@@ -400,79 +489,41 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.data_message = QtWidgets.QLabel("")
         self.data_message.setWordWrap(True)
         layout.addWidget(self.data_message)
-        self.recordings_model = FrameModel()
-        table = QtWidgets.QTableView()
-        table.setModel(self.recordings_model)
-        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setAlternatingRowColors(True)
-        table.verticalHeader().setVisible(False)
-        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setToolTip("Click a recording to draw its trace under the views")
-        table.selectionModel().currentRowChanged.connect(
-            lambda current, _: self._recording_clicked(current.row())
-        )
-        self.recordings_table = table
-        layout.addWidget(table, 1)
-        return tab
-
-    def _events_tab(self) -> QtWidgets.QWidget:
-        tab = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(tab)
-        label = QtWidgets.QLabel(
-            "What the analysis takes: the event types of the events files, and the "
-            "recordings by their names. Uncheck one to leave it out; a recording left "
-            "out goes with its events and its data."
-        )
-        label.setWordWrap(True)
-        layout.addWidget(label)
-        self.include_tree = QtWidgets.QTreeWidget()
-        self.include_tree.setHeaderHidden(True)
-        self.include_tree.setToolTip(
-            "The event types as the events files name them, before the steps, and the "
-            "values of the names of the recordings. A check box of a group checks or "
-            "unchecks all of it."
-        )
-        self.include_tree.itemChanged.connect(self._include_changed)
-        # the tree takes most of the room that the pane is given
-        layout.addWidget(self.include_tree, 2)
-        label = QtWidgets.QLabel("The events kept go through these steps in order.")
-        label.setWordWrap(True)
-        layout.addWidget(label)
-        self.step_list = QtWidgets.QListWidget()
-        self.step_list.setToolTip("Double-click a step to edit it")
-        self.step_list.itemDoubleClicked.connect(lambda _: self.edit_step())
-        layout.addWidget(self.step_list, 1)
+        self.recordings_grid = RecordingsGrid()
+        self.recordings_grid.levelToggled.connect(self._level_toggled)
+        self.recordings_grid.recordingsToggled.connect(self._recordings_toggled)
+        self.recordings_grid.chosen.connect(self.choose_recording)
+        self.recordings_grid.levelsChanged.connect(self._grid_levels_changed)
+        layout.addWidget(self.recordings_grid, 1)
+        # the time of each recording that is analysed
+        self.whole_time = QtWidgets.QRadioButton("the whole of each recording")
+        self.part_time = QtWidgets.QRadioButton("from")
+        self.whole_time.setChecked(True)
+        self.time_from = QtWidgets.QLineEdit()
+        self.time_to = QtWidgets.QLineEdit()
+        for field, text in ((self.time_from, "the start"), (self.time_to, "the end")):
+            field.setPlaceholderText(text)
+            field.setMaximumWidth(80)
+            field.setToolTip("Minutes from the start of each recording; empty: from its start or to its end")
+            field.editingFinished.connect(self._time_changed)
+        self.part_time.toggled.connect(self._time_changed)
+        self.time_message = QtWidgets.QLabel("")
+        self.time_message.setStyleSheet(error_style())
         row = QtWidgets.QHBoxLayout()
-        add = QtWidgets.QToolButton()
-        add.setText("Add a step")
-        add.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QtWidgets.QMenu(add)
-        for kind, text in _STEP_NAMES.items():
-            menu.addAction(text, lambda kind=kind: self.edit_step(kind=kind))
-        add.setMenu(menu)
-        row.addWidget(add)
-        for text, slot in (
-            ("Edit", lambda: self.edit_step()),
-            ("Remove", lambda: self.remove_step(self.step_list.currentRow())),
-            ("Up", lambda: self.move_step(self.step_list.currentRow(), -1)),
-            ("Down", lambda: self.move_step(self.step_list.currentRow(), 1)),
-        ):
-            button = QtWidgets.QPushButton(text)
-            button.clicked.connect(slot)
-            row.addWidget(button)
+        row.addWidget(QtWidgets.QLabel("Analyse"))
+        row.addWidget(self.whole_time)
+        row.addStretch(1)
         layout.addLayout(row)
-        self.events_message = QtWidgets.QLabel("")
-        self.events_message.setWordWrap(True)
-        layout.addWidget(self.events_message)
-        layout.addWidget(QtWidgets.QLabel("Events per recording and type, after the steps:"))
-        self.counts_model = FrameModel()
-        table = QtWidgets.QTableView()
-        table.setModel(self.counts_model)
-        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setAlternatingRowColors(True)
-        table.verticalHeader().setVisible(False)
-        self.counts_table = table
-        layout.addWidget(table, 1)
+        row = QtWidgets.QHBoxLayout()
+        row.addSpacing(48)
+        row.addWidget(self.part_time)
+        row.addWidget(self.time_from)
+        row.addWidget(QtWidgets.QLabel("to"))
+        row.addWidget(self.time_to)
+        row.addWidget(QtWidgets.QLabel("min"))
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addWidget(self.time_message)
         return tab
 
     def _result_tab(self, view, form, kind: str, text: str) -> QtWidgets.QWidget:
@@ -563,6 +614,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.steps = []
         self.excluded_types = set()
         self.excluded_levels = {}
+        self.excluded_recordings = set()
+        self.stretches = []
+        self.time_range = None
+        self._set_time_fields()
+        self._trail = None
+        self.cancel_edit()
         self._show(None)
         self.refresh()
         logger.info(f"Opened the project {self.dataset.root} for event extraction.")
@@ -601,6 +658,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             return
         self.derivative = None
         self._view_trace = self._view_events = None
+        self._trail = None
+        self._trail_job = None
+        self._rejected = None
+        self._raw_counts = {}
+        self.cancel_edit()
         name = self.derivative_box.currentText()
         signal = self.signal_box.currentText()
         self.signal_box.blockSignals(True)
@@ -611,29 +673,50 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             except Exception as e:  # what does not load is shown, not raised
                 self._data_error(f"The derivative {name!r} does not load: {e}")
         if self.derivative is not None:
+            raw = self.derivative.events.index.get_level_values("event_id").value_counts()
+            self._raw_counts = {name: int(n) for name, n in sorted(raw.items())}
             self.signal_box.addItems(self.derivative.signals)
             if signal in self.derivative.signals:
                 self.signal_box.setCurrentText(signal)
-            self.recordings_model.set_frame(self.derivative.recordings)
-            self.recordings_table.resizeColumnsToContents()
+            try:
+                self._rejected = rejected_intervals(self.derivative)
+            except Exception as e:  # what does not load is shown, not raised
+                logger.warning(f"The rejected data of {name!r} does not load: {e}")
+                self._rejected = {}
+            self.recordings_grid.set_keys(self._recording_keys())
+            self._set_rows()
             self._show_recordings()
         else:
-            self.recordings_model.set_frame(None)
+            self.recordings_grid.set_keys([])
+            self._set_rows()
             self.recording_view.set_recordings([])
             if self.dataset is not None and not name:
                 self._data_error("The project has no derivative of preprocessed recordings.")
         self.signal_box.blockSignals(False)
-        self._fill_tree()
         self.check_data()
         self.update_events()
+        self.events_tab.zoom_default()
 
     def _data_changed(self) -> None:
         self.check_data()
         self.update_recording_view()
 
-    def _recording_clicked(self, row: int) -> None:
-        if row >= 0:
-            self.recording_view.choose(RecordingId(*self.recordings_model.key(row)[:5]))
+    def _recording_changed(self) -> None:
+        rec = self.recording_view.current()
+        key = None if rec is None else astuple(rec)
+        self.events_tab.raster.set_current(key)
+        self.recordings_grid.select(key)
+        self.update_recording_view()
+
+    def choose_recording(self, key) -> None:
+        """Draw a recording (the tuple of its names) under the views, and
+        mark its row in the raster and its cell in the grid."""
+        if key is None:
+            return
+        key = tuple(key)
+        self.recording_view.choose(RecordingId(*key))
+        self.events_tab.focus(key)
+        self.recordings_grid.select(key)
 
     def _data_error(self, text: str) -> None:
         self.data_message.setStyleSheet(error_style())
@@ -654,10 +737,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if not signal:
             self._data_error("The derivative has no signal.")
             return False
-        # the recordings that the Events pane keeps
+        # the recordings that the grid keeps
         derivative = self.kept_derivative()
         n_out = self._n_recordings(self.derivative) - self._n_recordings(derivative)
-        out = f" ({n_out} left out under Events)" if n_out else ""
+        out = f" ({n_out} left out)" if n_out else ""
         if signal not in derivative.signals:
             self._data_error(f"No recording that is kept has the signal {signal!r}{out}.")
             return False
@@ -701,17 +784,35 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     # The events recipe
 
     def events_recipe(self) -> EventsRecipe:
-        """The steps, and the event types and the recordings left out that
-        the derivative holds."""
+        """The steps, and the event types, the recordings and the time left
+        out that the derivative holds."""
         types, levels = self.excluded_types, self.excluded_levels
+        recordings, stretches = self.excluded_recordings, self.stretches
         if self.derivative is not None:
             types = types & set(self.raw_types())
             held = self._all_values()
             levels = {name: values & held.get(name, set()) for name, values in levels.items()}
+            keys = set(self._recording_keys())
+            recordings = recordings & keys
+            stretches = [s for s in stretches if s[0] is None or tuple(s[0]) in keys]
         return EventsRecipe(
             self.steps, exclude_types=types,
             exclude_levels={name: sorted(values) for name, values in levels.items() if values},
+            exclude_recordings=sorted(recordings),
+            exclude_stretches=stretches,
+            time_range=self.time_range,
         )
+
+    def set_events_recipe(self, recipe: EventsRecipe) -> None:
+        """Put an events recipe into the Events tab and the Data pane."""
+        self.cancel_edit()
+        self.steps = list(recipe.steps)
+        self.excluded_types = set(recipe.exclude_types)
+        self.excluded_recordings = {tuple(r) for r in recipe.exclude_recordings}
+        self.stretches = list(recipe.exclude_stretches)
+        self.time_range = recipe.time_range
+        self._set_time_fields()
+        self.set_excluded_levels(recipe.levels())
 
     def kept_derivative(self):
         """The derivative without the recordings left out, or None."""
@@ -721,6 +822,21 @@ class AnalysisWindow(QtWidgets.QMainWindow):
 
     def _recording_index(self) -> pd.MultiIndex:
         return self.derivative.recordings.index.droplevel("signal").unique()
+
+    def _recording_keys(self) -> list:
+        """The recordings of the derivative, as the tuples of their names."""
+        if self.derivative is None:
+            return []
+        return [tuple(k) for k in self._recording_index()]
+
+    def _is_out(self, key) -> bool:
+        """Whether a recording is left out, one by one or by a value."""
+        if key in self.excluded_recordings:
+            return True
+        return any(key[_LEVELS.index(n)] in values for n, values in self.excluded_levels.items())
+
+    def _left_out(self) -> list:
+        return [k for k in self._recording_keys() if self._is_out(k)]
 
     def _all_values(self) -> dict:
         index = self._recording_index()
@@ -738,85 +854,40 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """The event types of the events files of the derivative, sorted."""
         if self.derivative is None:
             return []
-        return sorted(set(self.derivative.events.index.get_level_values("event_id")))
+        return list(self._raw_counts)
 
-    def _fill_tree(self) -> None:
-        """List the event types and the names of the recordings, each value
-        checked unless it is left out."""
-        tree = self.include_tree
-        tree.blockSignals(True)
-        tree.clear()
-        if self.derivative is not None:
-            counts = self.derivative.events.index.get_level_values("event_id").value_counts()
-            types = self.raw_types()
-            group = self._add_group(
-                "event_id", f"Event types ({len(types)})",
-                [(name, f"{name}  ({_n(counts[name], 'event')})") for name in types],
-                self.excluded_types,
-            )
-            group.setExpanded(True)
-            index = self._recording_index()
-            for name, values in self.level_values().items():
-                n = index.get_level_values(name).value_counts()
-                self._add_group(
-                    name, f"{name} ({len(values)})",
-                    [(value, f"{value}  ({_n(n[value], 'recording')})") for value in values],
-                    self.excluded_levels.get(name, set()),
-                )
-        tree.blockSignals(False)
+    def _short(self, key) -> str:
+        """A recording by the names that tell the recordings apart."""
+        varied = self.recordings_grid.varied() or ["subject"]
+        return " · ".join(str(key[_LEVELS.index(n)]) for n in varied)
 
-    def _add_group(self, key: str, text: str, values: list, excluded: set):
-        group = QtWidgets.QTreeWidgetItem(self.include_tree, [text])
-        group.setData(0, QtCore.Qt.ItemDataRole.UserRole, key)
-        group.setFlags(group.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-        for value, label in values:
-            item = QtWidgets.QTreeWidgetItem(group, [label])
-            item.setData(0, QtCore.Qt.ItemDataRole.UserRole, value)
-            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                0, QtCore.Qt.CheckState.Unchecked if value in excluded else QtCore.Qt.CheckState.Checked
-            )
-        _group_state(group)
-        return group
+    # the grid of the recordings and the time analysed
 
-    def tree_group(self, key: str):
-        """The item of the tree of the event types (``"event_id"``) or of a
-        name of the recordings, or None."""
-        for i in range(self.include_tree.topLevelItemCount()):
-            item = self.include_tree.topLevelItem(i)
-            if item.data(0, QtCore.Qt.ItemDataRole.UserRole) == key:
-                return item
-        return None
+    def _set_rows(self) -> None:
+        """The rows of the raster, in the order of the grid."""
+        self.events_tab.set_rows(self.recordings_grid.order(), self.recordings_grid.levels(), self._short)
 
-    def _include_changed(self, item: QtWidgets.QTreeWidgetItem) -> None:
-        """A check box of the tree: a group checks or unchecks all of it."""
-        self.include_tree.blockSignals(True)
-        try:
-            group = item.parent()
-            if group is None:
-                state = item.checkState(0)
-                if state == QtCore.Qt.CheckState.PartiallyChecked:
-                    state = QtCore.Qt.CheckState.Checked
-                for i in range(item.childCount()):
-                    item.child(i).setCheckState(0, state)
-                group = item
-            _group_state(group)
-        finally:
-            self.include_tree.blockSignals(False)
-        key = group.data(0, QtCore.Qt.ItemDataRole.UserRole)
-        held = {group.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole) for i in range(group.childCount())}
-        out = {
-            group.child(i).data(0, QtCore.Qt.ItemDataRole.UserRole)
-            for i in range(group.childCount())
-            if group.child(i).checkState(0) != QtCore.Qt.CheckState.Checked
-        }
-        # a value of another derivative stays left out
-        if key == "event_id":
-            self.excluded_types = (self.excluded_types - held) | out
-            self.update_events()
+    def _grid_levels_changed(self) -> None:
+        self._set_rows()
+        self._show_grid()
+        self.redraw_raster()
+        self.events_tab.zoom_default()
+
+    def _level_toggled(self, name: str, value: str, kept: bool) -> None:
+        values = self.excluded_levels.setdefault(name, set())
+        if kept:
+            values.discard(value)
         else:
-            self.excluded_levels[key] = (self.excluded_levels.get(key, set()) - held) | out
-            self._recordings_changed()
+            values.add(value)
+        self._recordings_changed()
+
+    def _recordings_toggled(self, keys, kept: bool) -> None:
+        keys = {tuple(k) for k in keys}
+        if kept:
+            self.excluded_recordings -= keys
+        else:
+            self.excluded_recordings |= keys
+        self._recordings_changed()
 
     def _recordings_changed(self) -> None:
         self._show_recordings()
@@ -827,7 +898,14 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """Leave out the events of these types of the events files, and
         keep those of the others."""
         self.excluded_types = set(types)
-        self._fill_tree()
+        self.update_events()
+
+    def set_type_kept(self, name: str, kept: bool) -> None:
+        """Keep the events of a type of the events files, or leave them out."""
+        if kept:
+            self.excluded_types.discard(name)
+        else:
+            self.excluded_types.add(name)
         self.update_events()
 
     def set_excluded_levels(self, levels: dict) -> None:
@@ -838,64 +916,236 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             name: {values} if isinstance(values, str) else set(values)
             for name, values in levels.items()
         }
-        self._fill_tree()
         self._recordings_changed()
 
+    def set_excluded_recordings(self, keys) -> None:
+        """Leave out these recordings (tuples of their names), with their
+        events and their data, besides those left out by their names."""
+        self.excluded_recordings = {tuple(k) for k in keys}
+        self._recordings_changed()
+
+    def set_time_range(self, time_range) -> None:
+        """Analyse ``(start, end)`` in seconds of each recording, either end
+        None; None for the whole of each."""
+        self.time_range = None if time_range is None else tuple(time_range)
+        self._set_time_fields()
+        self.update_events()
+
+    def _set_time_fields(self) -> None:
+        span = self.time_range
+        fields = (self.whole_time, self.part_time, self.time_from, self.time_to)
+        for field in fields:
+            field.blockSignals(True)
+        self.part_time.setChecked(span is not None)
+        self.whole_time.setChecked(span is None)
+        for field, value in ((self.time_from, None if span is None else span[0]),
+                             (self.time_to, None if span is None else span[1])):
+            field.setText("" if value is None else f"{value / 60:g}")
+        for field in fields:
+            field.blockSignals(False)
+        self.time_message.setText("")
+
+    def _time_changed(self, *_) -> None:
+        span = None
+        if self.part_time.isChecked():
+            try:
+                start, end = _minutes(self.time_from.text()), _minutes(self.time_to.text())
+                span = EventsRecipe(time_range=(start, end)).time_range
+            except (TypeError, ValueError) as e:
+                self.time_message.setText(str(e))
+                return
+        self.time_message.setText("")
+        if span != self.time_range:
+            self.time_range = span
+            self.update_events()
+
+    def _show_grid(self, counts: pd.DataFrame | None = None) -> None:
+        """The events of each recording after the steps, in the grid."""
+        if counts is None:
+            frame = None if self._trail is None or not self._trail.frames else self._trail.frames[-1]
+            counts = None if frame is None else event_counts(frame)
+        totals = {} if counts is None else {tuple(k): int(v) for k, v in counts.sum(axis=1).items()}
+        values = {k: totals.get(k, 0) for k in self._recording_keys()}
+        notes = {}
+        for key, spans in (self._rejected or {}).items():
+            seconds = float(np.sum(np.diff(np.asarray(spans, dtype=float).reshape(-1, 2), axis=1)))
+            if seconds > 0:
+                notes[tuple(key)] = f"{seconds:.0f} s of data rejected in preprocessing"
+        for rec, start, end, reason in self.stretches:
+            for key in (self._recording_keys() if rec is None else [tuple(rec)]):
+                text = f"{end - start:.0f} s left out{f' ({reason})' if reason else ''}"
+                notes[key] = f"{notes[key]}; {text}" if key in notes else text
+        for step in self.steps:
+            if isinstance(step, LeaveOutEvents):
+                for rec, name, onsets, reason in step.picks:
+                    key = tuple(rec)
+                    text = f"{len(onsets)} {name} left out by hand{f' ({reason})' if reason else ''}"
+                    notes[key] = f"{notes[key]}; {text}" if key in notes else text
+        self.recordings_grid.show_counts(values, self.excluded_levels, self.excluded_recordings, notes)
+
+    # the events, step by step
+
     def _types_before(self, index: int) -> list:
-        if self.derivative is None:
+        """The event types that step ``index`` (from 0) is given."""
+        self.wait_for_events()
+        frame = None if self._trail is None else self._trail.after(index)
+        if frame is None:
             return []
+        return sorted(set(frame.index.get_level_values("event_id")))
+
+    def _type_colors(self, trail) -> dict:
+        """The colour of each type: those after the steps by their place
+        among them, sorted, as the other views colour them; then the others."""
+        last = trail.frames[-1] if trail.frames else None
+        names = [] if last is None else sorted(set(last.index.get_level_values("event_id")))
+        colors_of = {name: type_color(i) for i, name in enumerate(names)}
+        others = set(self.raw_types())
+        for frame in trail.frames:
+            others |= set(frame.index.get_level_values("event_id").unique())
+        for i, name in enumerate(sorted(others - set(names))):
+            colors_of[name] = type_color(len(names) + i)
+        return colors_of
+
+    def _traced_fitted(self) -> tuple:
+        """The types the traces take (None: all) and the templates fit."""
         try:
-            recipe = replace(self.events_recipe(), steps=tuple(self.steps[:index]))
-            events = recipe.run(self.derivative)
-        except Exception:
-            return []
-        return sorted(set(events.index.get_level_values("event_id")))
+            fitted = self.template_form.values()["event_types"]
+        except (ValueError, TypeError, KeyError):
+            fitted = None
+        return None, None if fitted is None else set(fitted)
+
+    # the events of a derivative with more events than this go through the
+    # steps in a thread, so that the window answers meanwhile
+    BACKGROUND_EVENTS = 40_000
 
     def update_events(self) -> None:
-        """Show the steps, and the events per recording and type after them."""
-        current = self.step_list.currentRow()
-        self.step_list.clear()
-        for step in self.steps:
-            self.step_list.addItem(describe_step(step))
-        if 0 <= current < len(self.steps):
-            self.step_list.setCurrentRow(current)
+        """Run the steps, and show them with the events after each."""
+        tab = self.events_tab
         self._events_now = None
         if self.derivative is None:
+            self._trail = None
+            self._trail_job = None
+            self._origins = {}
+            tab.set_steps(self.steps, None, {})
+            tab.types_card.set_types({}, set(), {}, 0)
+            tab.set_types_table(None, {}, {}, 0, None, None)
+            tab.set_stretches([])
+            tab.set_accounting(None, None, None, {}, None, None, None)
             self.counts_model.set_frame(None)
             self.events_message.setText("")
+            self.recordings_grid.show_counts({}, {}, set(), {})
             self.template_form.set_types([])
+            self.redraw_raster()
             self.update_stale()
             self.update_recording_view()
             return
         recipe = self.events_recipe()
-        excluded = recipe.exclude_types
-        events = replace(recipe, steps=()).apply(self.derivative.events)
-        for n, step in enumerate(self.steps, start=1):
-            try:
-                events = step.apply(events)
-            except Exception as e:  # the message of find_events is shown
-                self.events_message.setStyleSheet(error_style())
-                self.events_message.setText(
-                    f"Step {n} fails: {type(e).__name__}: {e} The counts are those "
-                    f"before it."
-                )
-                break
+        if len(self.derivative.events) <= self.BACKGROUND_EVENTS:
+            self._show_events(recipe, step_trail(recipe, self.derivative.events, start=self._trail))
+            return
+        # the steps as they are now, without their counts, until the run is done
+        self._trail_n += 1
+        future = self._trail_threads.submit(step_trail, recipe, self.derivative.events, start=self._trail)
+        self._trail_job = (self._trail_n, self.derivative, recipe, future)
+        tab.set_steps(self.steps, None, self._colors)
+        tab.step_list.setEnabled(False)
+        self.events_message.setStyleSheet("")
+        self.events_message.setText("Going through the steps…")
+        self.update_stale()
+
+    def _check_trail(self) -> None:
+        """Show the events of the run of the steps in a thread once it is done."""
+        job = self._trail_job
+        if job is None or not job[3].done():
+            return
+        self._trail_job = None
+        n, derivative, recipe, future = job
+        if n != self._trail_n or derivative is not self.derivative:
+            return
+        self.events_tab.step_list.setEnabled(True)
+        try:
+            trail = future.result()
+        except Exception as e:  # what the steps refuse is shown, not raised in the poll
+            self.events_message.setStyleSheet(_warning())
+            self.events_message.setText(f"The steps fail: {type(e).__name__}: {e}")
+            return
+        self._show_events(recipe, trail)
+
+    def wait_for_events(self) -> None:
+        """Wait for the run of the steps in a thread, and show its events."""
+        job = self._trail_job
+        if job is not None:
+            futures.wait([job[3]])
+            self._check_trail()
+
+    def _show_events(self, recipe: EventsRecipe, trail) -> None:
+        """Show the events of a recipe, step by step."""
+        tab = self.events_tab
+        started = time.perf_counter()
+        self._trail = trail
+        self._origins = type_origins(trail, recipe.steps)
+        self._colors = colors_of = self._type_colors(trail)
+        tab.step_list.setEnabled(True)
+        tab.set_steps(self.steps, trail, colors_of)
+        tab.types_card.set_types(
+            self._raw_counts, set(recipe.exclude_types), colors_of, self._n_recordings(self.derivative),
+        )
+        frame = trail.frames[-1]
+        if trail.failed is not None:
+            self.events_message.setStyleSheet(error_style())
+            self.events_message.setText(
+                f"Step {trail.failed} fails: {trail.error} The counts are those before it."
+            )
         else:
-            self._events_now = events
+            self._events_now = frame
             # the types that the templates can fit; unchanged when a step fails
-            self.template_form.set_types(sorted(set(events.index.get_level_values("event_id"))))
+            self.template_form.set_types(sorted(set(frame.index.get_level_values("event_id"))))
             self.events_message.setStyleSheet("")
+            excluded = recipe.exclude_types
             left_out = f" ({', '.join(excluded)} left out)" if excluded else ""
-            n_out = self._n_recordings(self.derivative) - self._n_recordings(recipe.kept(self.derivative))
+            n_out = len(self._left_out())
             recordings = f" {_n(n_out, 'recording')} left out." if n_out else ""
             self.events_message.setText(
-                f"{len(events)} events of {events.index.get_level_values('event_id').nunique()} "
+                f"{len(frame)} events of {frame.index.get_level_values('event_id').nunique()} "
                 f"types{left_out}.{recordings}"
             )
-        self.counts_model.set_frame(event_counts(events))
-        self.counts_table.resizeColumnsToContents()
+        counts = event_counts(frame)
+        columns = list(self.counts_model.frame().columns)
+        self.counts_model.set_frame(counts)
+        # the widths stay while the types do: sizing 200 rows takes a while
+        if list(counts.columns) != columns:
+            self.counts_table.resizeColumnsToContents()
+        self._show_grid(counts)
+        traced, fitted = self._traced_fitted()
+        n_kept = self._n_recordings(self.derivative) - len(self._left_out())
+        tab.set_types_table(trail, self._origins, colors_of, n_kept, traced, fitted, counts=counts)
+        tab.set_stretches(recipe.exclude_stretches)
+        tab.set_accounting(self.derivative, recipe, trail, self._origins, self._rejected, traced, fitted)
+        self.redraw_raster()
+        logger.debug(f"The events shown in {time.perf_counter() - started:.2f} s.")
         self.update_stale()
         self.update_recording_view()
+
+    def redraw_raster(self, zoom: bool = False) -> None:
+        """Draw the raster of the sessions after the step chosen."""
+        tab = self.events_tab
+        trail = self._trail
+        if self.derivative is None or trail is None:
+            tab.layers = None
+            tab.raster.clear()
+            return
+        tab.draw_raster(
+            self.derivative.events, trail.after(tab.after()), self._origins, self._rejected,
+            trail.base, self._left_out(), self._colors,
+        )
+        if zoom:
+            tab.zoom_default()
+
+    def raster_events(self) -> pd.DataFrame | None:
+        """The events the raster shows: after the step chosen."""
+        if self._trail is None:
+            return None
+        return self._trail.after(self.events_tab.after())
 
     def add_step(self, step, index: int | None = None) -> None:
         self.steps.insert(len(self.steps) if index is None else index, step)
@@ -917,24 +1167,235 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.update_events()
             self.step_list.setCurrentRow(to)
 
-    def edit_step(self, *, kind: str | None = None) -> None:
-        """A dialog for a new step of ``kind``, or for the selected step."""
+    # leaving out by hand
+
+    def leave_out_picks(self, events, reason: str = "") -> None:
+        """Leave out events picked in the raster, ``(recording, type,
+        onset)`` of the events it shows, as the events of the events files
+        they were made from: in the first step that leaves out events by
+        hand, made first in the recipe when there is none. An event no
+        such step is given (the end of a long event) goes into a step of
+        its own after the step shown."""
+        self.wait_for_events()
+        if not events or self._trail is None:
+            return
+        if self._editing is not None and self._editing[0] == "LeaveOutEvents":
+            at = self._editing[2]
+            mapped, missing = map_picks(events, self._trail.after(at), self._origins)
+            self.events_tab.editor.form.add(group_picks(mapped, reason))
+            if missing:
+                self.events_message.setText(
+                    f"{_n(len(missing), 'event')} picked are not among the events the step is given."
+                )
+            return
+        after = self.events_tab.after()
+        steps = list(self.steps)
+        hand = next((i for i, step in enumerate(steps) if isinstance(step, LeaveOutEvents)), None)
+        mapped, missing = map_picks(events, self._trail.after(hand or 0), self._origins)
+        shift = 0
+        if mapped and hand is None:
+            steps.insert(0, LeaveOutEvents(group_picks(mapped, reason)))
+            shift = 1
+        elif mapped:
+            steps[hand] = LeaveOutEvents([*steps[hand].picks, *group_picks(mapped, reason)])
+        if missing:
+            steps.insert(after + shift, LeaveOutEvents(group_picks(missing, reason)))
+        self.steps = steps
+        self.update_events()
+        # the same events shown, without those picked
+        box = self.events_tab.after_box
+        box.setCurrentIndex(box.findData(min(after + shift + bool(missing), len(steps))))
+
+    def leave_out_stretches(self, stretches) -> None:
+        """Leave out stretches of time, ``(recording, start, end, reason)``:
+        their events and their data."""
+        self.stretches = list(EventsRecipe(exclude_stretches=[*self.stretches, *stretches]).exclude_stretches)
+        self.update_events()
+
+    def remove_stretches(self, rows) -> None:
+        """Keep again the stretches at these rows of the table."""
+        shown = self.events_recipe().exclude_stretches
+        doomed = {shown[r] for r in rows if 0 <= r < len(shown)}
+        self.stretches = [s for s in self.stretches if s not in doomed]
+        self.update_events()
+
+    # a step edited beside its preview
+
+    def edit_step(self, *, kind: str | None = None) -> bool:
+        """Edit the selected step (``kind`` None) or a new one of ``kind``
+        beside its preview, in the Events tab."""
+        self.wait_for_events()
+        if self.derivative is None or self._trail is None:
+            return False
         index = self.step_list.currentRow()
+        during = False
         if kind is None:
             if not 0 <= index < len(self.steps):
-                return
+                return False
             step = self.steps[index]
             kind = type(step).__name__
-            before = index
+            at = index
         else:
-            step = None
-            before = len(self.steps)
-        dialog = StepDialog(kind, step, self._types_before(before), self)
-        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
-            if step is None:
-                self.add_step(dialog.step)
-            else:
-                self.replace_step(index, dialog.step)
+            if kind == "KeepEvents:during":
+                kind, during = "KeepEvents", True
+            step, index, at = None, None, len(self.steps)
+        frame = self._trail.after(at)
+        types = [] if frame is None else sorted(set(frame.index.get_level_values("event_id")))
+        columns = [] if frame is None else [c for c in frame.columns if c != "duration"]
+        tab = self.events_tab
+        self.cancel_edit()
+        tab.editor.open(kind, step, types, at, at + 1, columns=columns, short=self._short)
+        form = tab.editor.form
+        if during:
+            long = sorted(tab.layers.spans) if tab.layers is not None else []
+            form.insert(f'during("{long[0] if long else "CS"}")')
+        form.changed.connect(self._preview_timer.start)
+        self._editing = (kind, index, at)
+        tab.side.setCurrentIndex(1)
+        tab.center.setCurrentIndex({"FindEvents": 1, "KeepEvents": 2}.get(kind, 0))
+        if kind == "LeaveOutEvents":
+            tab.drag_box.setCurrentIndex(tab.drag_box.findData("pick"))
+        self.preview_step()
+        return True
+
+    def finish_edit(self) -> bool:
+        """Put the step edited into the recipe; False when its form does
+        not read."""
+        if self._editing is None:
+            return False
+        kind, index, at = self._editing
+        try:
+            step = self.events_tab.editor.value()
+        except (ValueError, TypeError) as e:
+            self.events_tab.editor.show_result(error=str(e))
+            return False
+        self.cancel_edit()
+        if index is None:
+            self.add_step(step, at)
+        else:
+            self.replace_step(index, step)
+        self.step_list.setCurrentRow(at)
+        return True
+
+    def cancel_edit(self) -> None:
+        """Close the step edited, and keep the recipe as it is."""
+        self._editing = None
+        self._preview_timer.stop()
+        self._preview_n += 1
+        self._preview_job = None
+        tab = self.events_tab
+        tab.side.setCurrentIndex(0)
+        tab.center.setCurrentIndex(0)
+
+    def preview_step(self, *, wait: bool = False) -> None:
+        """Make the preview of the step edited, in a thread; ``wait`` waits
+        for it (for scripts and tests)."""
+        if self._editing is None or self._trail is None:
+            return
+        kind, index, at = self._editing
+        editor = self.events_tab.editor
+        try:
+            step = editor.value()
+        except (ValueError, TypeError) as e:
+            editor.show_result(error=str(e))
+            return
+        before = self._trail.after(at)
+        if before is None:
+            editor.show_result(error="A step before it fails: it is given no events.")
+            return
+        data, fs = self._preview_data() if isinstance(step, KeepEvents) else (None, None)
+        self._preview_n += 1
+        future = self._preview_threads.submit(_preview, step, before, data, fs)
+        self._preview_job = (self._preview_n, step, before, future)
+        if wait:
+            futures.wait([future])
+            self._check_preview()
+            data = self._data_jobs.get(self._data_key())
+            if self._waiting_data and data is not None:
+                futures.wait([data])
+                self._waiting_data = False
+                self.preview_step(wait=True)
+
+    def _check_preview(self) -> None:
+        job = self._preview_job
+        if job is not None and job[3].done():
+            self._preview_job = None
+            n, step, before, future = job
+            if n == self._preview_n and self._editing is not None:
+                self._show_preview(step, before, future.result())
+        if self._editing is not None and self._editing[0] == "KeepEvents":
+            data = self._data_jobs.get(self._data_key())
+            if data is not None and data.done() and self._waiting_data:
+                self._waiting_data = False
+                self.preview_step()
+
+    def _data_key(self) -> tuple:
+        name = None if self.derivative is None else self.derivative.name
+        return (name, self.signal_box.currentText(), self.quantity_box.currentText())
+
+    def _preview_data(self) -> tuple:
+        """The traces of the recordings kept, for a preview, and their rate;
+        (None, None) while they are read in a thread."""
+        key = self._data_key()
+        job = self._data_jobs.get(key)
+        if job is None:
+            name, signal, quantity = key
+            job = self._data_threads.submit(
+                _read_traces, self.derivative.dataset, name, self._recording_keys(), signal, quantity
+            )
+            # one set of traces is held at a time
+            self._data_jobs = {key: job}
+        if not job.done():
+            self._waiting_data = True
+            return None, None
+        try:
+            return job.result()
+        except Exception as e:  # a file that does not load is shown, not raised
+            logger.warning(f"The traces for the preview do not load: {e}")
+            return {}, None
+
+    def _show_preview(self, step, before, result: dict) -> None:
+        kind, index, at = self._editing
+        tab = self.events_tab
+        editor = tab.editor
+        script = "\n".join(step.code(at + 1))
+        if result["error"]:
+            editor.show_result(error=f"It fails: {result['error']}", script=script)
+            return
+        after = result["after"]
+        a = before.index.get_level_values("event_id").value_counts()
+        b = after.index.get_level_values("event_id").value_counts()
+        changes = {n: int(b.get(n, 0)) - int(a.get(n, 0)) for n in sorted(set(a.index) | set(b.index))}
+        changes = {n: d for n, d in changes.items() if d}
+        what = ", ".join(f"{'+' if d > 0 else '−'}{abs(d):,} {n}" for n, d in
+                         sorted(changes.items(), key=lambda x: -x[1])) or "no change"
+        colors_of = dict(self._colors)
+        for i, name in enumerate(sorted(set(b.index) - set(colors_of))):
+            colors_of[name] = type_color(len(colors_of) + i)
+        lines = [f"<b>What it does:</b> {what}."]
+        rec = self.recording_view.current()
+        if isinstance(step, FindEvents):
+            summary = tab.find_preview.set_preview(
+                before, after, step, colors_of, recording=None if rec is None else astuple(rec),
+                short=self._short, preview=result.get("find"),
+            )
+            source, reference = names_text(step.source), names_text(step.reference)
+            n, found = summary["sources"], summary["found"]
+            share = f" ({100 * found / n:.0f}%)" if n else ""
+            lines.append(f"{found:,} of {n:,} {source} found a {reference}{share}.")
+            if summary["others"] is not None:
+                lines.append(f"{summary['others']:,} {reference} were found by none.")
+            if step.tolerance is not None and summary["beyond"]:
+                lines.append(
+                    f"{summary['beyond']:,} {source} had the {'next' if step.direction == 'forward' else 'last'} "
+                    f"{reference} beyond {step.tolerance:g} s."
+                )
+            if summary["low"]:
+                low = ", ".join(f"{self._short(k)} ({v:.0f}%)" for k, v in summary["low"][:6])
+                lines.append(f"<span style='color:{_warning()}'>Few found in {low}.</span>")
+        elif isinstance(step, KeepEvents):
+            tab.keep_preview.set_preview(step, result["keep"], colors_of)
+        editor.show_result(note=" ".join(lines), script=script)
 
     # ------------------------------------------------------------------
     # Runs
@@ -1377,9 +1838,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.signal_box.setCurrentText(recipe.signal)
             self.quantity_box.setCurrentText(recipe.quantity)
             self.mixed.setChecked(recipe.mixed_methods == "allow")
-            self.steps = list(recipe.events.steps)
-            self.excluded_types = set(recipe.events.exclude_types)
-            self.set_excluded_levels(recipe.events.levels())
+            self.set_events_recipe(recipe.events)
             form = self.ert_form if isinstance(recipe, ErtRecipe) else self.template_form
             form.set_recipe(recipe)
         fs = None
@@ -1427,6 +1886,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 self.analyses_message.setText(f"The analyses cannot be listed: {e}")
             if self._list_again:
                 self.refresh_analyses()
+        self._check_trail()
+        self._check_preview()
         changed = self.pool.poll(0)
         for job in changed:
             seen = self._log_seen.get(job.id, 0)
@@ -1453,5 +1914,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if self._own_pool:
             self.pool.close()
         self._threads.shutdown(wait=False, cancel_futures=True)
+        self._trail_threads.shutdown(wait=False, cancel_futures=True)
+        self._preview_threads.shutdown(wait=False, cancel_futures=True)
+        self._data_threads.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 

@@ -53,6 +53,35 @@ class OldFormatError(ValueError):
     """
 
 
+def concat_by_key(frames: dict, names) -> pd.DataFrame:
+    """``pd.concat(frames, names=names)`` for frames that share the names
+    of their index: the keys of ``frames`` become the first levels.
+
+    pandas joins the levels of the frames one frame at a time, and for a
+    level of times it infers a frequency on each join: seconds for the
+    events of a few hundred recordings. Here the index is made once.
+    """
+    keys = list(frames)
+    names = list(names)
+    if not keys:
+        raise ValueError("No objects to concatenate")
+    first = frames[keys[0]]
+    inner = list(first.index.names)
+    if any(list(f.index.names) != inner for f in frames.values()) or None in inner:
+        return pd.concat(frames, names=names)
+    flat = pd.concat([f.reset_index() for f in frames.values()], ignore_index=True)
+    lengths = [len(f) for f in frames.values()]
+    outer = []
+    for i in range(len(names)):
+        values = np.empty(len(keys), dtype=object)
+        values[:] = [k[i] if isinstance(k, tuple) else k for k in keys]
+        outer.append(np.repeat(values, lengths))
+    index = pd.MultiIndex.from_arrays(
+        [*outer, *(flat[n] for n in inner)], names=[*names, *inner]
+    )
+    return flat.drop(columns=inner).set_axis(index, axis=0)
+
+
 def _checked_fs(fs) -> float:
     is_number = isinstance(fs, numbers.Real) and not isinstance(fs, bool)
     if not is_number or not math.isfinite(fs) or fs <= 0:
@@ -355,10 +384,13 @@ class Derivative:
         """
         return self._series(signal, mixed_methods, "z")
 
-    def without(self, **levels) -> "Derivative":
+    def without(self, *recordings, **levels) -> "Derivative":
         """The derivative without some of its recordings.
 
         Args:
+            recordings: Recordings left out one by one: each a
+                ``RecordingId``, or the tuple of the values of its five
+                names, as in ``without(("s4", "6", "cs", "1", "DMS"))``.
             levels: For any of the five names of a recording, one value
                 or several, as in ``without(subject="s3", task=["a",
                 "b"])``. A recording that has one of them is left out,
@@ -371,10 +403,21 @@ class Derivative:
             keeps recordings by their names; this leaves them out.
 
         Raises:
-            TypeError: For a name that is not one of the five, or a value
-                that is not a string.
+            TypeError: For a name that is not one of the five, a value
+                that is not a string, or a recording that is not five
+                strings.
         """
         from .dataset import RecordingId
+
+        ones = set()
+        for rec in recordings:
+            key = astuple(rec) if isinstance(rec, RecordingId) else tuple(rec)
+            if len(key) != len(RecordingId.LEVELS) or not all(isinstance(v, str) for v in key):
+                raise TypeError(
+                    f"A recording left out is a RecordingId or the five strings of its "
+                    f"names ({', '.join(RecordingId.LEVELS)}), not {rec!r}."
+                )
+            ones.add(key)
 
         unknown = [name for name in levels if name not in RecordingId.LEVELS]
         if unknown:
@@ -394,6 +437,11 @@ class Derivative:
             keep = np.ones(len(index), dtype=bool)
             for name, given in values.items():
                 keep &= ~index.get_level_values(name).isin(given)
+            if ones and len(index):
+                names = pd.MultiIndex.from_arrays(
+                    [index.get_level_values(n) for n in RecordingId.LEVELS]
+                )
+                keep &= ~np.asarray(names.isin(list(ones)))
             return keep
 
         return replace(
