@@ -335,6 +335,40 @@ class TestFindEvents(unittest.TestCase):
         rejected = self._find(events, reference="mag", source="pel", reject=["mag"], allow_exact_matches=False)
         self.assertEqual([onset.total_seconds() for onset in rejected.index], [11.0])
 
+    def test_the_nearest_source_event(self):
+        # each reference event is decided by the event nearest to it,
+        # among several of one type that lead to it
+        def found(events, **kwargs):
+            out = self._find(_events([t for t, _ in events], [e for _, e in events]), reference="mag", **kwargs)
+            return [onset.total_seconds() for onset in out.index]
+
+        # the press between the pellet and the entry rejects the entry,
+        # though an earlier press leads to the entry too
+        self.assertEqual(found([(1.0, "lp"), (2.0, "pel"), (3.0, "lp"), (4.0, "mag")], source="pel", reject=["lp"]), [])
+        # the second pellet follows the press: the entry is found
+        self.assertEqual(
+            found([(1.0, "pel"), (2.0, "lp"), (3.0, "pel"), (4.0, "mag")], source="pel", reject=["lp"]), [4.0]
+        )
+        # the latency is from the nearest pellet
+        events = _events([1.0, 3.0, 4.0], ["pel", "pel", "mag"])
+        binned = self._find(events, reference="mag", source="pel", bins=[0, 2, 5], labels=["fast", "slow"])
+        self.assertEqual([row for row in self._rows(binned) if row[1] in ("fast", "slow")], [(4.0, "fast")])
+        # backward: the nearest is the first after the reference event
+        self.assertEqual(
+            found([(1.0, "mag"), (2.0, "pel"), (3.0, "lp"), (4.0, "pel")], source="pel", reject=["lp"],
+                  direction="backward"),
+            [1.0],
+        )
+        self.assertEqual(
+            found([(1.0, "mag"), (2.0, "lp"), (3.0, "pel"), (4.0, "lp")], source="pel", reject=["lp"],
+                  direction="backward"),
+            [],
+        )
+        # the same event twice gives one new event
+        twice = _events([1.0, 1.0, 2.0], ["pel", "pel", "mag"])
+        named = self._find(twice, reference="mag", source="pel", concatenate_as="REWmag")
+        self.assertEqual([row for row in self._rows(named) if row[1] == "REWmag"], [(2.0, "REWmag")])
+
     def test_bins(self):
         found = self._find(
             self.one, reference="mag", source=["pel", "suc"], bins=[0, 1, 5], labels=["fast", "slow"]

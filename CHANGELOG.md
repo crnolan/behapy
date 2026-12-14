@@ -304,6 +304,19 @@ preprocess again under a new derivative name.
   `event_id` column.
 - `Dataset.load_events` and `find_events` return events sorted by the
   recording, the onset and `event_id`.
+- `find_events` decides each reference event by the nearest of the
+  source and `reject` events that lead to it. Earlier versions,
+  0.9.0rc1 and 0.9.0rc2 included, kept only the first of several events
+  of one type that led to the same reference event. With
+  `direction="forward"` (the default), a `reject` event between a source
+  event and the reference event was then missed when an earlier event of
+  its type led to the reference event too, and a source event that
+  followed a `reject` event was missed when an earlier source event did;
+  and the latency, and with it the bin of `bins`, was measured from the
+  first source event, not the nearest. Results with `reject` or `bins`
+  change; without them the same events are found. On simulated
+  sessions, the first `mag` within 5 s after each `pel` unless `lp`
+  comes between found 1,211 entries where 855 is right.
 - `extract_erts` runs with a window per event type. It
   raises for a recording that fails, where it logged a warning and
   returned the other recordings. A recording without events

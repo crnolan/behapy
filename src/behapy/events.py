@@ -113,8 +113,12 @@ def _find_events(
             tolerance=tolerance,
         )
         .dropna()
-        .drop_duplicates()
+        # the source onset is a column before duplicates are dropped:
+        # several events of one type that precede (or follow) the same
+        # reference event are each a row, and the nearest of them is
+        # kept below. Only the same event twice is dropped.
         .reset_index()
+        .drop_duplicates()
     )
 
     if direction == "forward":
