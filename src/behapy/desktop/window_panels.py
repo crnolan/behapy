@@ -52,7 +52,7 @@ _COLUMN_WIDTH = 300
 # others takes two columns
 _LONG = 2.5
 _TITLE_HEIGHT = 20
-_PANEL_HEIGHT = 250
+_PANEL_HEIGHT = 160
 _STRIP_HEIGHT = 46
 _AXIS_WIDTH = 64
 # the part of the height of a strip that the tallest stack of bars
@@ -371,8 +371,10 @@ class WindowPanels(QtWidgets.QWidget):
                 span=None,
             )
         for r in range(n_rows):
+            # the plots take the height that the view has to spare
             grid.setRowFixedHeight(3 * r, _TITLE_HEIGHT)
             grid.setRowMinimumHeight(3 * r + 1, _PANEL_HEIGHT)
+            grid.setRowStretchFactor(3 * r + 1, 1)
             grid.setRowFixedHeight(3 * r + 2, _STRIP_HEIGHT)
         proxy = QtWidgets.QGraphicsProxyWidget()
         # the label of the legend is gone with the grid cleared
@@ -499,7 +501,12 @@ class WindowPanels(QtWidgets.QWidget):
         """Where the basis of the templates of each type puts its
         functions: the time of the peak of each, in seconds; a type not
         in it has a free value per offset."""
-        self.bases = {name: np.asarray(t, dtype=float) for name, t in dict(bases).items()}
+        bases = {name: np.asarray(t, dtype=float) for name, t in dict(bases).items()}
+        if bases.keys() == self.bases.keys() and all(
+            np.array_equal(t, self.bases[name]) for name, t in bases.items()
+        ):
+            return
+        self.bases = bases
         self._draw_ticks()
         self._write_legend()
 
@@ -684,6 +691,10 @@ class WindowPanels(QtWidgets.QWidget):
             curve.seconds, curve.mean, pen=pg.mkPen(curve.color, width=2 if curve.dashed else 1.5, style=style),
         )
         item.setZValue(12 if curve.dashed else 11)
+        # a long window has more samples than the panel has pixels: each
+        # pixel draws the mean of its samples
+        item.setDownsampling(auto=True, method="mean")
+        item.setClipToView(True)
         panel.items.append(item)
         if curve.spread is not None:
             spread = np.nan_to_num(curve.spread)
@@ -704,7 +715,8 @@ class WindowPanels(QtWidgets.QWidget):
         values = rows.values
         seconds = rows.seconds
         step = float(np.median(np.diff(seconds))) if len(seconds) > 1 else 1.0
-        image = pg.ImageItem(axisOrder="row-major")
+        # the mean of the samples of each pixel, for a long window
+        image = pg.ImageItem(axisOrder="row-major", autoDownsample=True)
         image.setColorMap(pg.colormap.get("CET-D1"))
         finite = np.abs(values[np.isfinite(values)])
         top = float(np.percentile(finite, 99)) if finite.size else 1.0

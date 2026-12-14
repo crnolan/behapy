@@ -49,11 +49,15 @@ from behapy.desktop.recipe_forms import (  # noqa: E402
     RESET,
     START,
     STEP_FORMS,
+    VALUES,
+    BasisDialog,
     StepDialog,
+    TypeBases,
     TypeChecks,
     TypeWindows,
     WindowTable,
     WindowTextDialog,
+    basis_text,
     describe_step,
     type_colors,
 )
@@ -1454,7 +1458,7 @@ def test_one_set_of_windows_for_the_traces_and_the_templates(analysis, tmp_path)
     assert traces.text_button.isVisibleTo(traces) and not fitted.text_button.isVisibleTo(fitted)
     assert fitted.traces_button.isVisibleTo(fitted) and not traces.traces_button.isVisibleTo(traces)
     assert "use the windows of the traces" in fitted.note.text()
-    assert fitted.hint.text() == "Check boxes: the types fitted."
+    assert fitted.hint.text().startswith("Check boxes: the types fitted. Basis:")
     # one window for every type: every value is that of all types, grey
     # italic, and both recipes have one window
     assert traces.table.isColumnHidden(BASE_START) and not traces.baseline_row.isVisibleTo(traces)
@@ -1699,6 +1703,157 @@ def test_the_recipes_given_back_by_the_windows_of_the_types(qtbot):
             assert set(model.windows.own_windows()) == set(recipe.window)
             if getattr(recipe, "event_types", None) is None:
                 assert set(model.checked()) == set(recipe.window)
+
+
+def test_the_bases_of_the_types(qtbot):
+    windows = TypeWindows()
+    checks = TypeChecks(windows)
+    bases = TypeBases(windows)
+    table = WindowTable(checks, editable=False, bases=bases)
+    qtbot.addWidget(table)
+    windows.set_types(["cs", "press"], {"cs": 12, "press": 300})
+    windows.set_own_window("cs", (-4.0, 132.0))
+    both = ["cs", "press"]
+
+    def values(name):
+        return table.table.cellWidget(table.row_of(name), VALUES)
+
+    # before the rate of the signal: free values, and no count of them
+    assert bases.basis_of("cs") is None and bases.recipe_value(both) is None
+    assert values("cs").text() == ""
+    # the guidance: a long window on break_basis, with a break at the end
+    # of events of a fixed duration; a short one free
+    bases.set_context(15.9, {"cs": 120.0})
+    long = ("break", 32, {"breaks": (0.0, 120.0)})
+    assert bases.basis_of("cs") == long and bases.basis_of("press") is None
+    assert not bases.has_own("cs") and bases.recipe_value(both) == {"cs": long}
+    cell = table.basis_cell("cs")
+    assert cell.kind.currentText() == "break" and cell.n_basis.value() == 32
+    assert cell.kind.font().italic() and not cell.kind.font().bold() and not cell.reset.isEnabled()
+    assert values("cs").text() == "32 for 2163 samples"
+    assert "sum of 32 functions (break, 32 · 0, 120 s)" in values("cs").toolTip()
+    assert values("press").text() == "48, one per sample"
+    assert not table.basis_cell("press").n_basis.isVisibleTo(table)
+    # the default follows the window
+    windows.set_own_window("cs", (-1.0, 2.0))
+    assert bases.basis_of("cs") is None and table.basis_cell("cs").kind.currentText() == "free"
+    windows.set_own_window("cs", (-4.0, 132.0))
+    # a basis of its own, chosen in the table
+    cell = table.basis_cell("cs")
+    cell.kind.setCurrentIndex(cell.kind.findData("bspline"))
+    assert bases.basis_of("cs") == ("bspline", 32) and bases.has_own("cs")
+    assert cell.kind.font().bold() and cell.reset.isEnabled()
+    cell.n_basis.setValue(24)
+    assert bases.basis_of("cs") == ("bspline", 24)
+    press = table.basis_cell("press")
+    press.kind.setCurrentIndex(press.kind.findData("break"))
+    assert bases.recipe_value(both) == {"cs": ("bspline", 24), "press": ("break", 32)}
+    assert values("press").text() == "32 for 48 samples"
+    # one basis for every type: given as one
+    bases.set_basis("cs", ("break", 32))
+    assert bases.recipe_value(both) == ("break", 32)
+    assert bases.recipe_value(["press"]) == ("break", 32)
+    # ↺: the default of the window again
+    table.basis_cell("cs").reset.click()
+    assert not bases.has_own("cs") and bases.basis_of("cs") == long
+    # what a window refuses: more functions than samples, too few for
+    # the breaks
+    bases.set_basis("press", ("bspline", 60))
+    with pytest.raises(ValueError, match="60 functions for the 48 samples"):
+        bases.recipe_value(both)
+    assert values("press").text() == "refused"
+    bases.set_basis("press", None)
+    bases.set_basis("cs", ("break", 6, {"breaks": (0.0, 120.0)}))
+    with pytest.raises(ValueError, match="The basis of 'cs'"):
+        bases.recipe_value(both)
+    bases.reset("cs")
+    # the keywords in their dialog; one that the window refuses keeps it
+    # open, and the basis as it was
+    dialog = BasisDialog(bases, "cs")
+    assert dialog.breaks.text() == "0, 120" and dialog.n_basis.value() == 32
+    assert dialog.first.value() == 1.0 and dialog.ratio.value() == 1.5
+    dialog.breaks.setText("0, 60")
+    dialog.multiplicity.setValue(4)
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+    own = ("break", 32, {"breaks": (0.0, 60.0), "multiplicity": 4})
+    assert bases.basis_of("cs") == own
+    dialog = BasisDialog(bases, "cs")
+    dialog.n_basis.setValue(5)
+    dialog.accept()
+    assert dialog.result() != QtWidgets.QDialog.DialogCode.Accepted
+    assert "The basis of 'cs'" in dialog.error.text() and bases.basis_of("cs") == own
+    dialog = BasisDialog(bases, "press")
+    assert not dialog._rows.isRowVisible(dialog.breaks) and not dialog._rows.isRowVisible(dialog.n_basis)
+    dialog.kind.setCurrentIndex(dialog.kind.findData("raised_cosine"))
+    dialog.n_basis.setValue(12)
+    dialog.accept()
+    assert bases.basis_of("press") == ("raised_cosine", 12)
+    # where the functions are largest, for the ticks on the traces
+    peaks = bases.peaks(both)
+    assert set(peaks) == {"cs", "press"} and len(peaks["cs"]) == 32 and len(peaks["press"]) == 12
+    # a recipe given back: each type the basis that it gives it
+    bases.set_recipe({"cs": ("break", 16)})
+    assert bases.basis_of("press") is None and bases.has_own("press") and bases.has_own("cs")
+    assert bases.recipe_value(both) == {"cs": ("break", 16)}
+    bases.set_recipe(("bspline", 8))
+    assert bases.recipe_value(both) == ("bspline", 8)
+    same = {"cs": ("bspline", 8), "press": ("bspline", 8)}
+    bases.set_recipe(same)
+    assert bases.recipe_value(both) == same
+    assert bases.recipe_value(["cs"]) == same
+    table.basis_cell("press").n_basis.setValue(9)
+    assert bases.recipe_value(both) == {"cs": ("bspline", 8), "press": ("bspline", 9)}
+    assert basis_text(("break", 32, {"breaks": (0.0, 120.0), "ratio": 2.0})) == "break, 32 · 0, 120 s · ratio 2"
+    assert basis_text(None) == "free" and basis_text(("raised_cosine", 6)) == "raised cosine, 6"
+
+
+def test_the_bases_of_the_templates_in_the_app(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    panels = w.ert_view.panels
+    # windows of -1 to 2 s at 10 Hz: free values, no ticks
+    assert form.bases.fs() == 10.0
+    assert w.recipe("templates").basis is None and panels.bases == {}
+    # a long window: break_basis by default, its peaks ticked on the
+    # panel of its type
+    w.ert_form.event_types.box("pel", END).setValue(20.0)
+    recipe = w.recipe("templates")
+    assert recipe.basis == {"pel": ("break", 32)}
+    assert set(panels.bases) == {"pel"} and len(panels.bases["pel"]) == 32
+    np.testing.assert_allclose(
+        panels.bases["pel"], form.bases.peaks(["pel"])["pel"]
+    )
+    # a basis chosen in the table: the recipe, and the result greyed out
+    w.ert_form.event_types.box("pel", END).setValue(1.5)
+    assert w.recipe("templates").basis is None
+    assert _run(w, "templates").state is JobState.DONE
+    assert w.stale_changes("templates") == []
+    cell = form.event_types.basis_cell("REWmag")
+    cell.kind.setCurrentIndex(cell.kind.findData("bspline"))
+    cell.n_basis.setValue(6)
+    assert w.recipe("templates").basis == {"REWmag": ("bspline", 6)}
+    assert w.stale_changes("templates") == ["form"]
+    assert set(panels.bases) == {"REWmag"}
+    job = _run(w, "templates")
+    assert job.state is JobState.DONE and w.stale_changes("templates") == []
+    expected = w.recipe("templates")
+    for name, table in expected.tables(expected.run(pre)).items():
+        pd.testing.assert_frame_equal(w.shown["tables"][name], table, check_exact=True)
+    # a type that the templates do not fit has no basis in the recipe
+    _check(form.event_types, "REWmag", False)
+    assert w.recipe("templates").basis is None and panels.bases == {}
+    _check(form.event_types, "REWmag", True)
+    # saved and opened again: the bases come back with it
+    assert w.save_analysis("bases")
+    cell.reset.click()
+    assert w.recipe("templates").basis is None
+    w.open_analysis("bases")
+    assert w.recipe("templates") == expected
+    assert form.bases.has_own("REWmag") and form.bases.basis_of("REWmag") == ("bspline", 6)
 
 
 def test_the_table_of_the_windows_and_their_text(qtbot):

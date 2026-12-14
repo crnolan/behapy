@@ -56,7 +56,7 @@ from behapy.workbench.event_steps import (
     step_trail,
     type_origins,
 )
-from behapy.workbench.recipes import QUANTITIES
+from behapy.workbench.recipes import QUANTITIES, fixed_durations
 from behapy.workbench.summaries import event_counts, template_fit
 
 from . import export as _export
@@ -1675,15 +1675,25 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _feed_panels(self, *, fs=False, events=False, forms=False) -> None:
         """Give the panels of the view of the traces what changed: the
         sampling rate, the events after the steps, or the forms (the
-        method and the margin of the traces)."""
+        method and the margin of the traces, and where the bases of the
+        templates put their functions). The form of the templates takes
+        the sampling rate and the durations of the events, for its
+        default bases."""
         panels = self.ert_view.panels
+        if fs or events:
+            rate = self._fs_now()
+            events_now = self._events_now
+            durations = {} if rate is None or events_now is None else fixed_durations(events_now, rate)
+            self.template_form.set_context(rate, durations)
         if fs:
             panels.set_fs(self._fs_now())
         if events:
             panels.set_events(self._events_now)
-        if forms:
+        if forms or fs or events:
             panels.set_baselines_shown(self.ert_form.method.currentData() is not None)
             panels.set_margin(self.ert_form.margin_value())
+            form = self.template_form
+            panels.set_bases(form.bases.peaks(form.checks.checked()))
 
     def _windows_on_recording_changed(self) -> None:
         """The windows that the trace of a recording shows changed: the
