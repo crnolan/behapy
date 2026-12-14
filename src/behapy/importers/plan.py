@@ -9,6 +9,7 @@ records of what is imported (``Dataset.raw_sources``,
 
 from __future__ import annotations
 
+import glob
 import os
 
 import pandas as pd
@@ -515,23 +516,30 @@ def _names_of(event_names, label: str) -> dict:
 
 
 def profile_from_map(table: pd.DataFrame, experiment: dict | None = None,
-                     source_root: str = "", fmt: str = "tdt", keep_names: bool = False) -> Profile:
+                     source_root: str = "", fmt: str = "tdt", keep_names: bool = False,
+                     only_map: bool = False) -> Profile:
     """A profile from a session map and an ``experiment.json``.
 
     Each store gets the role that most of its rows give it (type,
     channel, reference and label of a stream; events file and decoding
     of an epoc), and each event store its names and ``invert_events``
-    from the experiment. The name templates are the defaults.
+    from the experiment. When the blocks hold several subjects, each
+    store gets the box of its subject (``map_boxes``). The name
+    templates are the defaults.
 
     Args:
-        keep_names: Whether the names of each block, and the fields of a
-            row that differ from the role of its store, are kept as
-            edits, so that the plan of the profile gives the rows of the
-            map; the templates then name the blocks that the map does not
+        keep_names: Whether the names of each block (of each box of it,
+            when they differ between its boxes), and the fields of a row
+            that differ from the role of its store, are kept as edits,
+            so that the plan of the profile gives the rows of the map;
+            the templates then name the blocks that the map does not
             have.
+        only_map: Whether the profile imports only the blocks of the map
+            (its ``include`` lists them).
     """
     plan = plan_from_map(table)
     experiment = experiment or {}
+    boxes = map_boxes(plan)
     streams, events = [], []
     for store, rows in plan[plan["kind"] == STREAM].groupby("store", sort=True):
         common = rows.groupby(["type", "channel", "reference", "label"]).size().idxmax()
@@ -539,6 +547,7 @@ def profile_from_map(table: pd.DataFrame, experiment: dict | None = None,
         streams.append(StreamStore(
             store, type=common[0], channel=common[1], reference=common[2], label=common[3],
             store_channel=int(channel.iloc[0]) if len(channel) else None,
+            box=boxes.get(store, ""),
         ))
     for (store, name, decode), _ in plan[plan["kind"] == EVENTS].groupby(
             ["store", "events", "type"], sort=True):
@@ -546,29 +555,103 @@ def profile_from_map(table: pd.DataFrame, experiment: dict | None = None,
             store, events=name, decode=decode,
             names=_names_of(experiment.get("event_names"), name),
             invert=bool(experiment.get("invert_events", False)) and decode == "bits",
+            box=boxes.get(store, ""),
         ))
-    edits = _map_edits(plan, streams, events) if keep_names else []
-    return Profile(format=fmt, source_root=source_root, streams=streams, events=events,
-                   edits=edits)
+    edits = _map_edits(plan, streams, events, boxes) if keep_names else []
+    include = ([glob.escape(b) for b in dict.fromkeys(plan["source"]) if b]
+               if only_map else [])
+    return Profile(format=fmt, source_root=source_root, include=include, streams=streams,
+                   events=events, edits=edits)
 
 
-def _map_edits(plan: pd.DataFrame, streams, events) -> list:
+def map_boxes(plan: pd.DataFrame) -> dict:
+    """The box of each store of a session map whose blocks hold several
+    subjects (a rig of several boxes), or ``{}``.
+
+    The stores that share a subject in a block are one box. A store
+    under several subjects of one block (a camera of the rig, say)
+    belongs to every box and has none. A box is named by the last
+    character that the names of its stores share (``_405A``,
+    ``_465A`` and ``PrtA`` are box ``A``) when the boxes differ in it,
+    and otherwise ``A``, ``B``, … in the order of their stores.
+    """
+    rows = plan[plan["kind"] != ""]
+    shared = {store for (_, store), subjects in rows.groupby(["source", "store"])["subject"]
+              if subjects.nunique() > 1}
+    parent: dict = {}
+
+    def root(store):
+        while parent.setdefault(store, store) != store:
+            store = parent[store]
+        return store
+
+    for _, stores in rows.groupby(["source", "subject"])["store"]:
+        stores = [s for s in dict.fromkeys(stores) if s not in shared]
+        for other in stores[1:]:
+            parent[root(other)] = root(stores[0])
+        for store in stores:
+            root(store)
+    groups: dict = {}
+    for store in sorted(parent):
+        groups.setdefault(root(store), []).append(store)
+    groups = sorted(groups.values(), key=lambda stores: stores[0])
+    if len(groups) < 2:
+        return {}
+    ends = [{store[-1] for store in stores} for stores in groups]
+    if all(len(e) == 1 and next(iter(e)).isalnum() for e in ends) and len(
+            {next(iter(e)) for e in ends}) == len(ends):
+        names = [next(iter(e)).upper() for e in ends]
+    else:
+        names = [_box_name(i) for i in range(len(groups))]
+    return {store: name for name, stores in zip(names, groups) for store in stores}
+
+
+def _box_name(i: int) -> str:
+    """``A`` to ``Z``, then ``AA``, ``AB``, …"""
+    letters = ""
+    i += 1
+    while i:
+        i, rest = divmod(i - 1, 26)
+        letters = chr(ord("A") + rest) + letters
+    return letters
+
+
+def _map_edits(plan: pd.DataFrame, streams, events, boxes: dict) -> list:
+    """The names of the blocks of a map, and the fields of its rows that
+    differ from the roles, as edits: of the block when all its rows have
+    one set of names, else of each box whose rows have one, else of each
+    store."""
     roles = {(r.store, None): r for r in streams}
     roles.update({(r.store, r.events): r for r in events})
     edits = []
     for source, rows in plan.groupby("source", sort=True):
+        rows = rows.assign(_box=rows["store"].map(boxes).fillna(""))
+        # a row of a store of every box (a camera of the rig) is of the
+        # box of its subject
+        of_subject = dict(zip(rows.loc[rows["_box"] != "", "subject"],
+                              rows.loc[rows["_box"] != "", "_box"]))
+        rows["_box"] = [b or of_subject.get(subject, "")
+                        for b, subject in zip(rows["_box"], rows["subject"])]
         names = rows[list(NAME_FIELDS)].drop_duplicates()
-        shared = len(names) == 1
-        if shared:
+        per_store = set(rows.index)
+        if len(names) == 1:
             edits.append(Edit(source, values=names.iloc[0].to_dict()))
-        for _, row in rows.iterrows():
-            values = {} if shared else {n: row[n] for n in NAME_FIELDS}
+            per_store = set()
+        else:
+            for box, in_box in rows[rows["_box"] != ""].groupby("_box", sort=True):
+                box_names = in_box[list(NAME_FIELDS)].drop_duplicates()
+                if len(box_names) == 1:
+                    edits.append(Edit(source, box=box, values=box_names.iloc[0].to_dict()))
+                    per_store -= set(in_box.index)
+        for i, row in rows.iterrows():
+            values = {n: row[n] for n in NAME_FIELDS} if i in per_store else {}
             if row["kind"] == STREAM:
                 role = roles[(row["store"], None)]
                 for key in ("label", "channel", "type", "reference"):
                     if row[key] != getattr(role, key):
                         values[key] = row[key]
             if values:
-                edits.append(Edit(source, store=row["store"], values=values))
+                # a store of every box has an edit in each box of the map
+                box = row["_box"] if not boxes.get(row["store"]) and row["_box"] else None
+                edits.append(Edit(source, box=box, store=row["store"], values=values))
     return edits
-
