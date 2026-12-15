@@ -9,6 +9,7 @@ pyqtgraph, and show the tables of a fit as tables.
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,9 @@ from behapy.workbench.summaries import (
     ert_summary,
     ert_unit_means,
     group_template_tables,
+    level_facets,
+    level_means,
+    level_order,
     only_recordings,
     template_panels,
     template_top,
@@ -34,7 +38,8 @@ from .trace import AXIS_WIDTH, SpansItem, TraceView
 from .widgets import DictTree, FrameModel
 from .window_panels import Curve, HeatRows, WindowPanels, sequence_colors
 
-__all__ = ["ErtView", "NO_ERTS", "RecordingView", "TemplateView", "type_color"]
+__all__ = ["ErtView", "HEAT_MAP_FROM", "LEVEL_MODES", "LevelView", "NO_ERTS", "RecordingView",
+           "TemplateView", "type_color"]
 
 _PALETTE = PALETTE
 _GREY = (150, 150, 150, 110)
@@ -108,6 +113,494 @@ def _row_name(key) -> str:
     if isinstance(key, tuple):
         return " ".join(str(k) for k in key)
     return str(key)
+
+
+# How the Level view of the templates draws a level of a fit
+LEVEL_MODES = ("Small multiples", "Overlaid, with means", "Heat map")
+# a level with more templates than this opens as a heat map
+HEAT_MAP_FROM = 24
+# the most values that the curves are coloured by; more draw one colour
+_MOST_COLOURS = len(PALETTE) - 1
+# no level chosen in a box of the Level view
+_NONE = "—"
+# the height of a row of small multiples, in pixels
+_FACET_HEIGHT = 120
+# the lines of the means of the values of a level, beyond their colours
+_DASHES = (
+    QtCore.Qt.PenStyle.SolidLine, QtCore.Qt.PenStyle.DashLine, QtCore.Qt.PenStyle.DotLine,
+    QtCore.Qt.PenStyle.DashDotLine,
+)
+
+
+class LevelView(QtWidgets.QWidget):
+    """The templates of one event type at one level of a fit.
+
+    ``Level`` picks the level: the top of the fit (``top``, the widget
+    given, which draws every checked type), or a level of
+    ``template_panels`` (the groups, a pooling level, the recordings).
+    A level is drawn as:
+
+    - small multiples: a plot per value of the levels chosen for the
+      rows and the columns (``level_facets``), the templates of the
+      level in it, those of the level below that belong to them faint
+      behind, coloured by a level when one is chosen;
+    - curves by colour: the templates of the level in one plot,
+      coloured by a level, and beside it their mean ± SEM over another
+      level (``level_means``), coloured as well when the level of the
+      colours is left;
+    - a heat map: a row per template, sorted by a level and then by the
+      others (``level_order``), with a line between the blocks of the
+      first and the mean of each block above.
+
+    A level of more than ``HEAT_MAP_FROM`` templates opens as a heat
+    map. A click on a curve or a row of the heat map names it above.
+    """
+
+    def __init__(self, top: QtWidgets.QWidget, parent=None):
+        super().__init__(parent)
+        self.panels: list = []
+        self.color = PALETTE[0]
+        self.stale = False
+        # what is drawn, for the tests and for greying out
+        self.plots: list = []
+        self.curves: dict = {}
+        self.heat_rows: list = []
+        self.level = QtWidgets.QComboBox()
+        self.level.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.level.setToolTip(
+            "The level of the fit drawn: its top, its groups, a pooling level, or the recordings"
+        )
+        self.mode = QtWidgets.QComboBox()
+        self.mode.addItems(LEVEL_MODES)
+        self.rows_by = QtWidgets.QComboBox()
+        self.rows_by.setToolTip("The level whose values are the rows of the small multiples")
+        self.columns_by = QtWidgets.QComboBox()
+        self.columns_by.setToolTip("The level whose values are the columns of the small multiples")
+        self.colour_by = QtWidgets.QComboBox()
+        self.colour_by.setToolTip("The level whose values colour the templates")
+        self.average_over = QtWidgets.QComboBox()
+        self.average_over.setToolTip(
+            "The level the mean beside is taken over, each template counted once"
+        )
+        self.sort_by = QtWidgets.QComboBox()
+        self.sort_by.setToolTip("The level the rows of the heat map are sorted by first")
+        self.labels = {}
+        # the level and how it is drawn; below, the boxes of the way it is
+        # drawn
+        controls = QtWidgets.QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        details = QtWidgets.QHBoxLayout()
+        details.setContentsMargins(0, 0, 0, 0)
+        for row, text, box in (
+            (controls, "Level", self.level), (controls, "Show", self.mode),
+            (details, "Rows", self.rows_by), (details, "Columns", self.columns_by),
+            (details, "Colour by", self.colour_by), (details, "Average over", self.average_over),
+            (details, "Sort by", self.sort_by),
+        ):
+            label = QtWidgets.QLabel(text)
+            self.labels[text] = label
+            row.addWidget(label)
+            row.addWidget(box)
+        controls.addStretch(1)
+        details.addStretch(1)
+        self.picked = QtWidgets.QLabel("")
+        self.picked.setToolTip("The template clicked last")
+        self.top = top
+        self.grid = pg.GraphicsLayoutWidget()
+        self.grid_scroll = QtWidgets.QScrollArea()
+        self.grid_scroll.setWidgetResizable(True)
+        self.grid_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.grid_scroll.setWidget(self.grid)
+        self.overlay = _plot_widget("Template")
+        self.mean_plot = _plot_widget("Mean")
+        self.mean_plot.getPlotItem().setYLink(self.overlay.getPlotItem())
+        overlay = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        overlay.addWidget(self.overlay)
+        overlay.addWidget(self.mean_plot)
+        self.heat = pg.GraphicsLayoutWidget()
+        self.stack = QtWidgets.QStackedWidget()
+        for widget in (top, self.grid_scroll, overlay, self.heat):
+            self.stack.addWidget(widget)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(controls)
+        layout.addLayout(details)
+        layout.addWidget(self.picked)
+        layout.addWidget(self.stack, 1)
+        self.level.currentIndexChanged.connect(lambda _: self._level_changed())
+        self.mode.currentIndexChanged.connect(lambda _: self.draw())
+        for box in (self.rows_by, self.columns_by, self.colour_by, self.average_over, self.sort_by):
+            box.currentIndexChanged.connect(lambda _: self.draw())
+        self._show_controls()
+
+    # ------------------------------------------------------------------
+    # The levels and the boxes
+
+    def set_panels(self, panels: list, color: str, *, start: int | None = None) -> None:
+        """The levels of the fit for the selected type, from the top down.
+
+        The level shown stays when the new panels have one of the same
+        title (another event type); otherwise ``start``, the position of
+        a panel, or the top.
+        """
+        before = self.level.currentText().split(":")[0] if self.level.count() else None
+        self.panels = list(panels)
+        self.color = color
+        boxes = (self.level, self.rows_by, self.columns_by, self.colour_by, self.average_over,
+                 self.sort_by, self.mode)
+        for box in boxes:
+            box.blockSignals(True)
+        self.level.clear()
+        self.level.addItem("Top of the fit, every checked type", None)
+        for k, panel in enumerate(self.panels):
+            self.level.addItem(f"{panel.title}: {len(panel.curves)}", k)
+        titles = [panel.title for panel in self.panels]
+        if before in titles and before is not None:
+            self.level.setCurrentIndex(titles.index(before) + 1)
+        elif start is not None and 0 <= start < len(self.panels):
+            self.level.setCurrentIndex(start + 1)
+        else:
+            self.level.setCurrentIndex(0)
+        self._fill_boxes(keep=before in titles)
+        for box in boxes:
+            box.blockSignals(False)
+        self.draw()
+
+    def panel(self):
+        """The panel of the level shown, or None for the top."""
+        k = self.level.currentData()
+        return None if k is None else self.panels[k]
+
+    def _varied(self, panel) -> list:
+        """The levels of a panel with more than one value, in order."""
+        out = []
+        for i, name in enumerate(panel.names):
+            values = {(key if isinstance(key, tuple) else (key,))[i] for key in panel.curves.index}
+            if len(values) > 1:
+                out.append(name)
+        return out
+
+    def _fill_boxes(self, keep: bool = False) -> None:
+        """The levels of the panel shown in the boxes, with defaults, or
+        the choices kept where the level stays."""
+        panel = self.panel()
+        names = list(panel.names) if panel is not None else []
+        varied = self._varied(panel) if panel is not None else []
+        rows = varied[0] if varied else None
+        columns = varied[-1] if len(varied) > 1 else None
+        # the colours tell apart what shares a plot of the small multiples
+        rest = [name for name in varied if name not in (rows, columns)]
+        defaults = {
+            self.rows_by: rows,
+            self.columns_by: columns,
+            self.colour_by: rest[0] if rest else columns,
+            self.average_over: rows if len(varied) > 1 else None,
+            self.sort_by: columns or rows,
+        }
+        for box, default in defaults.items():
+            kept = box.currentData() if keep else None
+            box.blockSignals(True)
+            box.clear()
+            box.addItem(_NONE, None)
+            for name in names:
+                box.addItem(name, name)
+            choice = kept if kept in names else default
+            box.setCurrentIndex(box.findData(choice) if choice is not None else 0)
+            box.blockSignals(False)
+        if panel is not None and not keep:
+            self.mode.blockSignals(True)
+            self.mode.setCurrentIndex(2 if len(panel.curves) > HEAT_MAP_FROM else 0)
+            self.mode.blockSignals(False)
+
+    def _level_changed(self) -> None:
+        self._fill_boxes()
+        self.draw()
+
+    def _show_controls(self) -> None:
+        top = self.panel() is None
+        mode = self.mode.currentIndex()
+        shown = {
+            "Show": not top,
+            "Rows": not top and mode == 0,
+            "Columns": not top and mode == 0,
+            "Colour by": not top and mode in (0, 1),
+            "Average over": not top and mode == 1,
+            "Sort by": not top and mode == 2,
+        }
+        boxes = {"Show": self.mode, "Rows": self.rows_by, "Columns": self.columns_by,
+                 "Colour by": self.colour_by, "Average over": self.average_over,
+                 "Sort by": self.sort_by}
+        for text, visible in shown.items():
+            self.labels[text].setVisible(visible)
+            boxes[text].setVisible(visible)
+
+    # ------------------------------------------------------------------
+    # Drawing
+
+    def _colours(self, panel, name) -> dict | None:
+        """The colour of each value of a level, in the order of the sorted
+        values; None without a level, or with more values than colours."""
+        if name is None:
+            return None
+        i = list(panel.names).index(name)
+        values = sorted({(key if isinstance(key, tuple) else (key,))[i] for key in panel.curves.index},
+                        key=str)
+        if len(values) > _MOST_COLOURS:
+            return None
+        return {value: type_color(n) for n, value in enumerate(values)}
+
+    def _value(self, panel, key, name):
+        return (key if isinstance(key, tuple) else (key,))[list(panel.names).index(name)]
+
+    def _name(self, panel, key) -> str:
+        values = key if isinstance(key, tuple) else (key,)
+        return " · ".join(f"{name} {value}" for name, value in zip(panel.names, values))
+
+    def _short(self, panel, key) -> str:
+        """The values of the varied levels of a template, as a row of the
+        heat map is named."""
+        values = key if isinstance(key, tuple) else (key,)
+        varied = self._varied(panel) or list(panel.names)
+        return " · ".join(str(value) for name, value in zip(panel.names, values) if name in varied)
+
+    def pick(self, text: str) -> None:
+        self.picked.setText(text)
+
+    def draw(self) -> None:
+        self._show_controls()
+        self.plots, self.curves, self.heat_rows = [], {}, []
+        self.picked.setText("")
+        panel = self.panel()
+        if panel is None:
+            self.stack.setCurrentIndex(0)
+            return
+        mode = self.mode.currentIndex()
+        if mode == 0:
+            self._draw_facets(panel)
+        elif mode == 1:
+            self._draw_overlay(panel)
+        else:
+            self._draw_heat(panel)
+        self.stack.setCurrentIndex(mode + 1)
+        self.set_stale(self.stale)
+
+    def _children(self, panel) -> list:
+        """For each row of the panel, the rows of the level below that
+        belong to it."""
+        k = self.panels.index(panel)
+        out = [[] for _ in range(len(panel.curves))]
+        if k + 1 < len(self.panels):
+            below = self.panels[k + 1]
+            for row, parent in enumerate(below.parents or []):
+                if parent is not None:
+                    out[parent].append(row)
+        return out
+
+    def _curve(self, plot, t, values, pen, text) -> pg.PlotDataItem:
+        curve = pg.PlotDataItem(t, values, pen=pen)
+        curve.setCurveClickable(True, width=8)
+        curve.sigClicked.connect(lambda *_, text=text: self.pick(text))
+        plot.addItem(curve)
+        return curve
+
+    def _draw_facets(self, panel) -> None:
+        self.grid.clear()
+        rows, columns = self.rows_by.currentData(), self.columns_by.currentData()
+        colours = self._colours(panel, self.colour_by.currentData())
+        cells = level_facets(panel, rows, columns)
+        row_values = list(dict.fromkeys(cell[0] for cell in cells))
+        column_values = list(dict.fromkeys(cell[1] for cell in cells))
+        children = self._children(panel)
+        below = self.panels[self.panels.index(panel) + 1] if self.panels.index(panel) + 1 < len(self.panels) else None
+        t = panel.curves.columns.to_numpy()
+        # one range for every plot, that of all the curves drawn
+        drawn = [panel.curves.to_numpy(dtype=float)]
+        if below is not None:
+            drawn.append(below.curves.to_numpy(dtype=float))
+        finite = np.concatenate([values[np.isfinite(values)] for values in drawn])
+        low, high = (float(finite.min()), float(finite.max())) if finite.size else (-1.0, 1.0)
+        first = None
+        for (row_value, column_value), positions in cells.items():
+            i, j = row_values.index(row_value), column_values.index(column_value)
+            plot = self.grid.addPlot(row=i, col=j)
+            plot.showGrid(x=True, y=True, alpha=0.2)
+            plot.addLine(x=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.PenStyle.DashLine))
+            plot.getAxis("bottom").enableAutoSIPrefix(False)
+            plot.getAxis("left").enableAutoSIPrefix(False)
+            plot.getAxis("left").setWidth(40)
+            # the values of the axes on the edges of the grid only
+            if j > 0:
+                plot.getAxis("left").setStyle(showValues=False)
+            if i + 1 < len(row_values) and (row_values[i + 1], column_value) in cells:
+                plot.getAxis("bottom").setStyle(showValues=False)
+            if len(t):
+                plot.setXRange(float(t[0]), float(t[-1]), padding=0.02)
+            plot.setYRange(low, high, padding=0.05)
+            if first is None:
+                first = plot
+            else:
+                # zoomed together; the same range, so the plots stay aligned
+                plot.setXLink(first)
+                plot.setYLink(first)
+            title = " · ".join(str(v) for v in (row_value, column_value) if v is not None)
+            plot.setTitle(title, size="9pt")
+            for position in positions:
+                key = panel.curves.index[position]
+                colour = colours[self._value(panel, key, self.colour_by.currentData())] if colours else self.color
+                if below is not None:
+                    faint = pg.mkColor(colour)
+                    faint.setAlpha(70)
+                    for child in children[position]:
+                        self._curve(plot, below.curves.columns.to_numpy(),
+                                    below.curves.iloc[child].to_numpy(dtype=float),
+                                    pg.mkPen(faint, width=1), self._name(below, below.curves.index[child]))
+                curve = self._curve(plot, t, panel.curves.iloc[position].to_numpy(dtype=float),
+                                    pg.mkPen(colour, width=2.2), self._name(panel, key))
+                curve.setZValue(5)
+                self.curves[self._name(panel, key)] = curve
+            self.plots.append(plot)
+        self.grid.setMinimumHeight(_FACET_HEIGHT * max(1, len(row_values)))
+        restyle(self.grid)
+
+    def _draw_overlay(self, panel) -> None:
+        plot = self.overlay.getPlotItem()
+        means = self.mean_plot.getPlotItem()
+        for item in (plot, means):
+            item.clear()
+            item.addLine(x=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.PenStyle.DashLine))
+            if item.legend is not None:
+                item.legend.scene().removeItem(item.legend)
+                item.legend = None
+        colour_by = self.colour_by.currentData()
+        colours = self._colours(panel, colour_by)
+        plot.setTitle(f"{panel.title}: {len(panel.curves)}", size="9pt")
+        t = panel.curves.columns.to_numpy()
+        if colours:
+            legend = plot.addLegend(brush=colors().legend)
+            for value, colour in colours.items():
+                legend.addItem(pg.PlotDataItem(pen=pg.mkPen(colour, width=2)), str(value))
+        for position, key in enumerate(panel.curves.index):
+            colour = colours[self._value(panel, key, colour_by)] if colours else self.color
+            pen = pg.mkColor(colour)
+            pen.setAlpha(200)
+            self.curves[self._name(panel, key)] = self._curve(
+                plot, t, panel.curves.iloc[position].to_numpy(dtype=float), pg.mkPen(pen, width=1.3),
+                self._name(panel, key),
+            )
+        self.plots = [plot, means]
+        over = self.average_over.currentData()
+        if over is None:
+            means.setTitle("Choose a level to average over", size="9pt")
+            return
+        result = level_means(panel, over)
+        means.setTitle(f"Mean ± SEM over {over}", size="9pt")
+        means.addLegend(brush=colors().legend)
+        # the means that share a colour told apart by their dashes: those
+        # of the first level left that does not give the colours
+        names = list(result.names)
+        styled = next((name for name in names if not colours or name != colour_by), None)
+        dashes = {}
+        if styled is not None:
+            values = sorted({(key if isinstance(key, tuple) else (key,))[names.index(styled)]
+                             for key in result.mean.index}, key=str)
+            if 1 < len(values) <= len(_DASHES):
+                dashes = dict(zip(values, _DASHES))
+        for key in result.mean.index:
+            mean = result.mean.loc[key].to_numpy(dtype=float)
+            sem = np.nan_to_num(result.sem.loc[key].to_numpy(dtype=float))
+            values = key if isinstance(key, tuple) else (key,)
+            colour = self.color
+            if colours and colour_by in names:
+                colour = colours[values[names.index(colour_by)]]
+            dash = dashes.get(values[names.index(styled)]) if dashes else None
+            n = int(result.n.loc[key].max())
+            name = (" · ".join(str(v) for v in values) if names else "all") + f" ({n})"
+            brush = pg.mkColor(colour)
+            brush.setAlpha(50)
+            means.addItem(pg.FillBetweenItem(pg.PlotCurveItem(t, mean + sem), pg.PlotCurveItem(t, mean - sem),
+                                             brush=brush))
+            pen = pg.mkPen(colour, width=2.2, style=dash or QtCore.Qt.PenStyle.SolidLine)
+            curve = pg.PlotDataItem(t, mean, pen=pen, name=name)
+            means.addItem(curve)
+            self.curves["mean " + (" · ".join(str(v) for v in values) if names else "all")] = curve
+
+    def _draw_heat(self, panel) -> None:
+        self.heat.clear()
+        sort_by = self.sort_by.currentData()
+        order, blocks = level_order(panel, [sort_by] if sort_by else [])
+        curves = panel.curves
+        t = curves.columns.to_numpy()
+        values = curves.iloc[order].to_numpy(dtype=float)
+        self.heat_rows = [self._name(panel, curves.index[i]) for i in order]
+        labels = [self._short(panel, curves.index[i]) for i in order]
+        top = self.heat.addPlot(row=0, col=0)
+        top.showGrid(x=True, y=True, alpha=0.2)
+        top.setMaximumHeight(140)
+        top.addLine(x=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.PenStyle.DashLine))
+        top.setTitle(f"The mean of each {sort_by}" if sort_by else "The mean", size="9pt")
+        colours = self._colours(panel, sort_by) if sort_by else None
+        if colours and len(blocks) > 1:
+            top.addLegend(brush=colors().legend, offset=(-10, 5))
+        for start, stop, value in blocks or [(0, len(order), None)]:
+            colour = colours[value] if colours and value is not None else self.color
+            with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                mean = np.nanmean(values[start:stop], axis=0)
+            top.plot(t, mean, pen=pg.mkPen(colour, width=2),
+                     name=str(value) if value is not None else None)
+        plot = self.heat.addPlot(row=1, col=0)
+        image = pg.ImageItem(axisOrder="row-major")
+        image.setColorMap(pg.colormap.get("CET-D1"))
+        finite = values[np.isfinite(values)]
+        limit = float(np.abs(finite).max()) if finite.size else 1.0
+        image.setImage(np.nan_to_num(values), levels=(-limit, limit))
+        step = float(t[1] - t[0]) if len(t) > 1 else 1.0
+        image.setRect(QtCore.QRectF(float(t[0]) - step / 2, 0.0, step * len(t), float(len(order))))
+        plot.addItem(image)
+        plot.invertY(True)
+        plot.addLine(x=0, pen=pg.mkPen((60, 60, 60), style=QtCore.Qt.PenStyle.DashLine))
+        for start, _, _ in blocks[1:]:
+            plot.addLine(y=start, pen=pg.mkPen(colors().background, width=3))
+        # a name per row while they fit; past that, those of the blocks
+        if len(order) <= HEAT_MAP_FROM:
+            ticks = [(k + 0.5, name) for k, name in enumerate(labels)]
+        elif len(blocks) > 1:
+            ticks = [((start + stop) / 2, str(value)) for start, stop, value in blocks]
+        else:
+            ticks = []
+        plot.getAxis("left").setTicks([ticks])
+        plot.setLabel("left", f"{len(order)} templates" if len(order) > HEAT_MAP_FROM else "")
+        plot.getAxis("bottom").enableAutoSIPrefix(False)
+        plot.setLabel("bottom", "Time from the event", units="s")
+        # not linked to the means above: pyqtgraph would line them up on
+        # the screen, and the names of the rows make the heat map narrower
+        if len(t):
+            for item in (top, plot):
+                item.setXRange(float(t[0]) - step / 2, float(t[-1]) + step / 2, padding=0)
+        plot.setYRange(0, len(order), padding=0)
+        bar = pg.ColorBarItem(colorMap=pg.colormap.get("CET-D1"), interactive=False,
+                              values=(-limit, limit))
+        bar.setImageItem(image)
+        self.heat.addItem(bar, row=1, col=1)
+        # the means above and the heat map on the same times: their left
+        # axes as wide as the names of the rows
+        metrics = QtGui.QFontMetrics(QtWidgets.QApplication.font())
+        width = max([metrics.horizontalAdvance(name) for _, name in ticks] + [30]) + 24
+        for item in (top, plot):
+            item.getAxis("left").setWidth(min(width, 240))
+        image.mouseClickEvent = lambda event: self._heat_clicked(event)
+        self.plots = [top, plot]
+        restyle(self.heat)
+
+    def _heat_clicked(self, event) -> None:
+        row = int(event.pos().y())
+        if 0 <= row < len(self.heat_rows):
+            self.pick(self.heat_rows[row])
+
+    def set_stale(self, stale: bool) -> None:
+        self.stale = stale
+        for plot in self.plots:
+            plot.setOpacity(STALE_OPACITY if stale else 1.0)
 
 
 class ErtView(QtWidgets.QWidget):
@@ -860,7 +1353,10 @@ class TemplateView(QtWidgets.QWidget):
     On top, the templates of all recordings: one curve per checked event
     type (``template_top``), with the standard error across the
     templates of the recordings or groups when the fit has none of all
-    recordings. Beside it, a panel per level of the fit
+    recordings. Its Level box (``LevelView``) draws instead one level of
+    the fit, for the selected type, as small multiples, as curves by
+    colour beside their means, or as a heat map; a fit whose groups were
+    each fitted alone opens on them. Beside it, a panel per level of the fit
     (``template_panels``) with the templates of the selected type, from
     the groups of the top level down to the recordings; a dashed curve is
     the template they belong to, and a click on a curve picks it, so that
@@ -906,6 +1402,8 @@ class TemplateView(QtWidgets.QWidget):
         # in seconds and in the units of the data, as in the panels beside it
         self.top_plot.getPlotItem().getAxis("bottom").enableAutoSIPrefix(False)
         self.top_plot.getPlotItem().getAxis("left").enableAutoSIPrefix(False)
+        # the plot on top, or a level of the fit picked in its Level box
+        self.level_view = LevelView(self.top_plot)
         # the panels of the levels scroll sideways when they do not fit
         self.levels_inner = QtWidgets.QWidget()
         self.levels_layout = QtWidgets.QHBoxLayout(self.levels_inner)
@@ -937,7 +1435,7 @@ class TemplateView(QtWidgets.QWidget):
         plots = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         plots.setChildrenCollapsible(False)
         plots.addWidget(self.types)
-        plots.addWidget(self.top_plot)
+        plots.addWidget(self.level_view)
         plots.addWidget(self.levels)
         plots.setStretchFactor(1, 2)
         plots.setStretchFactor(2, 3)
@@ -969,6 +1467,7 @@ class TemplateView(QtWidgets.QWidget):
         plots = [self.top_plot.getPlotItem(), self.histogram.getPlotItem()]
         plots += [widget.getPlotItem() for widget in self.panel_plots]
         _show_stale(self.stale, plots, self.stale_text)
+        self.level_view.set_stale(bool(self.stale_text))
 
     def set_tables(self, tables: dict, info: dict | None = None, *, order=None) -> None:
         """Show the tables of a fit.
@@ -1014,23 +1513,40 @@ class TemplateView(QtWidgets.QWidget):
                 f"Templates of {len(types)} event types from {total} events; {self._top_text()}"
                 + ("" if "scales" in tables else " The scales of the events were not fitted.")
             )
+        self.top_plot.getPlotItem().setTitle(self._top_title(), size="9pt")
         self._type_changed()
 
-    def _top_text(self) -> str:
+    def _top_of_fit(self) -> tuple | None:
+        """What the top of the fit is a mean of: (the number of templates,
+        "recordings" or "groups"); None when it is one template, of all
+        recordings or the root of a shrunk fit, and "root" for the latter."""
         groups = group_template_tables(self.tables)
         # the root of a shrunk fit, unless it has groups: then the last
         # table is that of its groups
         if groups and not [n for n in groups[-1].index.names if n not in ("event_id", "offset")]:
-            return ("on top, the template of all recordings that the groups are pulled "
-                    "towards.")
+            return "root"
         templates = groups[-1] if groups else self.tables["templates"]
         names = [n for n in templates.index.names if n not in ("event_id", "offset")]
         if not names:
-            return "on top, the template of all recordings."
+            return None
         n = templates.index.droplevel(["event_id", "offset"]).nunique()
         recordings = "intercepts" in self.tables and names == list(self.tables["intercepts"].index.names)
-        return (f"on top, the mean ± SEM of the templates of the {n} "
-                f"{'recordings' if recordings else 'groups'}.")
+        return n, "recordings" if recordings else "groups"
+
+    def _top_text(self) -> str:
+        top = self._top_of_fit()
+        if top == "root":
+            return ("on top, the template of all recordings that the groups are pulled "
+                    "towards.")
+        if top is None:
+            return "on top, the template of all recordings."
+        return f"on top, the mean ± SEM of the templates of the {top[0]} {top[1]}."
+
+    def _top_title(self) -> str:
+        top = self._top_of_fit() if "templates" in self.tables else None
+        if top is None or top == "root":
+            return "All recordings"
+        return f"Mean ± SEM of the {top[0]} {top[1]}"
 
     def _swatch(self, name: str) -> QtGui.QIcon:
         pixmap = QtGui.QPixmap(12, 12)
@@ -1049,6 +1565,8 @@ class TemplateView(QtWidgets.QWidget):
         self._draw_top()
         self._style_panels()
         self._show_scales()
+        self.level_view.color = self.color(self.selected_type())
+        self.level_view.draw()
 
     def checked_types(self) -> list:
         return [
@@ -1108,6 +1626,15 @@ class TemplateView(QtWidgets.QWidget):
         self._build_panels()
         self._draw_top()
         self._show_scales()
+        self.level_view.set_panels(self.panels, self.color(name), start=self._start_level())
+
+    def _start_level(self) -> int | None:
+        """The level the Level box opens on: the groups of a fit whose top
+        is their mean (``Group``, or ``Shrink`` with groups), as they were
+        fitted each alone; otherwise the top."""
+        if not self.panels or self._top_of_fit() in (None, "root"):
+            return None
+        return None if self.panels[0].title == "recording" else 0
 
     def _build_panels(self) -> None:
         while self.levels_layout.count():

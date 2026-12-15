@@ -9,7 +9,8 @@ tested without a display.
 - ``ProjectSession`` and ``RecordingEditor`` (``behapy.workbench.session``):
   the table of the recordings of a project, and one recording opened for
   the edits of preprocessing, with undo; ``preprocess_recordings`` for a
-  batch.
+  batch; ``column_keys`` and ``column_table`` for the columns of the
+  recordings (``behapy.columns``).
 - ``JobPool`` (``behapy.workbench.jobs``): worker processes that run the
   long calls, with progress, logs and cancel.
 - ``EventsRecipe``, ``ErtRecipe`` and ``TemplateRecipe``
@@ -37,6 +38,7 @@ from .recipes import (
     Relabel,
     SelectTypes,
     TemplateRecipe,
+    pooling_columns,
     recipe_from_dict,
     recipe_to_dict,
 )
@@ -46,6 +48,8 @@ from .session import (
     Mode,
     ProjectSession,
     RecordingEditor,
+    column_keys,
+    column_table,
     preprocess_recordings,
 )
 
@@ -71,6 +75,9 @@ __all__ = [
     "Relabel",
     "SelectTypes",
     "TemplateRecipe",
+    "column_keys",
+    "column_table",
+    "pooling_columns",
     "preprocess_recordings",
     "recipe_from_dict",
     "recipe_to_dict",

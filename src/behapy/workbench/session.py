@@ -37,6 +37,7 @@ import pandas as pd
 from intervaltree import IntervalTree
 
 from behapy import fp
+from behapy.columns import Column
 from behapy.config import PreprocessConfig
 from behapy.containers import Preprocessed, Raw
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId
@@ -49,6 +50,8 @@ __all__ = [
     "ProjectSession",
     "RecordingEditor",
     "STATUS_COLUMNS",
+    "column_keys",
+    "column_table",
     "preprocess_recordings",
 ]
 
@@ -56,6 +59,56 @@ logger = logging.getLogger(__name__)
 
 # The columns of ProjectSession.status, in order
 STATUS_COLUMNS = ("rejections", "n_rejected", "settings", "problem", "stored", "methods")
+
+
+def column_keys(recordings: pd.MultiIndex, by) -> list:
+    """The values of some recording levels that the recordings have: the
+    keys of the values of a ``Column`` decided by them.
+
+    Args:
+        recordings: The recordings, indexed by (at least) the levels of
+            ``by``, such as the index of ``ProjectSession.status``.
+        by: A level, or a tuple of levels.
+
+    Returns:
+        The values, sorted: strings for one level, tuples of strings for
+        several, as ``Column.values`` takes them.
+    """
+    by = (by,) if isinstance(by, str) else tuple(by)
+    if not by:
+        return []
+    frame = recordings.to_frame(index=False)[list(by)].astype(str).drop_duplicates()
+    keys = [tuple(row) for row in frame.itertuples(index=False)]
+    if len(by) == 1:
+        keys = [key[0] for key in keys]
+    return sorted(keys)
+
+
+def column_table(recordings: pd.MultiIndex, columns) -> pd.DataFrame:
+    """The value of each column for each recording, as a table.
+
+    Args:
+        recordings: The recordings, indexed by their levels.
+        columns: The ``Column`` of the project, in order.
+
+    Returns:
+        A row per recording on ``recordings``, a column per ``Column``,
+        named as it is: its value, or ``""`` where its values have none
+        for the recording.
+    """
+    frame = recordings.to_frame(index=False)
+    table = pd.DataFrame(index=recordings)
+    for column in columns:
+        if not isinstance(column, Column):
+            raise TypeError(f"columns must be Column, not {column!r}.")
+        if any(level not in frame for level in column.by):
+            table[column.name] = ""
+            continue
+        keys = frame[list(column.by)].astype(str).itertuples(index=False)
+        table[column.name] = [
+            column.values.get(key[0] if len(column.by) == 1 else tuple(key), "") for key in keys
+        ]
+    return table
 
 
 def _dotted(settings: dict) -> list:

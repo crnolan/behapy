@@ -63,6 +63,7 @@ from behapy.workbench import (
     KeepEvents,
     LeaveOutEvents,
     TemplateRecipe,
+    pooling_columns,
     recipe_from_dict,
     recipe_to_dict,
 )
@@ -149,7 +150,9 @@ def _windows(recipe, types: list) -> dict | None:
 
 
 # what changed since a result drawn ran, in words
-_STALE_WHAT = {"data": "data", "events": "events", "form": "run form"}
+_STALE_WHAT = {
+    "data": "data", "events": "events", "form": "run form", "columns": "columns of the recordings",
+}
 # the views and the runs of the kinds of results
 _RUN_NAMES = {"erts": "ERTs", "templates": "templates"}
 # the buttons of the runs
@@ -337,6 +340,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # what the derivative was read from (Dataset.derivative_state), so
         # that the tab shown again reads it again only when that changed
         self._read_print = None
+        # the columns of the recordings of the project (etc/columns.json)
+        self.columns: list = []
         # the types of the events files and their events
         self._raw_counts: dict = {}
         self._own_pool = pool is None
@@ -771,6 +776,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """
         if self.dataset is None:
             return
+        self.read_columns()
         current = self.derivative_box.currentText()
         names = self.dataset.derivatives()
         default = None
@@ -789,6 +795,19 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         if force or not self._read_unchanged():
             self.choose_derivative()
         self.refresh_analyses()
+
+    def read_columns(self) -> None:
+        """Read the columns of the recordings of the project again: the
+        templates can name them as levels."""
+        columns = []
+        if self.dataset is not None:
+            try:
+                columns = self.dataset.load_columns()
+            except ValueError as e:  # what does not load is said, not raised
+                logger.warning(f"The columns of the recordings do not load: {e}")
+        self.columns = columns
+        self.template_form.set_columns(columns)
+        self.update_stale()
 
     def _read_unchanged(self) -> bool:
         """Whether the derivative chosen is the one read last, and what it
@@ -1648,9 +1667,13 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         signal = self.signal_box.currentText()
         if not signal:
             raise ValueError("Choose a derivative and a signal under Data.")
+        values = form.values()
+        if kind == "templates":
+            # the columns of the recordings that the pooling names
+            values["columns"] = pooling_columns(values["pooling"], self.columns)
         return _KINDS[kind](
             signal,
-            **form.values(),
+            **values,
             quantity=self.quantity_box.currentText(),
             mixed_methods=self.mixed_methods(),
             events=self.events_recipe(),
@@ -1908,10 +1931,11 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         """What changed since the result drawn in the view of ``kind``
         (``"erts"`` or ``"templates"``) ran: some of ``"data"`` (the
         derivative, the signal, the quantity or the mixing of methods),
-        ``"events"`` (the steps, or the types or the recordings left out)
-        and ``"form"`` (its run form, or a field of it that does not
-        read); [] when nothing did, or when the view shows no result with
-        a recipe."""
+        ``"events"`` (the steps, or the types or the recordings left out),
+        ``"form"`` (its run form, or a field of it that does not read)
+        and, for the templates, ``"columns"`` (the columns of the
+        recordings that its pooling names); [] when nothing did, or when
+        the view shows no result with a recipe."""
         drawn = self._drawn.get(kind)
         if drawn is None:
             return []
@@ -1932,6 +1956,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             now = None
         if now != recipe:
             changes.append("form")
+        if kind == "templates" and pooling_columns(recipe.pooling, self.columns) != recipe.columns:
+            changes.append("columns")
         return changes
 
     def update_stale(self) -> None:

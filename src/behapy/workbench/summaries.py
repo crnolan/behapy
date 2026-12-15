@@ -54,8 +54,12 @@ __all__ = [
     "event_counts",
     "only_recordings",
     "relative_onsets",
+    "LevelMeans",
     "TemplatePanel",
     "group_template_tables",
+    "level_facets",
+    "level_means",
+    "level_order",
     "template_curves",
     "template_fit",
     "template_panels",
@@ -301,11 +305,14 @@ class TemplatePanel:
         parents: For each row of ``curves``, the position of the row of
             the group it belongs to in the curves of the panel before;
             None in the first panel, whose templates belong to the top.
+        names: The names of the levels of the rows of ``curves``: the
+            recording levels in the panel of the recordings.
     """
 
     title: str
     curves: pd.DataFrame
     parents: list | None
+    names: tuple = ()
 
 
 def _key(value) -> tuple:
@@ -362,7 +369,7 @@ def template_panels(tables: dict, event_type: str) -> list:
             group_of = dict(zip(own, above))
             position = {_key(key): i for i, key in enumerate(before[1].index)}
             parents = [position.get(group_of.get(_key(key))) for key in curves.index]
-        panels.append(TemplatePanel(title=title, curves=curves, parents=parents))
+        panels.append(TemplatePanel(title=title, curves=curves, parents=parents, names=tuple(names)))
         before = (names, curves)
     return panels
 
@@ -400,8 +407,10 @@ def template_fit(
     place it: at the sample nearest the onset of its event, within half a
     sample (an event without one is left out), with its offsets rounded
     to samples; the templates of the recording are those whose levels
-    other than ``event_id`` and ``offset`` equal its own. Where the
-    templates of events overlap, they add.
+    other than ``event_id`` and ``offset`` equal its own: its names, and
+    the values of the columns of the recordings (``behapy.columns``) that
+    the constants of the recordings have as levels. Where the templates
+    of events overlap, they add.
 
     Without ``scales`` it is the fit of the templates: the constant of the
     recording (``intercepts``; 0 when it is NaN or not given) plus the
@@ -437,14 +446,25 @@ def template_fit(
     nothing = pd.Series(np.nan, index=trace.index, name="fit")
     if len(trace) == 0:
         return nothing
+    if isinstance(intercepts, pd.DataFrame):
+        intercepts = intercepts.iloc[:, 0]
+    # the values of the recording: its names, and those of the columns of
+    # the recordings that the constants of the recordings have as levels
+    values = dict(zip(LEVELS, recording))
+    if intercepts is not None and len(intercepts) and list(intercepts.index.names) != LEVELS:
+        of_recording = _of_recording(intercepts, recording)
+        if of_recording is not None and len(of_recording) and of_recording.index.nlevels:
+            names = [n for n in of_recording.index.names if n is not None]
+            first = of_recording.index[0]
+            values.update(zip(names, first if isinstance(first, tuple) else (first,)))
     # the templates of the recording: {event type: (sample offsets, values)}
     levels = [n for n in templates.index.names if n not in ("event_id", "offset")]
     own = templates
     if levels:
+        if any(n not in values for n in levels):
+            return nothing
         try:
-            own = templates.xs(
-                tuple(recording[LEVELS.index(n)] for n in levels), level=levels, drop_level=True
-            )
+            own = templates.xs(tuple(values[n] for n in levels), level=levels, drop_level=True)
         except KeyError:
             return nothing
     placed = {}
@@ -465,9 +485,12 @@ def template_fit(
             return nothing
         constant = np.nan
         if intercepts is not None:
-            if isinstance(intercepts, pd.DataFrame):
-                intercepts = intercepts.iloc[:, 0]
-            constant = intercepts.get(recording, np.nan)
+            if list(intercepts.index.names) == LEVELS:
+                constant = intercepts.get(recording, np.nan)
+            else:
+                # with the columns of the recordings as levels as well
+                of_recording = _of_recording(intercepts, recording)
+                constant = np.nan if of_recording is None or not len(of_recording) else of_recording.iloc[0]
         weights = np.ones(len(rows))
         constants = np.full(len(rows), float(constant) if np.isfinite(constant) else 0.0)
     # the samples of the trace on their grid, and the sample of each event
@@ -718,3 +741,133 @@ def ert_unit_means(erts: pd.DataFrame, event_type: str, fs: float, unit=None, or
     means = means.sort_index(axis=0).sort_index(axis=1)
     means.columns = _seconds(means.columns, fs)
     return means
+
+
+def _values(panel: TemplatePanel, name: str) -> list:
+    """The value of the level ``name`` of each row of a panel."""
+    if name not in panel.names:
+        raise KeyError(f"The level {name!r} is not one of the panel, which are {list(panel.names)}")
+    position = list(panel.names).index(name)
+    return [_key(key)[position] for key in panel.curves.index]
+
+
+def level_facets(panel: TemplatePanel, rows: str | None = None, columns: str | None = None) -> dict:
+    """The rows of a panel in a grid of small plots, by two of its levels.
+
+    Args:
+        panel: A panel of ``template_panels``.
+        rows: The level whose values are the rows of the grid, or None
+            for one row.
+        columns: The level whose values are its columns, or None for one
+            column.
+
+    Returns:
+        ``{(row value, column value): [positions of rows of
+        panel.curves]}``, with None for the value of a level not given,
+        in the sorted order of the values, rows first; a cell without a
+        curve is left out.
+
+    Raises:
+        KeyError: If ``rows`` or ``columns`` is not a level of the panel.
+    """
+    n = len(panel.curves)
+    row_of = _values(panel, rows) if rows is not None else [None] * n
+    column_of = _values(panel, columns) if columns is not None else [None] * n
+    cells: dict = {}
+    for position, cell in enumerate(zip(row_of, column_of)):
+        cells.setdefault(cell, []).append(position)
+
+    def order(cell):
+        return tuple((value is None, str(value)) for value in cell)
+
+    return {cell: cells[cell] for cell in sorted(cells, key=order)}
+
+
+@dataclass(frozen=True)
+class LevelMeans:
+    """The templates of a panel averaged over one of its levels.
+
+    Attributes:
+        names: The levels that are left, which index the rows.
+        mean: One row per value of those levels (one row named
+            ``"all"`` when none is left), one column per offset in
+            seconds: the mean of the templates.
+        sem: The standard error of the mean across the templates, NaN
+            where fewer than two have a value.
+        n: The number of templates with a value at each offset.
+    """
+
+    names: tuple
+    mean: pd.DataFrame
+    sem: pd.DataFrame
+    n: pd.DataFrame
+
+
+def level_means(panel: TemplatePanel, over: str) -> LevelMeans:
+    """The mean of the templates of a panel over one of its levels.
+
+    Each template counts once. The mean is over the templates that
+    share the values of the other levels, such as the mean over subjects
+    of each task.
+
+    Args:
+        panel: A panel of ``template_panels``.
+        over: The level averaged over.
+
+    Raises:
+        KeyError: If ``over`` is not a level of the panel.
+    """
+    _values(panel, over)
+    names = tuple(name for name in panel.names if name != over)
+    curves = panel.curves
+    if names:
+        positions = [list(panel.names).index(name) for name in names]
+        keys = [tuple(_key(key)[i] for i in positions) for key in curves.index]
+        index = pd.MultiIndex.from_tuples(keys, names=list(names))
+        if len(names) == 1:
+            index = index.get_level_values(0)
+    else:
+        index = pd.Index(["all"] * len(curves))
+    values = curves.set_axis(index)
+    grouped = values.groupby(level=0 if len(names) <= 1 else list(names), sort=True)
+    n = grouped.count()
+    mean = grouped.mean()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sem = (grouped.std(ddof=1) / np.sqrt(n)).where(n > 1)
+    return LevelMeans(names=names, mean=mean, sem=sem, n=n)
+
+
+def level_order(panel: TemplatePanel, by: list | tuple) -> tuple:
+    """The rows of a panel sorted by some of its levels, for a heat map.
+
+    Args:
+        panel: A panel of ``template_panels``.
+        by: The levels to sort by, the first first; the other levels of
+            the panel follow in their order.
+
+    Returns:
+        ``(order, blocks)``: the positions of the rows of
+        ``panel.curves`` in the sorted order, and the blocks of rows that
+        share the value of the first level of ``by``, each ``(start,
+        stop, value)`` in the sorted order; no blocks without ``by``.
+
+    Raises:
+        KeyError: If a level of ``by`` is not a level of the panel.
+    """
+    by = list(by)
+    for name in by:
+        _values(panel, name)
+    names = by + [name for name in panel.names if name not in by]
+    columns = [_values(panel, name) for name in names]
+    order = sorted(
+        range(len(panel.curves)), key=lambda i: tuple(str(column[i]) for column in columns)
+    )
+    blocks = []
+    if by:
+        first = _values(panel, by[0])
+        start = 0
+        for k in range(1, len(order) + 1):
+            if k == len(order) or first[order[k]] != first[order[start]]:
+                blocks.append((start, k, first[order[start]]))
+                start = k
+    return order, blocks

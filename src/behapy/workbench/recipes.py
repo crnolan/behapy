@@ -52,6 +52,7 @@ import numpy as np
 import pandas as pd
 
 from behapy import __version__
+from behapy.columns import Column, add_columns
 from behapy.containers import Derivative
 from behapy.dataset import RecordingId
 from behapy.events import (
@@ -97,6 +98,7 @@ __all__ = [
     "basis_spec",
     "default_basis",
     "fixed_durations",
+    "pooling_columns",
     "recipe_from_dict",
     "recipe_to_dict",
     "widened",
@@ -173,6 +175,8 @@ def _literal(value) -> str:
     if isinstance(value, (Group, Shrink)):
         arguments = ", ".join(f"{f.name}={_literal(getattr(value, f.name))}" for f in fields(value))
         return f"{type(value).__name__}({arguments})"
+    if isinstance(value, Column):
+        return f"Column({_literal(value.name)}, {_literal(value.by)}, {_literal(value.values)})"
     raise TypeError(f"A recipe cannot hold {value!r}.")
 
 
@@ -1326,6 +1330,12 @@ class TemplateRecipe(_Script):
             ``Derivative.z``.
         mixed_methods: As in ``Derivative.dff``.
         events: The events recipe.
+        columns: Columns of the recordings (``behapy.columns.Column``),
+            added to the data and the events as recording levels before
+            the fit (``add_columns``), so that ``pooling`` can name them,
+            such as ``Shrink("subject", groups="region")``; the tables of
+            the fit then have them as levels too. A recording without a
+            value of a column is an error that names it.
     """
 
     signal: str
@@ -1340,9 +1350,18 @@ class TemplateRecipe(_Script):
     quantity: str = "dff"
     mixed_methods: str = "raise"
     events: EventsRecipe = field(default_factory=EventsRecipe)
+    columns: tuple = ()
 
     def __post_init__(self):
         _check_data(self.quantity, self.mixed_methods)
+        columns = (self.columns,) if isinstance(self.columns, Column) else tuple(self.columns)
+        for column in columns:
+            if not isinstance(column, Column):
+                raise TypeError(f"columns must be Column of behapy.columns, not {column!r}.")
+        names = [column.name for column in columns]
+        if len(set(names)) < len(names):
+            raise ValueError(f"Two columns have the same name: {names}.")
+        _set(self, columns=columns)
         if not (isinstance(self.pooling, (Group, Shrink)) or self.pooling in ("all", "recording")):
             raise ValueError(
                 f"pooling must be 'all', 'recording', a Group or a Shrink, not {self.pooling!r}."
@@ -1417,6 +1436,9 @@ class TemplateRecipe(_Script):
         data = self.events.cut(_data(derivative, self.signal, self.quantity, self.mixed_methods))
         fs = derivative.fs(self.signal)
         events = self.events.run(derivative)
+        if self.columns:
+            data = add_columns(data, self.columns)
+            events = add_columns(events, self.columns)
         return two_level_fit(
             data,
             events,
@@ -1455,6 +1477,8 @@ class TemplateRecipe(_Script):
         specs = self.basis.values() if isinstance(self.basis, dict) else [self.basis]
         names.update(BASES[spec[0]].__name__ for spec in specs if spec is not None)
         imports = {"behapy.templates": names}
+        if self.columns:
+            imports["behapy.columns"] = {"Column", "add_columns"}
         for module, more in self.events._imports().items():
             imports.setdefault(module, set()).update(more)
         return imports
@@ -1466,6 +1490,17 @@ class TemplateRecipe(_Script):
             *_data_lines(self.signal, self.quantity, self.mixed_methods, self.events),
             "",
         ]
+        if self.columns:
+            lines += [
+                "# the columns of the recordings, added to the data and the events as",
+                "# recording levels",
+                "COLUMNS = [",
+                *(f"    {_literal(column)}," for column in self.columns),
+                "]",
+                "data = add_columns(data, COLUMNS)",
+                "events = add_columns(events, COLUMNS)",
+                "",
+            ]
         basis = "None"
         if isinstance(self.basis, dict):
             lines += [
@@ -1532,19 +1567,54 @@ class TemplateRecipe(_Script):
         ]
 
 
+def pooling_columns(pooling, columns) -> tuple:
+    """The columns of the recordings that a pooling names.
+
+    Args:
+        pooling: A pooling of ``TemplateRecipe``: ``"all"``,
+            ``"recording"``, a ``Group`` or a ``Shrink``.
+        columns: The ``Column`` of a project.
+
+    Returns:
+        Those of ``columns`` whose names are among the levels of a
+        ``Group``, or the pooling levels or the groups of a ``Shrink``,
+        in the order of ``columns``: what ``TemplateRecipe.columns`` needs
+        for the pooling.
+    """
+    def flat(value):
+        # a name, or nested tuples of names
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        return [name for part in value for name in flat(part)]
+
+    names = set()
+    if isinstance(pooling, (Group, Shrink)):
+        names.update(flat(pooling.levels))
+    if isinstance(pooling, Shrink):
+        names.update(flat(pooling.groups))
+    return tuple(column for column in columns if column.name in names)
+
+
 # ----------------------------------------------------------------------
 # A recipe as a value of JSON
 
 # The classes that a recipe holds, by name
 _TYPES = {
     cls.__name__: cls
-    for cls in (EventsRecipe, ErtRecipe, TemplateRecipe, *STEPS, Group, Shrink)
+    for cls in (EventsRecipe, ErtRecipe, TemplateRecipe, *STEPS, Group, Shrink, Column)
 }
 # The forms of a JSON object that stand for what JSON does not hold
 _TAGS = ({"type", "args"}, {"list"}, {"float"}, {"dict"})
 
 
 def _encode(value):
+    if isinstance(value, Column):
+        # its values as rows of the values of by and the value, as a dict
+        # of JSON holds string keys only
+        rows = [[*(key if isinstance(key, tuple) else (key,)), v] for key, v in value.values.items()]
+        return {"type": "Column", "args": {"name": value.name, "by": list(value.by), "values": rows}}
     if isinstance(value, tuple(_TYPES.values())):
         args = {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
         return {"type": type(value).__name__, "args": args}
@@ -1576,6 +1646,11 @@ def _decode(value):
         if cls is None or not isinstance(value["args"], dict):
             raise ValueError(f"Not a part of a recipe: {value!r}.")
         args = {k: _decode(v) for k, v in value["args"].items()}
+        if cls is Column and isinstance(args.get("values"), tuple):
+            try:
+                args["values"] = {tuple(row[:-1]): row[-1] for row in args["values"]}
+            except (TypeError, IndexError):
+                raise ValueError(f"Not the values of a Column: {value['args']['values']!r}.") from None
         try:
             return cls(**args)
         except TypeError as e:
@@ -1593,7 +1668,9 @@ def recipe_to_dict(recipe) -> dict:
     """A recipe as a value that JSON holds, without loss.
 
     A recipe, a step, a ``Group`` or a ``Shrink`` is ``{"type": <class
-    name>, "args": {<attribute>: <value>}}``; a tuple is a JSON array,
+    name>, "args": {<attribute>: <value>}}``, and so is a ``Column``,
+    its values a list of rows of the values of its ``by`` and the value;
+    a tuple is a JSON array,
     a list is ``{"list": [...]}``, a number that is not finite is
     ``{"float": "inf"}`` (or ``"-inf"``, ``"nan"``), and a dict whose
     keys are those of one of these forms is ``{"dict": {...}}``.
