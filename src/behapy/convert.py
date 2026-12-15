@@ -321,7 +321,7 @@ _SOLVER = (
     "column, templates named 'beta' with a level event)."
 )
 _ERT = (
-    "The deprecated matrix of event-related traces is gone; extract_erts returns "
+    "The deprecated matrix of event-related transients is gone; extract_erts returns "
     "the traces as a frame."
 )
 _DS = "behapy.dataset.Dataset(root)"

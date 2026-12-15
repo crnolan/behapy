@@ -18,7 +18,8 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 __all__ = [
-    "STALE_OPACITY", "Colors", "Theme", "colors", "error_style", "is_dark", "restyle", "theme",
+    "PALETTE", "STALE_OPACITY", "Colors", "Theme", "colors", "error_style", "is_dark", "restyle",
+    "theme", "type_color", "type_colors",
 ]
 
 
@@ -77,6 +78,22 @@ def colors() -> Colors:
 
 # the opacity of a plot that is out of date
 STALE_OPACITY = 0.35
+
+# A palette that people with the common colour blindness tell apart
+# (Okabe and Ito), in the order the types are listed
+PALETTE = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00", "#000000")
+
+
+def type_color(n: int) -> str:
+    """The colour of the n-th type of a list: black is white in dark mode."""
+    color = PALETTE[n % len(PALETTE)]
+    return colors().ink if color == "#000000" else color
+
+
+def type_colors(types) -> dict:
+    """The colour of each event type: that of its place among the sorted
+    types, as the views and the trace of a recording colour them."""
+    return {name: type_color(n) for n, name in enumerate(sorted(types))}
 
 
 def error_style(warning: bool = False) -> str:

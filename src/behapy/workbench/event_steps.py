@@ -24,8 +24,9 @@ of the app shows can be made, and checked, without one.
 - ``event_rows``: the samples of the data around events, one row per
   event, for heat maps and means.
 - ``raster_layers``: what the session raster draws: the events of each
-  type after a step in rows and lanes, those that are gone in grey, the
-  rejected data and the time left out.
+  type after a step in rows and lanes, those that are gone in grey (but
+  for the types it is told to skip), the rejected data and the time left
+  out.
 """
 
 from __future__ import annotations
@@ -309,7 +310,7 @@ def in_intervals(events: pd.DataFrame, intervals: dict, window=(0.0, 0.0)) -> np
 
 ACCOUNTING_COLUMNS = (
     "events files", "recordings left out", "time left out", "picked out",
-    "after the steps", "onset in rejected data", "in the traces", "in the templates",
+    "after the steps", "onset in rejected data", "in the ERTs", "in the templates",
 )
 
 
@@ -332,7 +333,8 @@ def accounting(
         origins: The origins of the types (``type_origins``).
         rejected: The rejected intervals (``rejected_intervals``); None
             counts no event as rejected.
-        traced: The types that the traces take, or None for every type.
+        traced: The types that the event-related transients (ERTs) cut,
+            or None for every type.
         fitted: The types that the templates fit, or None for every type.
 
     Returns:
@@ -343,8 +345,8 @@ def accounting(
         files, those of the recordings left out, of the stretches of
         time left out and picked out by hand (negative), those after the
         steps, those of them whose onset is in rejected data, and those
-        that the traces and the templates take (NaN for a type they do
-        not take). The counts before the steps are those of the types of
+        that the ERTs and the templates take (NaN for a type they do not
+        take). The counts before the steps are those of the types of
         the events files only.
     """
     raw = _types(derivative.events)
@@ -378,7 +380,7 @@ def accounting(
         row["onset in rejected data"] = int(no_data.get(name, 0)) if rejected is not None else np.nan
         usable = n_after - (row["onset in rejected data"] if rejected is not None else 0)
         present = last is not None and name in after.index
-        row["in the traces"] = usable if present and (traced is None or name in traced) else np.nan
+        row["in the ERTs"] = usable if present and (traced is None or name in traced) else np.nan
         row["in the templates"] = usable if present and (fitted is None or name in fitted) else np.nan
         rows.append(row)
     for name in sorted(set(raw.index) - set(origins)):
@@ -697,7 +699,8 @@ class RasterLayers:
             long events, drawn behind the ticks.
         grey_ticks, grey_spans: The same, of the events of the events
             files that are not there after the steps (left out with their
-            recording, their type, a stretch of time or a step).
+            recording, their type, a stretch of time or a step), but for
+            those of the types skipped.
         rejected: ``(start, end, top, bottom, row)`` of the rejected data.
         cut: ``(start, end, top, bottom, row)`` of the stretches of time
             left out by the recipe and of the time outside its range.
@@ -812,7 +815,10 @@ def _in_events(events: pd.DataFrame, other: pd.DataFrame, index: pd.MultiIndex) 
     low = min(ns.min(initial=0), other_ns.min(initial=0))
     span = int(max(ns.max(initial=0), other_ns.max(initial=0)) - low) + 1
     if span * (len(index) + 2) < 2 ** 62:
-        return np.isin(rows * span + (ns - low), other_rows * span + (other_ns - low))
+        # a hash table, several times quicker than np.isin's sort for
+        # hundreds of thousands of events
+        keys = pd.Series(rows * span + (ns - low))
+        return keys.isin(other_rows * span + (other_ns - low)).to_numpy()
     return np.asarray(pd.MultiIndex.from_arrays([rows, ns]).isin(pd.MultiIndex.from_arrays([other_rows, other_ns])))
 
 
@@ -827,6 +833,7 @@ def raster_layers(
     recipe: EventsRecipe | None = None,
     left_out=(),
     long_s: float = LONG_S,
+    skip_types=(),
 ) -> RasterLayers:
     """The layers of the session raster.
 
@@ -842,12 +849,27 @@ def raster_layers(
         recipe: The events recipe, for its stretches and time range.
         left_out: The recordings left out, as tuples of their names.
         long_s: The median duration from which a type is drawn as bands.
+        skip_types: Types of the events files whose events are not drawn
+            at all, not even in grey, and that get no lane: the types the
+            recipe leaves out, say, which can hold most of the events.
+            The time axis still reaches their last event.
     """
     keys = [tuple(k) for k in keys]
     y0 = np.asarray(y0, dtype=float)
     codes = {key: i for i, key in enumerate(keys)}
     index = pd.MultiIndex.from_tuples(keys, names=LEVELS) if keys else pd.MultiIndex.from_arrays(
         [[]] * len(LEVELS), names=LEVELS)
+    end = 0.0
+    skip = set(skip_types)
+    if skip and len(raw):
+        # the end of the events skipped too, so that the time axis does
+        # not change with the types drawn
+        end = float(raw.index.get_level_values("onset").max().total_seconds())
+        level = raw.index.names.index("event_id")
+        names = raw.index.levels[level]
+        drop = np.flatnonzero(names.isin(sorted(skip)))
+        if len(drop):
+            raw = raw.iloc[np.flatnonzero(~np.isin(raw.index.codes[level], drop))]
     long_raw = _long_types(raw, long_s)
     long_shown = _long_types(shown, long_s)
     shown_types = sorted(set(shown.index.get_level_values("event_id"))) if shown is not None and len(shown) else []
@@ -865,7 +887,6 @@ def raster_layers(
     height = (1 - 2 * margin) / n
     lanes = {name: (margin + k * height + 0.12 * height, margin + (k + 1) * height - 0.12 * height)
              for k, name in enumerate(names)}
-    end = 0.0
 
     def points(frame, name):
         rows = _rows_of(frame, index)

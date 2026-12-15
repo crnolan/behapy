@@ -56,6 +56,18 @@ from behapy.workbench import (
     recipe_to_dict,
 )
 from behapy.workbench import panels, summaries
+from behapy.workbench.recipes import (
+    BASIS_FUNCTIONS,
+    FREE_OFFSETS,
+    MARGIN,
+    basis_matrix,
+    basis_peaks,
+    basis_size,
+    basis_spec,
+    default_basis,
+    fixed_durations,
+    widened,
+)
 from behapy.workbench import session as session_module
 
 SRC = Path(behapy.__file__).parent
@@ -740,6 +752,14 @@ RECIPES = {
         "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="z",
         baseline_window=(-0.5, 0.0), events=EVENTS,
     ),
+    # some types cut, with one window for them all
+    "erts_some_types": ErtRecipe("sig", (-1.0, 2.0), event_types=("pel", "REWmag"), events=EVENTS),
+    # some types cut, with a window and a baseline per type
+    "erts_some_types_per_type": ErtRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="baseline",
+        baseline_window={"REWmag": (-1.0, 0.0), "pel": (-0.5, 0.0)}, event_types=["pel"],
+        events=EVENTS,
+    ),
     "group_bspline": TemplateRecipe(
         "sig", (-1.0, 2.0), pooling=Group(("subject",)), basis=("bspline", 8),
         min_events=1, non_negative=False, events=EVENTS,
@@ -765,6 +785,18 @@ RECIPES = {
     "shrink_per_type": TemplateRecipe(
         "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)},
         pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0), events=EVENTS,
+    ),
+    # a basis per type: break_basis with a break at the onset and one a
+    # second later, B-splines, and free values for the type not named
+    "templates_bases": TemplateRecipe(
+        "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5), "NOREWmag": (0.0, 1.0)},
+        pooling="all", min_events=1, events=EVENTS,
+        basis={"REWmag": ("break", 12, {"breaks": (0.0, 1.0)}), "pel": ("bspline", 6)},
+    ),
+    "shrink_bases": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0),
+        basis={"REWmag": ("break", 10, {"first": 2.0})}, event_types=["REWmag", "pel"],
+        events=EVENTS,
     ),
     "events_kept": KEPT,
     "erts_kept": ErtRecipe("sig", (-1.0, 2.0), events=KEPT),
@@ -909,6 +941,109 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(offsets.min().to_dict(), {"NOREWmag": 0.0, "REWmag": -1.0, "pel": -0.5})
         self.assertEqual(offsets.nunique().to_dict(), {"NOREWmag": 10, "REWmag": 30, "pel": 20})
 
+    def test_a_basis_per_event_type(self):
+        from behapy.templates import break_basis, bspline_basis, two_level_fit
+
+        events = EVENTS.run(self.pre)
+        data = self.pre.dff("sig")
+        windows = {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5), "NOREWmag": (0.0, 1.0)}
+        recipe = RECIPES["templates_bases"]
+        # the breaks in seconds, put in samples at the rate of the signal
+        bases = {
+            "REWmag": break_basis(np.arange(-10, 20), 12, np.array((0.0, 1.0)) * FS),
+            "pel": bspline_basis(np.arange(-5, 15), 6),
+        }
+        for name, array in recipe.basis_array(FS).items():
+            np.testing.assert_array_equal(array, bases[name])
+        self.assertEqual(recipe.basis_of("NOREWmag"), None)
+        self.assertEqual(recipe.basis_of("pel"), ("bspline", 6))
+        fit = recipe.run(self.pre)
+        expected = two_level_fit(
+            data, events, windows, fs=FS, pooling="all", min_events=1,
+            basis={**bases, "NOREWmag": None},
+        )
+        for name, table in recipe.tables(fit).items():
+            pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+        offsets = fit.fit.templates.index.to_frame(index=False).groupby("event_id")["offset"]
+        self.assertEqual(offsets.nunique().to_dict(), {"NOREWmag": 10, "REWmag": 30, "pel": 20})
+        # one window for every type, a basis for one of them, with Shrink
+        recipe = RECIPES["shrink_bases"]
+        fit = recipe.run(self.pre)
+        expected = two_level_fit(
+            data, events, (-1.0, 2.0), fs=FS, event_types=["REWmag", "pel"],
+            pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0),
+            basis={"REWmag": break_basis(np.arange(-10, 20), 10, first=2.0)},
+        )
+        for name, table in recipe.tables(fit).items():
+            pd.testing.assert_frame_equal(table, recipe.tables(expected)[name], check_exact=True)
+        # the same basis for every type, as a pair and in a dict
+        one = TemplateRecipe("sig", windows, basis=("break", 12, {"breaks": (0.0, 1.0)}),
+                             events=EVENTS)
+        arrays = one.basis_array(FS)
+        self.assertEqual(set(arrays), set(windows))
+        np.testing.assert_array_equal(arrays["REWmag"], bases["REWmag"])
+        self.assertIn("break_basis(np.arange(*np.round(np.array(window) * fs).astype(int)), 12, "
+                      "breaks=np.array((0.0, 1.0)) * fs)", one.to_script(self.pre))
+
+    def test_the_bases_of_a_recipe(self):
+        from behapy.templates import bspline_basis
+
+        # made canonical: keywords at their defaults left out, the breaks
+        # as a tuple of seconds, None left out of a dict
+        self.assertEqual(basis_spec(None), None)
+        self.assertEqual(basis_spec(["bspline", 8.0, {"degree": 3}]), ("bspline", 8))
+        self.assertEqual(basis_spec(("break", 32, {"breaks": [0]})), ("break", 32))
+        self.assertEqual(basis_spec(("break", 32, {"breaks": 120, "ratio": 2})),
+                         ("break", 32, {"breaks": (120.0,), "ratio": 2.0}))
+        recipe = TemplateRecipe("sig", (-1.0, 2.0), basis={"a": ("break", 16, {}), "b": None})
+        self.assertEqual(recipe.basis, {"a": ("break", 16)})
+        self.assertEqual(TemplateRecipe("sig", (-1.0, 2.0), basis={"b": None}).basis, None)
+        self.assertEqual(recipe_from_dict(recipe_to_dict(recipe)), recipe)
+        for bad in (("splines", 4), ("break", 0), ("bspline", 2.5), "bspline", ("break",),
+                    ("break", 8, {"knots": 3}), ("bspline", 8, {"degree": 2.5}), ("break", 8, [1.0])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TemplateRecipe("sig", (-1.0, 2.0), basis=bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                TemplateRecipe("sig", (-1.0, 2.0), basis={"a": bad})
+        with self.assertRaisesRegex(ValueError, r"types without a window: \['b'\]"):
+            TemplateRecipe("sig", {"a": (-1.0, 2.0)}, basis={"b": ("bspline", 4)})
+        # what a basis gives a window: the array, the number of values and
+        # where its functions are largest
+        offsets = np.arange(-10, 20)
+        np.testing.assert_array_equal(basis_matrix(("bspline", 6), (-1.0, 2.0), FS),
+                                      bspline_basis(offsets, 6))
+        self.assertIsNone(basis_matrix(None, (-1.0, 2.0), FS))
+        self.assertEqual(basis_size(None, (-1.0, 2.0), FS), 30)
+        self.assertEqual(basis_size(("break", 12), (-1.0, 2.0), FS), 12)
+        self.assertIsNone(basis_peaks(None, (-1.0, 2.0), FS))
+        peaks = basis_peaks(("break", 12, {"breaks": (0.0, 1.0)}), (-1.0, 2.0), FS)
+        self.assertEqual(len(peaks), 12)
+        self.assertEqual((peaks[0], peaks[-1]), (-1.0, 1.9))
+        # dense just after the breaks
+        self.assertGreater(np.sum((peaks >= 0.0) & (peaks < 0.5)), np.sum((peaks >= -1.0) & (peaks < -0.5)))
+        # the guidance: free values for a short window, break_basis on a
+        # long one, with a break at the end of events of a fixed duration
+        fs = 15.9
+        self.assertIsNone(default_basis((-1.0, 2.0), fs))
+        self.assertIsNone(default_basis((0.0, FREE_OFFSETS / fs), fs))
+        self.assertEqual(default_basis((-4.0, 132.0), fs), ("break", BASIS_FUNCTIONS))
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 120.0),
+                         ("break", BASIS_FUNCTIONS, {"breaks": (0.0, 120.0)}))
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 140.0), ("break", BASIS_FUNCTIONS))
+        # an end close to the onset, where the knots are dense already
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 0.5), ("break", BASIS_FUNCTIONS))
+        self.assertEqual(default_basis((-4.0, 132.0), fs, 16 / fs),
+                         ("break", BASIS_FUNCTIONS, {"breaks": (0.0, 16 / fs)}))
+        # the duration of the types whose events all last as long
+        events = _simulated_events()
+        ids = events.index.get_level_values("event_id")
+        events = events.assign(duration=np.where(ids == "press", 0.5, 0.0))
+        self.assertEqual(fixed_durations(events, 10.0), {"press": 0.5, "reward": None})
+        varied = events.assign(duration=np.where(ids == "press", np.linspace(0.5, 0.6, len(ids)), 0.0))
+        self.assertEqual(fixed_durations(varied, 10.0)["press"], None)
+        self.assertAlmostEqual(fixed_durations(varied, 1.0)["press"], 0.55, delta=0.06)
+        self.assertEqual(fixed_durations(events.iloc[:0], 10.0), {})
+
     def test_the_scripts_give_the_tables_to_the_last_bit(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -935,6 +1070,122 @@ class RecipeTests(unittest.TestCase):
                         self.assertGreater(len(frame), 0)
                         got = pd.read_parquet(folder / name / f"{table}.parquet")
                         pd.testing.assert_frame_equal(got, frame, check_exact=True)
+
+    def test_traces_cut_wider_and_cropped_are_those_of_the_recipe(self):
+        # a quarter of the window each side, at least 2 s, and the onset
+        self.assertEqual(widened((-1.0, 2.0)), (-3.0, 4.0))
+        self.assertEqual(widened((-4.0, 132.0)), (-38.0, 166.0))
+        self.assertEqual(widened((10.0, 20.0)), (0.0, 22.5))
+        self.assertEqual(widened((-1.0, 2.0), (0.5, 0.0)), (-2.5, 3.5))
+        for bad in (((2.0, 1.0), MARGIN), ((-1.0, 2.0), (-0.1, 2.0))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                widened(*bad)
+        # every recipe of traces: the wide cut, cropped, is the run to the
+        # last bit, with baselines, windows per type and stretches left out
+        for name, recipe in RECIPES.items():
+            if not isinstance(recipe, ErtRecipe):
+                continue
+            with self.subTest(recipe=name):
+                wide = recipe.wide()
+                self.assertEqual(wide.method, recipe.method)
+                self.assertEqual(wide.baseline_window, recipe.baseline_window)
+                if isinstance(recipe.window, dict):
+                    self.assertEqual(wide.window, {k: widened(w) for k, w in recipe.window.items()})
+                else:
+                    self.assertEqual(wide.window, widened(recipe.window))
+                traces = wide.run(self.pre)
+                narrow = recipe.run(self.pre)
+                self.assertGreater(len(traces), len(narrow))
+                pd.testing.assert_frame_equal(recipe.crop(traces), narrow, check_exact=True)
+        # a window that does not hold the onset, widened to hold it
+        recipe = ErtRecipe("sig", {"pel": (0.5, 1.5)}, events=EVENTS)
+        traces = recipe.wide((0.0, 0.0)).run(self.pre)
+        self.assertEqual(recipe.wide((0.0, 0.0)).window, {"pel": (0.0, 1.5)})
+        pd.testing.assert_frame_equal(recipe.crop(traces), recipe.run(self.pre), check_exact=True)
+        # traces without their sample at the onset cannot be cropped
+        with self.assertRaisesRegex(ValueError, "offset 0"):
+            recipe.crop(recipe.run(self.pre))
+        self.assertEqual(len(recipe.crop(traces.iloc[:0])), 0)
+
+    def test_the_event_types_that_the_traces_cut(self):
+        from behapy.events import extract_erts
+
+        events = EVENTS.run(self.pre)
+        data = self.pre.dff("sig")
+        ids = events.index.get_level_values("event_id")
+        self.assertGreater(len(set(ids) - {"REWmag", "pel"}), 0)
+        # the events of the other types are left out before the cut, and
+        # one window serves the types named, without a warning
+        recipe = RECIPES["erts_some_types"]
+        self.assertEqual(recipe.event_types, ("pel", "REWmag"))
+        self.assertEqual(recipe.window, (-1.0, 2.0))
+        with self.assertNoLogs("behapy.events", level="WARNING"):
+            erts = recipe.run(self.pre, progress=lambda *a: None)
+        pd.testing.assert_frame_equal(
+            erts,
+            extract_erts(data, events.loc[ids.isin(["REWmag", "pel"])], (-1.0, 2.0), fs=FS,
+                         progress=lambda *a: None),
+            check_exact=True,
+        )
+        self.assertEqual(set(erts.index.get_level_values("event_id")), {"REWmag", "pel"})
+        # the same traces as those types of a run of every type
+        every = RECIPES["erts"].run(self.pre, progress=lambda *a: None)
+        kept = every.index.get_level_values("event_id").isin(["REWmag", "pel"])
+        pd.testing.assert_frame_equal(erts, every.loc[kept], check_exact=True)
+        # a window per type: the windows and baselines of the types not
+        # named are dropped, and none is missed
+        recipe = ErtRecipe(
+            "sig", {"REWmag": (-1.0, 2.0), "pel": (-0.5, 1.5)}, method="baseline",
+            baseline_window={"REWmag": (-1.0, 0.0), "pel": (-0.5, 0.0)}, event_types="pel",
+            events=EVENTS,
+        )
+        self.assertEqual(recipe, RECIPES["erts_some_types_per_type"])
+        self.assertEqual(recipe.window, {"pel": (-0.5, 1.5)})
+        self.assertEqual(recipe.baseline_window, {"pel": (-0.5, 0.0)})
+        with self.assertNoLogs("behapy.events", level="WARNING"):
+            erts = recipe.run(self.pre, progress=lambda *a: None)
+        self.assertEqual(set(erts.index.get_level_values("event_id")), {"pel"})
+        # without event_types, the types without a window are left out
+        # with a warning, as extract_erts does
+        with self.assertLogs("behapy.events", level="WARNING") as logs:
+            RECIPES["erts_per_type"].run(self.pre, progress=lambda *a: None)
+        self.assertTrue(any("Missing window for event NOREWmag" in m for m in logs.output))
+        # the script cuts the same types
+        script = RECIPES["erts_some_types"].to_script(self.pre)
+        self.assertIn(
+            "events = events.loc[\n"
+            "    events.index.get_level_values(\"event_id\").isin(('pel', 'REWmag'))\n]",
+            script,
+        )
+        self.assertIn("# the event types that the traces are cut around", script)
+        self.assertNotIn("the traces are cut around", RECIPES["erts"].to_script(self.pre))
+        namespace = {}
+        exec(compile(script, "<script>", "exec"), namespace)
+        pd.testing.assert_frame_equal(
+            namespace["erts"], RECIPES["erts_some_types"].run(self.pre), check_exact=True
+        )
+        # the types once each, in their order; a type without a window or
+        # a baseline, or a name that is not one, is refused
+        self.assertEqual(ErtRecipe("sig", (-1, 2), event_types=["b", "a", "b"]).event_types, ("b", "a"))
+        self.assertEqual(ErtRecipe("sig", (-1, 2), event_types=()).event_types, ())
+        with self.assertRaisesRegex(ValueError, "without a window: \\['a'\\]"):
+            ErtRecipe("sig", {"b": (-1, 2)}, event_types=["a", "b"])
+        with self.assertRaisesRegex(ValueError, "without a baseline"):
+            ErtRecipe("sig", (-1, 2), method="z", baseline_window={"b": (-1, 0)}, event_types=["a"])
+        # a baseline kept without a method is not needed
+        self.assertEqual(
+            ErtRecipe("sig", (-1, 2), baseline_window={"b": (-1, 0)}, event_types=["a"]).baseline_window,
+            {},
+        )
+        with self.assertRaises(TypeError):
+            ErtRecipe("sig", (-1, 2), event_types=[1])
+        # wide and crop keep the types
+        wide = RECIPES["erts_some_types"].wide()
+        self.assertEqual(wide.event_types, ("pel", "REWmag"))
+        pd.testing.assert_frame_equal(
+            RECIPES["erts_some_types"].crop(wide.run(self.pre)), RECIPES["erts_some_types"].run(self.pre),
+            check_exact=True,
+        )
 
     def test_a_script_without_output_writes_nothing(self):
         recipe = RECIPES["erts"]
@@ -976,7 +1227,8 @@ class RecipeTests(unittest.TestCase):
                 "type": "ErtRecipe",
                 "args": {
                     "signal": "sig", "window": [-1.0, 2.0], "method": None,
-                    "baseline_window": None, "quantity": "dff", "mixed_methods": "raise",
+                    "baseline_window": None, "event_types": None, "quantity": "dff",
+                    "mixed_methods": "raise",
                     "events": {
                         "type": "EventsRecipe",
                         "args": {
@@ -1021,13 +1273,19 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(
             recipe_from_dict({"type": "EventsRecipe", "args": {"steps": []}}), EventsRecipe()
         )
+        # a recipe of the traces saved before they named their types cuts
+        # every type
+        old = recipe_to_dict(RECIPES["erts_per_type"])
+        del old["args"]["event_types"]
+        self.assertEqual(recipe_from_dict(old), RECIPES["erts_per_type"])
+        self.assertIsNone(recipe_from_dict(old).event_types)
         with self.assertRaises(TypeError):
             recipe_to_dict(SelectTypes(["a"]))
 
     def test_a_recipe_saved_as_an_analysis(self):
         dataset = self.pre.dataset
         saved = {}
-        for name in ("events", "erts_per_type", "group_bspline"):
+        for name in ("events", "erts_per_type", "erts_some_types_per_type", "group_bspline"):
             recipe = RECIPES[name]
             result = recipe.run(self.pre)
             folder = recipe.save_analysis(self.pre, result, f"saved_{name}")
@@ -1337,9 +1595,9 @@ class EventStepsTests(unittest.TestCase):
                 self.assertEqual(row["after the steps"], (last_ids == name).sum())
                 hit = ((last_ids == name) & (on >= 50) & (on < 53)).sum()
                 self.assertEqual(row["onset in rejected data"], hit)
-                self.assertEqual(row["in the traces"], (last_ids == name).sum() - hit)
+                self.assertEqual(row["in the ERTs"], (last_ids == name).sum() - hit)
                 if name in ("REWmag", "pel"):
-                    self.assertEqual(row["in the templates"], row["in the traces"])
+                    self.assertEqual(row["in the templates"], row["in the ERTs"])
                 else:
                     self.assertTrue(np.isnan(row["in the templates"]))
         self.assertEqual(table.loc["rlp", "after the steps"], 0)
@@ -1412,6 +1670,50 @@ class EventStepsTests(unittest.TestCase):
         spans = {astuple(REC): np.array([[0.9, 1.1], [5.0, 9.9]])}
         np.testing.assert_array_equal(in_intervals(events, spans), [True, False, False, False])
         np.testing.assert_array_equal(in_intervals(events, spans, (-0.1, 0.1)), [True, False, True, False])
+
+    def test_the_raster_skips_the_types_it_is_told_to(self):
+        from behapy.workbench.event_steps import _in_events, raster_layers, step_trail, type_origins
+
+        events = self.pre.events
+        keys = sorted({tuple(k[:5]) for k in events.index})
+        y0 = np.arange(len(keys), dtype=float)
+        out = ["llp", "rlp"]
+        recipe = EventsRecipe(KEPT.steps[:1], exclude_types=out,
+                              exclude_stretches=[(astuple(REC), 100.0, 150.0, "")])
+        trail = step_trail(recipe, events)
+        origins = type_origins(trail, recipe.steps)
+        every = raster_layers(keys, y0, events, trail.last, origins, recipe=trail.base)
+        checked = raster_layers(keys, y0, events, trail.last, origins, recipe=trail.base, skip_types=out)
+
+        def grey(layers):
+            return len(layers.grey_ticks[0]) + len(layers.grey_spans[0])
+
+        # the same events in colour; in grey, those of the types skipped are
+        # gone, those that the stretch and the step took stay; no lane for
+        # the types skipped, and the same time axis
+        self.assertEqual(checked.ticks.keys(), every.ticks.keys())
+        for name in every.ticks:
+            np.testing.assert_array_equal(checked.ticks[name][0], every.ticks[name][0])
+        ids = events.index.get_level_values("event_id")
+        n_out = int(ids.isin(out).sum())
+        self.assertEqual(grey(every) - grey(checked), n_out)
+        taken = int((~ids.isin(out)).sum()) - len(trail.last)
+        self.assertGreater(taken, 0)
+        self.assertEqual(grey(checked), taken)
+        self.assertEqual(set(every.lanes), set(ids))
+        self.assertEqual(set(checked.lanes), set(ids) - set(out))
+        self.assertEqual(checked.end, every.end)
+        # every type skipped: nothing drawn, the time axis kept
+        nothing = raster_layers(keys, y0, events, trail.base.apply(events).iloc[:0], origins,
+                                skip_types=sorted(set(ids)))
+        self.assertEqual((grey(nothing), nothing.ticks, nothing.lanes), (0, {}, {}))
+        self.assertEqual(nothing.end, events.index.get_level_values("onset").max().total_seconds())
+        # whether each event is after the steps, as the index says
+        index = pd.MultiIndex.from_tuples(keys, names=LEVELS)
+        np.testing.assert_array_equal(
+            _in_events(events, trail.last, index),
+            events.index.droplevel("event_id").isin(trail.last.index.droplevel("event_id")),
+        )
 
     def test_events_picked_after_the_steps_as_those_before(self):
         from behapy.workbench.event_steps import group_picks, map_picks, step_trail, type_origins
@@ -1521,6 +1823,33 @@ class SummariesTests(unittest.TestCase):
         np.testing.assert_allclose(means.to_numpy(), by_hand.to_numpy(), rtol=0, atol=1e-15)
         with self.assertRaises(KeyError):
             summaries.ert_matrix(self.erts, "mag", FS)
+
+    def test_the_mean_trace_of_each_unit_and_some_recordings(self):
+        # each recording a unit by default, as ert_recording_means
+        pd.testing.assert_frame_equal(
+            summaries.ert_unit_means(self.erts, "pel", FS),
+            summaries.ert_recording_means(self.erts, "pel", FS),
+        )
+        # a unit of some levels, sorted by the levels named first
+        means = summaries.ert_unit_means(self.erts, "pel", FS, unit=["subject", "label"], order=["label"])
+        self.assertEqual(means.index.names, ["label", "subject"])
+        self.assertEqual(list(means.index), [("LDMS", "s2"), ("RDMS", "s1")])
+        values = self.erts["dff"]
+        of_pel = values[values.index.get_level_values("event_id") == "pel"]
+        by_hand = of_pel.groupby(level=["label", "subject", "offset"]).mean().unstack("offset")
+        np.testing.assert_array_equal(means.to_numpy(), by_hand.to_numpy())
+        with self.assertRaisesRegex(ValueError, "not levels of the unit"):
+            summaries.ert_unit_means(self.erts, "pel", FS, unit="subject", order=["session"])
+        # the rows of some recordings, by the values of their levels
+        only = summaries.only_recordings(self.erts, {"subject": ["s2"]})
+        self.assertEqual(set(only.index.get_level_values("subject")), {"s2"})
+        pd.testing.assert_frame_equal(
+            only, self.erts[self.erts.index.get_level_values("subject") == "s2"]
+        )
+        self.assertIs(summaries.only_recordings(self.erts, None), self.erts)
+        self.assertEqual(len(summaries.only_recordings(self.events, {"subject": "s3", "label": "RDMS"})), 0)
+        with self.assertRaisesRegex(ValueError, "not a level"):
+            summaries.only_recordings(self.erts, {"colour": ["red"]})
 
     def test_events_at_one_onset_are_two_rows(self):
         values = self.erts["dff"]
@@ -1641,6 +1970,162 @@ class SummariesTests(unittest.TestCase):
         self.assertEqual([p.parents for p in panels], [None, [0, 1, 1], [0, 0, 1, 2]])
         top = summaries.template_top(shrunk).loc["x"]
         np.testing.assert_array_equal(top["mean"].to_numpy(), [9.0, 10.0])
+
+
+def _events_frame(rows, levels=("subject", "session")):
+    """An events frame of ``(*levels, onset in s, event_id)`` rows, in
+    their order."""
+    index = pd.MultiIndex.from_tuples(
+        [(*row[:-2], pd.to_timedelta(row[-2], unit="s"), row[-1]) for row in rows],
+        names=[*levels, "onset", "event_id"],
+    )
+    return pd.DataFrame({"duration": 0.1}, index=index)
+
+
+def _simulated_events(seed=1, recordings=2, duration=900.0):
+    """Presses and the rewards they earn, each 0.5 to 1.5 s after its
+    press, from the simulator: one session per subject."""
+    from behapy.simulate import RandomRatio, simulate_events
+
+    rng = np.random.default_rng(seed)
+    parts = []
+    for k in range(recordings):
+        events = simulate_events(RandomRatio(5), duration, rng)
+        events["subject"] = f"s{k}"
+        parts.append(events)
+    events = pd.concat(parts)
+    events["onset"] = pd.to_timedelta(events["onset"], unit="s")
+    return events.set_index(["subject", "onset", "event_id"])[["duration"]]
+
+
+class WindowSummariesTests(unittest.TestCase):
+    """Where the events fall around each other: ``relative_onsets`` and
+    ``window_overlaps``, against loops over the events."""
+
+    # two recordings of one subject and one of another; in s1/a two y at
+    # the same onset, and an x 1 s before them
+    ROWS = [
+        ("s1", "a", 0.0, "x"),
+        ("s1", "a", 1.0, "y"),
+        ("s1", "a", 1.0, "y"),
+        ("s1", "a", 3.0, "x"),
+        ("s1", "b", 1.5, "y"),
+        ("s2", "a", 0.5, "y"),
+    ]
+
+    def test_the_other_events_of_each_event(self):
+        events = _events_frame(self.ROWS)
+        found = summaries.relative_onsets(events, (-1.0, 2.0))
+        self.assertEqual(found.index.name, "event")
+        self.assertEqual(list(found.columns), ["event_id", "other", "latency"])
+        self.assertEqual(list(found["event_id"].cat.categories), ["x", "y"])
+        # the x at 3 s is 2 s after the y: the end of the span is out;
+        # the x at 0 is 1 s before them: its start is in; each y holds
+        # the other one at the same onset, not itself; the y of s1/b,
+        # 0.5 s from those of s1/a, is of another recording
+        self.assertEqual(
+            [(int(i), e, o, l) for i, (e, o, l) in zip(found.index, found.itertuples(index=False))],
+            [(0, "x", "y", 1.0), (0, "x", "y", 1.0),
+             (1, "y", "x", -1.0), (1, "y", "y", 0.0),
+             (2, "y", "x", -1.0), (2, "y", "y", 0.0)],
+        )
+        # a span that starts after the onset holds none of the same onset
+        later = summaries.relative_onsets(events, (0.5, 2.0))
+        self.assertEqual(list(later.index), [0, 0])
+        # one recording without recording levels
+        one = _events_frame([row[2:] for row in self.ROWS[:4]], levels=())
+        pd.testing.assert_frame_equal(
+            summaries.relative_onsets(one, (-1.0, 2.0)), found, check_exact=True
+        )
+
+    def test_relative_onsets_of_simulated_sessions(self):
+        events = _simulated_events()
+        span = (-2.0, 3.0)
+        found = summaries.relative_onsets(events, span)
+        onsets = fp.index_seconds(events.index.get_level_values("onset"))
+        subjects = events.index.get_level_values("subject")
+        ids = events.index.get_level_values("event_id")
+        expected = sorted(
+            (i, ids[i], ids[j], onsets[j] - onsets[i])
+            for i in range(len(events)) for j in range(len(events))
+            if i != j and subjects[i] == subjects[j] and span[0] <= onsets[j] - onsets[i] < span[1]
+        )
+        got = sorted(
+            (int(i), e, o, l) for i, (e, o, l) in zip(found.index, found.itertuples(index=False))
+        )
+        self.assertEqual(len(got), len(expected))
+        for a, b in zip(got, expected):
+            self.assertEqual(a[:3], b[:3])
+            self.assertAlmostEqual(a[3], b[3], places=6)
+        # every reward is 0.5 to 1.5 s after the press that earned it
+        rewards = found[found["event_id"] == "reward"]
+        before = rewards[(rewards["other"] == "press") & (rewards["latency"] < 0)]
+        self.assertEqual(before.index.nunique(), (ids == "reward").sum())
+        # the spans of the rewards only: the same rows as those of every
+        # type kept for the rewards
+        for types in ("reward", ["reward"]):
+            only = summaries.relative_onsets(events, span, event_types=types)
+            pd.testing.assert_frame_equal(only, rewards, check_exact=True)
+        self.assertEqual(len(summaries.relative_onsets(events, span, event_types=["other"])), 0)
+
+    def test_the_share_of_windows_that_hold_another_type(self):
+        events = _events_frame(self.ROWS)
+        shares = summaries.window_overlaps(events, {"x": (0.0, 1.0), "y": (0.0, 2.0), "z": (0.0, 1.0)})
+        self.assertEqual(shares.index.names, ["event_id", "other"])
+        self.assertEqual(list(shares.columns), ["n", "share", "per_window"])
+        # the y 1 s after the x at 0 is at the end of its window: out; the
+        # two y at the same onset hold each other, the two others nothing;
+        # a type without events has no share
+        self.assertEqual(
+            [(e, o, int(n)) for (e, o), n in shares["n"].items()],
+            [("x", "x", 2), ("x", "y", 2), ("y", "x", 4), ("y", "y", 4), ("z", "x", 0), ("z", "y", 0)],
+        )
+        np.testing.assert_array_equal(shares["share"].to_numpy(), [0.0, 0.0, 0.0, 0.5, np.nan, np.nan])
+        # the two y at the same onset are one other y per window of a y,
+        # over the four y
+        np.testing.assert_array_equal(
+            shares["per_window"].to_numpy(), [0.0, 0.0, 0.0, 0.5, np.nan, np.nan]
+        )
+        # the start of a window is in it
+        shares = summaries.window_overlaps(events, {"y": (-1.0, 0.5)})
+        self.assertEqual(shares.loc[("y", "x"), "share"], 0.5)
+        # one window for every type
+        pd.testing.assert_frame_equal(
+            summaries.window_overlaps(events, (0.0, 2.0)),
+            summaries.window_overlaps(events, {"x": (0.0, 2.0), "y": (0.0, 2.0)}),
+        )
+        with self.assertRaisesRegex(ValueError, "The window of 'y' must end after it starts"):
+            summaries.window_overlaps(events, {"y": (1.0, 1.0)})
+        with self.assertRaisesRegex(ValueError, "The span must end after it starts"):
+            summaries.relative_onsets(events, (2.0, -1.0))
+        # no events
+        self.assertEqual(len(summaries.relative_onsets(events.iloc[:0])), 0)
+        self.assertEqual(len(summaries.window_overlaps(events.iloc[:0], {"y": (0.0, 1.0)})), 0)
+
+    def test_window_overlaps_of_simulated_sessions(self):
+        events = _simulated_events()
+        ids = events.index.get_level_values("event_id")
+        onsets = fp.index_seconds(events.index.get_level_values("onset"))
+        subjects = events.index.get_level_values("subject")
+        windows = {"reward": (-1.5, 0.0), "press": (-0.5, 1.0)}
+        shares = summaries.window_overlaps(events, windows)
+        for (name, other), (n, share, per_window) in shares.iterrows():
+            own = np.flatnonzero(ids == name)
+            a, b = windows[name]
+            held = [
+                sum(
+                    j != i and subjects[j] == subjects[i] and ids[j] == other
+                    and a <= onsets[j] - onsets[i] < b
+                    for j in range(len(events))
+                )
+                for i in own
+            ]
+            self.assertEqual(n, len(own))
+            self.assertAlmostEqual(share, np.mean(np.array(held) > 0), places=12)
+            self.assertAlmostEqual(per_window, np.mean(held), places=12)
+        # the press that earned it is 0.5 to 1.5 s before every reward
+        self.assertEqual(shares.loc[("reward", "press"), "share"], 1.0)
+        self.assertGreater(shares.loc[("press", "reward"), "share"], 0.0)
 
 
 class TemplateFitTests(unittest.TestCase):

@@ -50,6 +50,7 @@ import hashlib
 import json
 import logging
 import numbers
+import os
 import re
 from dataclasses import astuple, dataclass
 from pathlib import Path
@@ -1923,6 +1924,60 @@ class Dataset:
         return Derivative(
             dataset=self, name=name, recordings=recordings, events=self._events_of(found)
         )
+
+    def derivative_state(self, name: str | None = None) -> tuple:
+        """What ``derivative`` and ``load_rejections`` read for a
+        derivative, as it is on disk now, by the size and the time of
+        change of each file; it costs a stat of each, not a read.
+
+        It covers every file under ``derivatives/<name>/`` (the samples
+        and the JSON files of its recordings, and a recording added or
+        taken away), the events file of the run and the rejections file
+        of each recording that it holds, and the preprocess config; a
+        file that is not there counts as missing. Two equal states say
+        that ``derivative(name)`` and the rejections of its recordings
+        read at both times hold the same, unless a file was written again
+        with the same size within the resolution of the clock of the
+        file system.
+
+        Args:
+            name: The derivative; None for the default derivative.
+
+        Returns:
+            A tuple that compares equal to another state of the same
+            files only.
+        """
+        name = self._derivative_name(name)
+        folder = self.root / "derivatives" / name
+        tree = []
+        todo = [str(folder)]
+        while todo:
+            top = todo.pop()
+            try:
+                with os.scandir(top) as entries:
+                    entries = list(entries)
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        todo.append(entry.path)
+                    else:
+                        st = entry.stat()
+                        tree.append((os.path.relpath(entry.path, folder), st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+        paths = [self.config_path()]
+        for rec in self.preprocessed(name):
+            paths += [self.events_path(rec), self.rejections_path(rec)]
+        files = []
+        for fn in dict.fromkeys(paths):
+            try:
+                st = fn.stat()
+                files.append((str(fn), st.st_size, st.st_mtime_ns))
+            except OSError:
+                files.append((str(fn), None, None))
+        return str(self.root.resolve()), name, tuple(sorted(tree)), tuple(files)
 
     # ------------------------------------------------------------------
     # Analyses
