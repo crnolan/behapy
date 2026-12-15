@@ -61,6 +61,11 @@ def concat_by_key(frames: dict, names) -> pd.DataFrame:
     pandas joins the levels of the frames one frame at a time, and for a
     level of times it infers a frequency on each join: seconds for the
     events of a few hundred recordings. Here the index is made once.
+    Each level of the frames is joined as pandas joins it, with
+    ``Index.append``, which gives a level the type of the frames that
+    have rows: under pandas 3 a frame without events (a level of
+    ``object``) leaves the event types ``str``, where joining them as
+    columns made them ``object``.
     """
     keys = list(frames)
     names = list(names)
@@ -70,17 +75,22 @@ def concat_by_key(frames: dict, names) -> pd.DataFrame:
     inner = list(first.index.names)
     if any(list(f.index.names) != inner for f in frames.values()) or None in inner:
         return pd.concat(frames, names=names)
-    flat = pd.concat([f.reset_index() for f in frames.values()], ignore_index=True)
-    lengths = [len(f) for f in frames.values()]
+    parts = list(frames.values())
+    flat = pd.concat([f.reset_index(drop=True) for f in parts], ignore_index=True)
+    lengths = [len(f) for f in parts]
     outer = []
     for i in range(len(names)):
         values = np.empty(len(keys), dtype=object)
         values[:] = [k[i] if isinstance(k, tuple) else k for k in keys]
         outer.append(np.repeat(values, lengths))
-    index = pd.MultiIndex.from_arrays(
-        [*outer, *(flat[n] for n in inner)], names=[*names, *inner]
-    )
-    return flat.drop(columns=inner).set_axis(index, axis=0)
+    levels = [
+        first.index.get_level_values(n).append(
+            [f.index.get_level_values(n) for f in parts[1:]]
+        )
+        for n in inner
+    ]
+    index = pd.MultiIndex.from_arrays([*outer, *levels], names=[*names, *inner])
+    return flat.set_axis(index, axis=0)
 
 
 def _checked_fs(fs) -> float:

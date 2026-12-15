@@ -16,10 +16,10 @@ preprocess again under a new derivative name.
 
 ### The command and the installation
 
-- One command, `behapy`, with seven subcommands: `desktop`, `dashboard`,
-  `view`, `preprocess`, `tdt2bids`, `medpc2csv` and `convert`. The console
-  scripts `ppd`, `ppv`, `preprocess`, `tdt2bids` and `medpc2csv` are
-  gone.
+- One command, `behapy`, with eight subcommands: `desktop`, `dashboard`,
+  `view`, `preprocess`, `import`, `tdt2bids`, `medpc2csv` and `convert`.
+  The console scripts `ppd`, `ppv`, `preprocess`, `tdt2bids` and
+  `medpc2csv` are gone.
 - `behapy preprocess <root> [<derivative>] [--overwrite]` and
   `behapy view <root> [<derivative>]` take the default derivative of the
   project when none is named. `preprocess` goes on after a recording that

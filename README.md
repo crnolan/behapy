@@ -17,11 +17,11 @@ them is rewritten.
 
 ## Installation
 
-behapy needs Python 3.14 or later. The pre-release is on PyPI:
+behapy needs Python 3.14 or later. It is on PyPI:
 
 ```bash
-pip install --pre "behapy[desktop]"     # with the desktop app
-pip install --pre "behapy[dashboard]"   # with the dashboard and the viewer
+pip install "behapy[desktop]"     # with the desktop app
+pip install "behapy[dashboard]"   # with the dashboard and the viewer
 ```
 
 From the folder of the repository:
