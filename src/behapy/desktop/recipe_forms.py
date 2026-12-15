@@ -12,7 +12,10 @@ with the recipe's own message. The text forms:
   ``"RDMS: rlp=ipsilp, llp=contralp"``;
 - the levels of a ``Group`` or ``Shrink``: empty for the default (the
   recording site), ``"()"`` for no level, ``"subject, label"`` for one
-  grouping, ``"subject, label; cohort"`` for nested groups (Shrink);
+  grouping, ``"subject, label; cohort"`` for nested pooling levels
+  (Shrink);
+- the groups of a ``Shrink``: ``"subject, label, task"``, empty for all
+  recordings in one group;
 - the penalty of a ``Shrink``: ``"cv"``, or numbers in events, one per
   edge of the tree, each a number or a list per event type:
   ``"30, inf"``, ``"[30, 60], inf"``.
@@ -108,7 +111,7 @@ _POOLINGS = {
     "recording": "One template per recording",
     "all": "One template for all recordings",
     "group": "One template per group (Group)",
-    "shrink": "Per recording, shrunk towards its group and all (Shrink)",
+    "shrink": "Per recording, shrunk towards its groups (Shrink)",
 }
 # what the run of the ERTs asks for while no type is checked: its button
 # says it, and the form refuses with it
@@ -2511,7 +2514,13 @@ class TemplateForm(QtWidgets.QWidget):
             self.pooling.addItem(text, key)
         self.levels = _line(
             "The recording levels of a group: empty for the recording site, '()' for "
-            "none, 'subject, label'; for Shrink, nested groups as 'subject; cohort'"
+            "none, 'subject, label'; for Shrink, the pooling levels between a recording "
+            "and its group, nested as 'subject; cohort', each within the groups"
+        )
+        self.groups = _line(
+            "The recording levels whose values each get a template of their own, never "
+            "pooled with each other: 'subject, label, task'; empty for all recordings "
+            "in one group"
         )
         self.penalty = _line(
             "'cv' to choose the penalties by cross-validation, or penalties in events "
@@ -2546,6 +2555,7 @@ class TemplateForm(QtWidgets.QWidget):
         layout.addRow(QtWidgets.QLabel("<b>Windows (s) and bases</b>"))
         layout.addRow(self.event_types)
         layout.addRow("Pooling", self.pooling)
+        layout.addRow("Groups", self.groups)
         layout.addRow("Group levels", self.levels)
         layout.addRow("Penalty", self.penalty)
         layout.addRow("Block (s)", self.block_s)
@@ -2577,7 +2587,12 @@ class TemplateForm(QtWidgets.QWidget):
     def _enable(self, *_) -> None:
         pooling = self.pooling.currentData()
         self.levels.setEnabled(pooling in ("group", "shrink"))
-        for field in (self.penalty, self.block_s, self.folds):
+        # the levels of a Group are its groups; those of a Shrink pool
+        # within its groups
+        label = self.layout().labelForField(self.levels)
+        if label is not None:
+            label.setText("Pooling levels" if pooling == "shrink" else "Group levels")
+        for field in (self.groups, self.penalty, self.block_s, self.folds):
             field.setEnabled(pooling == "shrink")
         self.non_negative.setEnabled(self.per_event.isChecked())
 
@@ -2591,6 +2606,7 @@ class TemplateForm(QtWidgets.QWidget):
                 parse_penalty(self.penalty.text()),
                 self.block_s.value(),
                 self.folds.value(),
+                groups=parse_names(self.groups.text()),
             )
         return pooling
 
@@ -2616,6 +2632,7 @@ class TemplateForm(QtWidgets.QWidget):
             self.penalty.setText(penalty_text(pooling.penalty))
             self.block_s.setValue(pooling.block_s)
             self.folds.setValue(pooling.folds)
+            self.groups.setText(names_text(pooling.groups))
         else:
             key = pooling
         if isinstance(pooling, (Group, Shrink)):

@@ -10,8 +10,8 @@ scale on the template of its type, zero or above unless
 The argument ``pooling`` of ``build_templates`` says which recordings
 share a template: all of them (``"all"``), those of a group (``Group``),
 each recording on its own (``"recording"``), or each recording on its
-own with its template shrunk towards that of its group and of all
-recordings (``Shrink``).
+own with its template shrunk through its pooling levels towards that of
+its group, or of all recordings (``Shrink``).
 
 Data are indexed by the recording levels (for example subject, session,
 task, run, label) and then by ``time`` as Timedelta. Events are an
@@ -97,32 +97,56 @@ class Group:
 class Shrink:
     """Partial pooling: one template per event type and recording, shrunk.
 
-    The templates of a recording are pulled towards those of its group,
-    and those of a group towards those of all recordings, by a penalty
-    on the squared difference. A penalty is in units of events: a
-    penalty of 60 weighs the template of the group like 60 events of the
-    recording. 0 leaves the recording free, as ``"recording"`` does, and
-    infinity ties it to its group. With a basis (the argument ``basis``
-    of ``build_templates``) the penalty is still in units of events:
-    each basis is made orthonormal, so that the penalty weighs the
-    squared difference of the templates over their samples, as without
-    a basis.
+    The recordings form a tree. At its top are the groups (``groups``):
+    each has a template of its own, and nothing is pooled from one group
+    to another. Without groups, all recordings are one group, whose
+    template is that of all recordings. Between the recording and its
+    group are the pooling levels (``levels``), for example the recording
+    site: the template of a recording is pulled towards that of its node
+    of the first pooling level, that one towards its node of the next,
+    and the last towards that of its group, by a penalty on the squared
+    difference. A penalty is in units of events: a penalty of 60 weighs
+    the template of the node above like 60 events of the recording. 0
+    leaves the node below free, as ``"recording"`` does at the first
+    edge, and infinity ties it to the node above. With a basis (the
+    argument ``basis`` of ``build_templates``) the penalty is still in
+    units of events: each basis is made orthonormal, so that the penalty
+    weighs the squared difference of the templates over their samples,
+    as without a basis.
+
+    For example, with recordings of two brain regions, whose responses
+    have no reason to be alike, ``Shrink("subject", groups="region")``
+    shrinks each recording towards its subject's template in its region,
+    and that towards the template of the region, and never pools one
+    region with the other. ``Shrink((), groups=("subject", "label",
+    "task"))`` shrinks the sessions of each subject, fibre and task
+    towards their template, and pools nothing across subjects or tasks.
+    A group that is not a recording level, such as a region that the
+    label or the subject decides, is added as a level first
+    (``behapy.columns``).
 
     Attributes:
-        levels: The grouping of the recordings: as in ``Group``, or a
-            list of tuples of names for nested groups from the recording
-            upwards, for example ``[("subject", "label"),
-            ("subject",)]``, or ``()`` for no group between the
-            recording and all recordings. None is the recording site,
-            and ``()`` if neither default name is a recording level.
+        levels: The pooling levels: as the levels of ``Group``, or a
+            list of tuples of names for nested pooling levels from the
+            recording upwards, for example ``[("subject", "label"),
+            ("subject",)]``, or ``()`` for none between the recording
+            and its group. Each pooling level is taken within the
+            groups: with ``groups="region"``, the level ``"subject"``
+            is the subject within the region, ``("subject",
+            "region")``, and a level that within the groups is the
+            groups themselves is refused. None is the recording site,
+            those of ``DEFAULT_LEVELS``, ``("subject", "label")``, that
+            are recording levels; and none when there are neither or the
+            site within the groups is the groups.
         penalty: ``"cv"`` chooses one penalty per event type and edge of
             the tree by cross-validation over time blocks: the penalties
             that give the lowest mean squared error on held-out blocks,
             found by a coordinate search over a fixed grid. Otherwise
             the penalties, in events: one value per edge of the tree
             from the recording upwards, which is one more than the
-            number of grouping levels (recording to group, ..., last
-            group to all recordings). Each value is one number, or one
+            number of pooling levels (recording to the first pooling
+            level, ..., the last pooling level to the group). Each value
+            is one number, or one
             number per event type in the order of ``event_types``
             (sorted, when that is None). One number alone is used for
             every edge and every event type. With events nested in
@@ -141,12 +165,18 @@ class Shrink:
             every recording is in fold k modulo ``folds``, so a
             recording with fewer blocks than folds is held out in the
             first folds only.
+        groups: The names of the recording levels whose values make the
+            groups: one name, or a tuple of names, for example
+            ``"region"`` or ``("subject", "label", "task")``. ``()``,
+            the default, makes all recordings one group, the root of the
+            tree, as before groups were added.
     """
 
     levels: object = None
     penalty: object = "cv"
     block_s: float = 300.0
     folds: int = 6
+    groups: object = ()
 
 
 @dataclass
@@ -185,29 +215,31 @@ class TemplateFit:
         pooling: The pooling as it was used: ``"all"``,
             ``"recording"``, a ``Group`` whose ``levels`` is the tuple
             of names that was used, or a ``Shrink`` whose ``levels`` is
-            the list of tuples that was used, from the recording
-            upwards, with ``penalty``, ``block_s`` and ``folds`` as
-            given.
+            the list of tuples of the pooling levels that were used,
+            from the recording upwards, each with the names of the
+            groups, and whose ``groups`` is a tuple of names, with
+            ``penalty``, ``block_s`` and ``folds`` as given.
         event_types: The event types that were fitted, in the order in
             which they were given, or sorted when none were given. This
             is not always the order of the rows of ``templates``, which
             are sorted by the index.
         penalties: With ``Shrink``, the penalties that were used, in
             events: a list per edge of the tree, from the recording
-            upwards, of one penalty per event type in the order of
-            ``event_types``. None otherwise.
+            upwards to the groups, of one penalty per event type in the
+            order of ``event_types``. None otherwise.
         cv_error: With ``Shrink`` and ``penalty="cv"``, the held-out
             mean squared error of the chosen penalties, in squared units
             of the data. None otherwise.
-        group_templates: With ``Shrink``, the templates of the groups
+        group_templates: With ``Shrink``, the templates of the nodes
             of the tree, towards which those of the recordings are
-            shrunk: a list with one Series per grouping level of
+            shrunk: a list with one Series per pooling level of
             ``pooling.levels``, from the recording upwards, and then
-            the template of all recordings, the root of the tree. Each
-            is named ``template`` and indexed by the names of its level
-            (none for the root), ``event_id`` and ``offset``, and
-            sorted by its index; with ``levels=()`` the list holds the
-            root alone. None otherwise.
+            the templates of the groups; without groups, the template
+            of all recordings, the root of the tree. Each is named
+            ``template`` and indexed by the names of its level (none for
+            the root), ``event_id`` and ``offset``, and sorted by its
+            index; with ``levels=()`` the list holds the groups, or the
+            root, alone. None otherwise.
     """
 
     templates: pd.Series
@@ -433,6 +465,63 @@ def _grouping_levels(levels, id_names: list, kind: str) -> list:
     return tree
 
 
+def _group_levels(groups, id_names: list) -> tuple:
+    """``groups`` of a Shrink as a tuple of names of recording levels."""
+    if groups is None:
+        return ()
+    if isinstance(groups, str):
+        names = (groups,)
+    else:
+        try:
+            names = tuple(groups)
+        except TypeError:
+            names = None
+        if names is None or not all(isinstance(name, str) for name in names):
+            raise ValueError(
+                "groups must be the name of a recording level, or a tuple of "
+                f"names, not {groups!r}"
+            )
+    unknown = [name for name in names if name not in id_names]
+    if unknown:
+        raise ValueError(
+            f"groups {list(dict.fromkeys(unknown))} are not recording index "
+            f"levels of data, which are {id_names}"
+        )
+    return tuple(dict.fromkeys(names))
+
+
+def _shrink_tree(shrink, id_names: list) -> tuple:
+    """The pooling levels and the groups of a Shrink.
+
+    Returns ``(levels, groups)``: ``levels`` the list of the pooling
+    levels from the recording upwards, each a tuple of names with the
+    names of the groups added, and ``groups`` the tuple of names of the
+    groups, ``()`` for all recordings in one group.
+    """
+    groups = _group_levels(shrink.groups, id_names)
+    levels = _grouping_levels(shrink.levels, id_names, "shrink")
+    within = [level + tuple(n for n in groups if n not in level) for level in levels]
+    if shrink.levels is None:
+        # the recording site, unless within the groups it is the groups
+        return [level for level in within if set(level) != set(groups)], groups
+    if not groups:
+        # the levels as they were before groups were added
+        return within, groups
+    for level, inside in zip(levels, within):
+        if set(inside) == set(groups):
+            raise ValueError(
+                f"The pooling level {level} within the groups {groups} is the "
+                "groups themselves: leave it out of levels"
+            )
+    for below, above in zip(within, within[1:]):
+        if set(below) == set(above):
+            raise ValueError(
+                f"The pooling levels {below} and {above} are the same level "
+                f"within the groups {groups}"
+            )
+    return within, groups
+
+
 def _penalties(penalty, n_edges: int, n_types: int) -> Optional[list]:
     """``penalty`` as one array of ``n_types`` penalties per edge.
 
@@ -540,14 +629,19 @@ def _shrunk_templates(
     over the offsets of each type's window, as without a basis.
     """
     id_names = list(data.index.names[:-1])
-    tree_levels = _grouping_levels(shrink.levels, id_names, "shrink")
+    pool_levels, groups = _shrink_tree(shrink, id_names)
+    # The levels of the tree below its root: with groups, the groups are
+    # its top level, and the edge from them to the root has the penalty
+    # 0, which pools nothing across them; the root is then not reported.
+    tree_levels = pool_levels + ([groups] if groups else [])
+    n_edges = len(pool_levels) + 1
     # The event types of template_statistics, named here so that the
     # penalties can be checked before the statistics are accumulated.
     if event_types is None:
         types = sorted(pd.unique(events["event_id"].dropna()))
     else:
         types = list(event_types)
-    penalties = _penalties(shrink.penalty, len(tree_levels) + 1, len(types))
+    penalties = _penalties(shrink.penalty, n_edges, len(types))
     if not shrink.block_s > 0:
         raise ValueError(f"block_s must be positive, got {shrink.block_s!r}")
     folds = shrink.folds
@@ -557,10 +651,11 @@ def _shrunk_templates(
             f"folds must be a whole number of at least 2, got {folds!r}"
         )
     used = Shrink(
-        levels=tree_levels,
+        levels=pool_levels,
         penalty=shrink.penalty,
         block_s=shrink.block_s,
         folds=shrink.folds,
+        groups=groups,
     )
     basis = _orthonormal_bases(basis, types)
 
@@ -578,7 +673,7 @@ def _shrunk_templates(
             event_types=list(types),
             penalties=_as_lists(penalties),
             cv_error=None,
-            group_templates=[_own_names(pd.Series(dtype=float)) for _ in range(len(tree_levels) + 1)],
+            group_templates=[_own_names(pd.Series(dtype=float)) for _ in range(n_edges)],
         )
 
     if len(data) == 0:
@@ -617,6 +712,8 @@ def _shrunk_templates(
         blocks = statistics(types)
     stats = blocks.total
     tree = _pl.tree_from_levels(stats.keys, stats.id_names, tree_levels)
+    # with groups, the edge from the groups to the root pools nothing
+    top = [np.zeros(len(types))] if groups else []
     cv_error = None
     if penalties is None:
         if blocks.n_blocks < 2:
@@ -625,12 +722,18 @@ def _shrunk_templates(
                 f"recording is longer than block_s = {shrink.block_s} s; "
                 "give a shorter block_s or the penalties"
             )
+        fixed = {(n_edges, t): 0.0 for t in range(len(types))} if groups else None
         penalties, cv_error, _ = _pl.choose_lambdas(
-            _pl.BlockCV(blocks, int(folds), types=types), tree, progress=progress
+            _pl.BlockCV(blocks, int(folds), types=types),
+            tree,
+            n_edges=len(tree) + 1,
+            fixed=fixed,
+            progress=progress,
         )
+        penalties = penalties[:n_edges]
     Ap, bp, _, a, n, sy = _pl.profile_intercept(stats.A, stats.b, stats.yy)
     col_type = stats.col_type
-    solution = _pl.solve_hierarchy(Ap, bp, tree, penalties, col_type)
+    solution = _pl.solve_hierarchy(Ap, bp, tree, penalties + top, col_type)
     beta = solution.beta
     bases = stats.type_bases()
 
@@ -666,7 +769,8 @@ def _shrunk_templates(
     # and the event types in the order of ``types``; the result is
     # sorted by its index, as that of the other values of pooling is.
     templates = templates.sort_index()
-    # the templates of the groups of each level, and of the root
+    # the templates of the nodes of each pooling level and of the groups,
+    # or of the root without groups
     group_templates = []
     level_keys = _pl.level_keys(stats.keys, stats.id_names, tree_levels)
     for names, keys, nodes in zip(tree_levels, level_keys, solution.nodes):
@@ -677,10 +781,11 @@ def _shrunk_templates(
                 ).sort_index()
             )
         )
-    root = _pl.templates_series(
-        values(solution.nodes[-1]), [(0,)], ["all"], types, offsets_s, **columns
-    )
-    group_templates.append(_own_names(root.droplevel("all").sort_index()))
+    if not groups:
+        root = _pl.templates_series(
+            values(solution.nodes[-1]), [(0,)], ["all"], types, offsets_s, **columns
+        )
+        group_templates.append(_own_names(root.droplevel("all").sort_index()))
     n_events, n_unmatched = _counts(stats)
     return TemplateFit(
         templates=_own_names(templates),
@@ -754,9 +859,10 @@ def build_templates(
             ``"all"``: one template per event type, fitted to all
             recordings together. ``Group(levels)``: one per event type
             and group. ``"recording"``: one per event type and
-            recording. ``Shrink(levels, penalty, block_s, folds)``: one
-            per event type and recording, shrunk towards the template of
-            its group and that towards the template of all recordings.
+            recording. ``Shrink(levels, penalty, block_s, folds,
+            groups)``: one per event type and recording, shrunk through
+            the pooling levels towards the template of its group, or of
+            all recordings when there are no groups.
             The strings ``"group"`` and ``"shrink"`` stand for
             ``Group()`` and ``Shrink()``.
         intercept: If True, one constant per recording is fitted with
@@ -821,8 +927,10 @@ def build_templates(
             a positive number; ``pooling`` is not one of its values; a
             name in the levels is not a recording level, a ``Group`` is
             given nested levels, or its levels are None and neither
-            default name is a recording level; the grouping levels of a
-            ``Shrink`` are not nested; its ``penalty`` is neither
+            default name is a recording level; the pooling levels of a
+            ``Shrink`` are not nested, or within its groups one of them
+            is the groups or the same as the next; its ``groups`` are not
+            names of recording levels; its ``penalty`` is neither
             ``"cv"`` nor one non-negative value per edge;
             ``penalty="cv"`` has fewer than two time blocks; the
             recording levels of ``data`` and ``events`` differ; ``data``

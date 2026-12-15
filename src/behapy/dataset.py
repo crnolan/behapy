@@ -8,6 +8,7 @@ read and written through it, and every path is built here, from
 
     <root>/
       etc/preprocess.json                      the preprocess config
+      etc/columns.json                         the columns of the recordings
       etc/import/<profile>.json                an import profile
       etc/import/<profile>-<time>.csv          the plan of an import
       rawdata/sub-<subject>/ses-<session>/
@@ -61,6 +62,7 @@ import pandas as pd
 from intervaltree import IntervalTree
 
 from . import __version__
+from . import columns as _columns
 from . import config as _config
 from .containers import Analysis, Derivative, OldFormatError, Preprocessed, Raw, concat_by_key
 from .fp.io import downsample
@@ -439,6 +441,10 @@ class Dataset:
         """Path of the preprocess config, ``etc/preprocess.json``."""
         return _config.preprocess_config_path(self.root)
 
+    def columns_path(self) -> Path:
+        """Path of the columns of the recordings, ``etc/columns.json``."""
+        return self.root / "etc" / "columns.json"
+
     def session_path(self, rec: RecordingId, name: str | None = None) -> Path:
         """Folder of the session of a recording.
 
@@ -588,6 +594,54 @@ class Dataset:
         with open(fn, "w", newline="\n") as file:
             json.dump(stored, file, indent=4)
         logger.debug(f"Saved preprocess config to {fn}")
+
+    # ------------------------------------------------------------------
+    # Columns
+
+    def load_columns(self) -> list:
+        """The columns of the recordings of the project.
+
+        A column gives every recording a value that some of its levels
+        decide, such as the region of its label (``behapy.columns``).
+
+        Returns:
+            The ``behapy.columns.Column`` that ``etc/columns.json``
+            holds, in its order; an empty list for a project without
+            the file.
+
+        Raises:
+            ValueError: If the file is not JSON, or not columns
+                (``behapy.columns.columns_from_json``); the message
+                names the file.
+        """
+        fn = self.columns_path()
+        try:
+            with open(fn, "r", encoding="utf-8") as file:
+                stored = json.load(file)
+        except FileNotFoundError:
+            return []
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{fn} is not the columns of a project: not JSON ({e}).") from None
+        try:
+            return _columns.columns_from_json(stored)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"{fn} is not the columns of a project: {e}") from None
+
+    def save_columns(self, columns) -> None:
+        """Write the columns of the recordings of the project.
+
+        Args:
+            columns: The ``behapy.columns.Column`` of the project, in the
+                order to keep, written as ``etc/columns.json``; none
+                writes a file without columns.
+
+        Raises:
+            TypeError: If one is not a Column.
+            ValueError: If two have the same name; the file is then left
+                as it is.
+        """
+        stored = _columns.columns_to_json(columns)
+        _write_atomic(self.columns_path(), lambda file: file.write(_json_bytes(stored)))
 
     # ------------------------------------------------------------------
     # Raw data

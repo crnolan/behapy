@@ -1764,6 +1764,45 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     )
 
 
+def test_the_groups_of_a_shrink(analysis, tmp_path):
+    # the groups of a Shrink are typed in the form and kept with the recipe;
+    # the levels of a Shrink are its pooling levels
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    groups = ("subject", "label", "task")
+    recipe = dataclasses.replace(
+        RECIPES["shrink"],
+        pooling=dataclasses.replace(RECIPES["shrink"].pooling, levels=(), penalty=30.0, groups=groups),
+    )
+    form.set_recipe(recipe)
+    assert form.groups.text() == "subject, label, task" and form.groups.isEnabled()
+    assert form.layout().labelForField(form.levels).text() == "Pooling levels"
+    assert w.recipe("templates") == recipe
+    job = _run(w, "templates")
+    assert job.state is JobState.DONE
+    expected = recipe.tables(recipe.run(pre))
+    for name, frame in expected.items():
+        pd.testing.assert_frame_equal(w.tab_results["templates"]["tables"][name], frame, check_exact=True)
+    # one table of group templates: the groups, at the top of the tree
+    assert [name for name in expected if name.startswith("group_")] == ["group_templates_0"]
+    assert list(expected["group_templates_0"].index.names) == [*groups, "event_id", "offset"]
+    # on top, the mean of the groups, which are pulled towards nothing
+    view = w.template_view
+    n = expected["group_templates_0"].index.droplevel(["event_id", "offset"]).nunique()
+    assert f"mean ± SEM of the templates of the {n} groups" in view.info.text()
+    assert "pulled towards" not in view.info.text()
+    assert [p.title for p in view.panels][0] == "subject × label × task"
+    form.groups.setText("")
+    assert w.recipe("templates").pooling.groups == ()
+    form.pooling.setCurrentIndex(form.pooling.findData("group"))
+    assert not form.groups.isEnabled()
+    assert form.layout().labelForField(form.levels).text() == "Group levels"
+
+
 def test_templates_with_a_window_per_type(analysis, tmp_path):
     pre = _preprocessed(tmp_path)
     w = analysis(tmp_path)
