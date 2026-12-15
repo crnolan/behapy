@@ -407,8 +407,10 @@ def template_fit(
     place it: at the sample nearest the onset of its event, within half a
     sample (an event without one is left out), with its offsets rounded
     to samples; the templates of the recording are those whose levels
-    other than ``event_id`` and ``offset`` equal its own. Where the
-    templates of events overlap, they add.
+    other than ``event_id`` and ``offset`` equal its own: its names, and
+    the values of the columns of the recordings (``behapy.columns``) that
+    the constants of the recordings have as levels. Where the templates
+    of events overlap, they add.
 
     Without ``scales`` it is the fit of the templates: the constant of the
     recording (``intercepts``; 0 when it is NaN or not given) plus the
@@ -444,14 +446,25 @@ def template_fit(
     nothing = pd.Series(np.nan, index=trace.index, name="fit")
     if len(trace) == 0:
         return nothing
+    if isinstance(intercepts, pd.DataFrame):
+        intercepts = intercepts.iloc[:, 0]
+    # the values of the recording: its names, and those of the columns of
+    # the recordings that the constants of the recordings have as levels
+    values = dict(zip(LEVELS, recording))
+    if intercepts is not None and len(intercepts) and list(intercepts.index.names) != LEVELS:
+        of_recording = _of_recording(intercepts, recording)
+        if of_recording is not None and len(of_recording) and of_recording.index.nlevels:
+            names = [n for n in of_recording.index.names if n is not None]
+            first = of_recording.index[0]
+            values.update(zip(names, first if isinstance(first, tuple) else (first,)))
     # the templates of the recording: {event type: (sample offsets, values)}
     levels = [n for n in templates.index.names if n not in ("event_id", "offset")]
     own = templates
     if levels:
+        if any(n not in values for n in levels):
+            return nothing
         try:
-            own = templates.xs(
-                tuple(recording[LEVELS.index(n)] for n in levels), level=levels, drop_level=True
-            )
+            own = templates.xs(tuple(values[n] for n in levels), level=levels, drop_level=True)
         except KeyError:
             return nothing
     placed = {}
@@ -472,9 +485,12 @@ def template_fit(
             return nothing
         constant = np.nan
         if intercepts is not None:
-            if isinstance(intercepts, pd.DataFrame):
-                intercepts = intercepts.iloc[:, 0]
-            constant = intercepts.get(recording, np.nan)
+            if list(intercepts.index.names) == LEVELS:
+                constant = intercepts.get(recording, np.nan)
+            else:
+                # with the columns of the recordings as levels as well
+                of_recording = _of_recording(intercepts, recording)
+                constant = np.nan if of_recording is None or not len(of_recording) else of_recording.iloc[0]
         weights = np.ones(len(rows))
         constants = np.full(len(rows), float(constant) if np.isfinite(constant) else 0.0)
     # the samples of the trace on their grid, and the sample of each event

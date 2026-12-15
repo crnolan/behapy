@@ -2557,6 +2557,11 @@ class TemplateForm(QtWidgets.QWidget):
         layout.addRow("Pooling", self.pooling)
         layout.addRow("Groups", self.groups)
         layout.addRow("Group levels", self.levels)
+        # the columns of the recordings that the levels can name
+        self.columns_note = QtWidgets.QLabel("")
+        self.columns_note.setWordWrap(True)
+        self.set_columns(())
+        layout.addRow("", self.columns_note)
         layout.addRow("Penalty", self.penalty)
         layout.addRow("Block (s)", self.block_s)
         layout.addRow("Folds", self.folds)
@@ -2584,9 +2589,22 @@ class TemplateForm(QtWidgets.QWidget):
         types with a fixed one, for the default bases."""
         self.bases.set_context(fs, durations)
 
+    def set_columns(self, columns) -> None:
+        """The columns of the recordings of the project (``Column``),
+        named under the levels: they can be named as levels."""
+        if columns:
+            named = ", ".join(f"{c.name} (by {' and '.join(c.by)})" for c in columns)
+            self.columns_note.setText(f"Columns of the recordings, to name as levels: {named}.")
+        else:
+            self.columns_note.setText(
+                "Columns of the recordings, such as a region, are added on the Recordings tab "
+                "of preprocessing (Columns of the recordings…)."
+            )
+
     def _enable(self, *_) -> None:
         pooling = self.pooling.currentData()
         self.levels.setEnabled(pooling in ("group", "shrink"))
+        self.columns_note.setVisible(pooling in ("group", "shrink"))
         # the levels of a Group are its groups; those of a Shrink pool
         # within its groups
         label = self.layout().labelForField(self.levels)

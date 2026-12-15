@@ -87,6 +87,20 @@ def test_columns_added_as_recording_levels():
     assert list(add_columns(one, REGION).index) == [("RDMS", "DMS"), ("RNAc", "NAc")]
 
 
+@pytest.mark.parametrize("dtype", [object, "string", pd.StringDtype(na_value=np.nan)])
+def test_the_levels_of_columns_are_strings_as_those_of_the_recordings(dtype):
+    # the strings of pandas 3 (or a string dtype) stay strings of that dtype,
+    # as those of the recording levels of data read from a file are
+    data = _data()
+    index = data.index
+    data.index = index.set_levels([index.levels[i].astype(dtype) for i in range(len(LEVELS))],
+                                  level=list(range(len(LEVELS))))
+    got = add_columns(data, [REGION, CONDITION])
+    for name in ("region", "condition"):
+        level = got.index.levels[got.index.names.index(name)]
+        assert level.dtype == data.index.levels[LEVELS.index("label")].dtype
+
+
 def test_a_column_of_two_levels():
     site = Column("site", ("subject", "label"), {
         ("s1", "RDMS"): "a", ("s1", "RNAc"): "b", ("s2", "LDMS"): "a",

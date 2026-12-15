@@ -33,6 +33,7 @@ from behapy.workbench import (
     JobState,
     Mode,
     ProjectSession,
+    column_table,
     preprocess_recordings,
 )
 from behapy.workbench.panels import (
@@ -44,6 +45,7 @@ from behapy.workbench.panels import (
     panel_curves,
 )
 
+from .columns_dialog import ColumnsDialog
 from .forms import ConfigForm, RecordingSettingsForm
 from .theme import STALE_OPACITY, error_style, theme
 from .trace import TraceView, channel_color
@@ -119,9 +121,11 @@ class PreprocessWindow(QtWidgets.QMainWindow):
 
     Signals:
         projectOpened(str): A project was opened; its root.
+        columnsChanged(): The columns of the recordings were saved.
     """
 
     projectOpened = QtCore.Signal(str)
+    columnsChanged = QtCore.Signal()
 
     def __init__(self, root=None, *, preview_pool: JobPool | None = None,
                  batch_pool: JobPool | None = None):
@@ -349,9 +353,20 @@ class PreprocessWindow(QtWidgets.QMainWindow):
         self.bounds_button.clicked.connect(lambda: self._edit("add_event_bounds"))
         self.clear_button = QtWidgets.QPushButton("Reset rejects")
         self.clear_button.clicked.connect(lambda: self._edit("clear_rejections"))
-        for b in (self.find_button, self.bounds_button, self.clear_button):
+        self.columns_button = QtWidgets.QPushButton("Columns of the recordings…")
+        self.columns_button.setToolTip(
+            "Values that the names of the recordings decide, such as the region of a label "
+            "or the condition of a subject, for the levels of the templates; kept in "
+            "etc/columns.json"
+        )
+        self.columns_button.clicked.connect(lambda: self.edit_columns())
+        for b in (self.find_button, self.bounds_button, self.clear_button, self.columns_button):
             buttons.addWidget(b)
         layout.addLayout(buttons)
+        self.columns_message = QtWidgets.QLabel("")
+        self.columns_message.setWordWrap(True)
+        self.columns_message.setVisible(False)
+        layout.addWidget(self.columns_message)
 
         box = QtWidgets.QGroupBox("Preprocess into the derivative")
         box_layout = QtWidgets.QVBoxLayout(box)
@@ -435,6 +450,11 @@ class PreprocessWindow(QtWidgets.QMainWindow):
             self.batch_state.setStyleSheet(error_style())
             status = self.session.status(None)
         current = self.session.recording
+        # the columns of the recordings, after what they have for
+        # preprocessing
+        columns = self.columns()
+        if columns:
+            status = status.join(column_table(status.index, columns))
         self._selecting = True
         try:
             self.status_model.set_frame(status)
@@ -445,6 +465,48 @@ class PreprocessWindow(QtWidgets.QMainWindow):
                     self.table.selectRow(row)
         finally:
             self._selecting = False
+
+    def columns(self) -> list:
+        """The columns of the recordings of the project; [] when its file
+        does not load, which is said under the table."""
+        if self.session is None:
+            return []
+        try:
+            columns = self.session.dataset.load_columns()
+        except ValueError as e:
+            self.columns_message.setText(str(e))
+            self.columns_message.setStyleSheet(error_style())
+            self.columns_message.setVisible(True)
+            return []
+        self.columns_message.setVisible(False)
+        return columns
+
+    def edit_columns(self, dialog: ColumnsDialog | None = None) -> bool:
+        """Edit the columns of the recordings in a dialog, and save them
+        in the project when it is accepted.
+
+        Args:
+            dialog: The dialog, for the tests; None makes one and shows it
+                until it is closed.
+
+        Returns:
+            Whether the columns were saved.
+        """
+        if self.session is None:
+            return False
+        if dialog is None:
+            dialog = ColumnsDialog(self.columns(), self.session.status(None).index, self)
+            if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                return False
+        columns = dialog.columns()
+        self.session.dataset.save_columns(columns)
+        logger.info(
+            f"Saved {len(columns)} columns of the recordings"
+            + (f": {', '.join(c.name for c in columns)}." if columns else ".")
+        )
+        self.refresh_status()
+        self.columnsChanged.emit()
+        return True
 
     def _derivative_changed(self) -> None:
         self.refresh_status()

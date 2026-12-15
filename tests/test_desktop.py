@@ -40,7 +40,9 @@ from behapy import fp  # noqa: E402
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId  # noqa: E402
 from behapy.desktop import main  # noqa: E402
 from behapy.desktop import analysis as analysis_module  # noqa: E402
+from behapy.columns import Column  # noqa: E402
 from behapy.desktop.analysis import AnalysisWindow  # noqa: E402
+from behapy.desktop.columns_dialog import ColumnsDialog  # noqa: E402
 from behapy.desktop.app import MainWindow  # noqa: E402
 from behapy.desktop import events_tab as events_tab_module  # noqa: E402
 from behapy.desktop.events_tab import USE_EVENT_TYPES  # noqa: E402
@@ -107,9 +109,11 @@ from test_workbench import (  # noqa: E402
     EVENTS,
     FILE_CALLS,
     FILE_MODULES,
+    HEMISPHERE,
     RECIPES,
     REC,
     REC2,
+    REGION,
     STEPS,
     _core_names_used,
     _defined,
@@ -779,6 +783,8 @@ def _use_every_type(w: AnalysisWindow) -> None:
 
 def test_the_forms_give_the_recipes_back(analysis, tmp_path):
     _preprocessed(tmp_path)
+    # the columns that the recipes name, in the project
+    Dataset(tmp_path).save_columns([REGION, HEMISPHERE])
     w = analysis(tmp_path)
     steps = [*STEPS, *RECIPES["events_in_bins"].steps, *RECIPES["events_combined"].steps[2:],
              *RECIPES["events_kept"].steps]
@@ -1801,6 +1807,114 @@ def test_the_groups_of_a_shrink(analysis, tmp_path):
     form.pooling.setCurrentIndex(form.pooling.findData("group"))
     assert not form.groups.isEnabled()
     assert form.layout().labelForField(form.levels).text() == "Group levels"
+
+
+def test_the_columns_dialog(qtbot):
+    from behapy.desktop.columns_dialog import _MISSING
+
+    recordings = pd.MultiIndex.from_tuples(
+        [astuple(REC), astuple(REC2), ("s3", "a", "t", "1", "RNAc")], names=list(RecordingId.LEVELS)
+    )
+    dialog = ColumnsDialog([REGION], recordings)
+    qtbot.addWidget(dialog)
+    assert dialog.list.count() == 1 and dialog.name.text() == "region"
+    assert [level for level, box in dialog.by.items() if box.isChecked()] == ["label"]
+    # a row per label of the recordings; RNAc has no value, and is flagged
+    table = dialog.table
+    rows = [(table.item(r, 0).text(), table.item(r, 1).text()) for r in range(table.rowCount())]
+    assert rows == [("LDMS", "DMS"), ("RDMS", "DMS"), ("RNAc", "")]
+    assert table.item(2, 1).background().color() == _MISSING
+    assert "1 of the 3 labels has no region yet" in dialog.note.text()
+    table.item(2, 1).setText("NAc")
+    assert dialog.columns() == [Column("region", "label", {"LDMS": "DMS", "RDMS": "DMS", "RNAc": "NAc"})]
+    assert "Every label has a region (3)" in dialog.note.text()
+    # a column by subject, named and pasted from a sheet, one value missing
+    dialog.add_column()
+    assert dialog.name.text() == "column" and dialog.list.currentRow() == 1
+    dialog.name.selectAll()
+    QTest.keyClicks(dialog.name, "condition")
+    assert dialog.list.item(1).text() == "condition"
+    dialog.by["label"].setChecked(False)
+    dialog.by["subject"].setChecked(True)
+    assert [table.item(r, 0).text() for r in range(table.rowCount())] == ["s1", "s2", "s3"]
+    table.setCurrentCell(0, 1)
+    dialog.paste("s1\tHH\ns2\tLL\n")
+    assert dialog.columns()[1] == Column("condition", "subject", {"s1": "HH", "s2": "LL"})
+    assert "1 of the 3 subjects has no condition yet" in dialog.note.text()
+    # by two levels: tuples of their values
+    dialog.by["label"].setChecked(True)
+    assert table.columnCount() == 3 and table.item(0, 1).text() == "RDMS"
+    table.item(0, 2).setText("x")
+    assert dialog.columns()[1] == Column("condition", ("subject", "label"), {("s1", "RDMS"): "x"})
+    # names that are refused: the dialog stays open and says why
+    for name, message in (("subject", "a level has that name"), ("region", "Two columns"), ("", "no name")):
+        dialog.name.selectAll()
+        QTest.keyClicks(dialog.name, name) if name else dialog._name_edited("")
+        dialog.accept()
+        assert message in dialog.error.text() and dialog.result() != QtWidgets.QDialog.DialogCode.Accepted
+    dialog.remove_column()
+    assert dialog.list.count() == 1
+    dialog.accept()
+    assert dialog.result() == QtWidgets.QDialog.DialogCode.Accepted
+
+
+def test_the_columns_of_the_recordings_are_saved(window, tmp_path):
+    _project(tmp_path, (REC, REC2))
+    w = window(tmp_path)
+    assert w.columns() == [] and "region" not in w.status_model.frame().columns
+    dialog = ColumnsDialog(w.columns(), w.session.status(None).index, w)
+    dialog.add_column()
+    dialog.name.selectAll()
+    QTest.keyClicks(dialog.name, "region")
+    dialog.table.setCurrentCell(0, 1)
+    dialog.paste("DMS\nDMS")
+    assert w.edit_columns(dialog)
+    assert Dataset(tmp_path).load_columns() == [Column("region", "label", {"LDMS": "DMS", "RDMS": "DMS"})]
+    # the table of the recordings has the column, its index the recordings
+    frame = w.status_model.frame()
+    assert list(frame["region"]) == ["DMS", "DMS"]
+    assert list(frame.index.names) == list(RecordingId.LEVELS)
+    # a file that does not load is said under the table
+    (Path(tmp_path) / "etc" / "columns.json").write_text("{", encoding="utf-8")
+    w.refresh_status()
+    assert w.columns_message.isVisible() and "columns.json" in w.columns_message.text()
+    assert "region" not in w.status_model.frame().columns
+
+
+def test_templates_with_a_column_of_the_recordings(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    Dataset(tmp_path).save_columns([REGION])
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    for step in STEPS:
+        w.add_step(step)
+    form = w.template_form
+    assert "region (by label)" in form.columns_note.text()
+    recipe = RECIPES["shrink_region"]
+    form.set_recipe(dataclasses.replace(recipe, columns=()))
+    # the recipe takes the columns that its pooling names from the project
+    assert w.recipe("templates") == recipe and recipe.columns == (REGION,)
+    job = _run(w, "templates")
+    assert job.state is JobState.DONE, job.error
+    expected = recipe.tables(recipe.run(pre))
+    for name, frame in expected.items():
+        pd.testing.assert_frame_equal(w.tab_results["templates"]["tables"][name], frame, check_exact=True)
+    assert list(expected["group_templates_0"].index.names) == ["region", "event_id", "offset"]
+    # the Level view opens on the groups, the regions
+    view = w.template_view
+    assert view.level_view.level.currentText() == "region: 1"
+    assert "Mean ± SEM of the 1 groups" == view.top_plot.getPlotItem().titleLabel.text
+    assert view.stale.isHidden()
+    # the column changed in the project: the templates are out of date
+    Dataset(tmp_path).save_columns([Column("region", "label", {"LDMS": "DMS", "RDMS": "VS"})])
+    w.read_columns()
+    assert "columns of the recordings" in view.stale.text() and not view.stale.isHidden()
+    # without the column, the level is not one of the recordings
+    Dataset(tmp_path).save_columns([])
+    w.read_columns()
+    assert w.recipe("templates").columns == ()
+    job = _run(w, "templates")
+    assert job.state is JobState.FAILED and "region" in job.error
 
 
 def test_templates_with_a_window_per_type(analysis, tmp_path):
@@ -3581,9 +3695,9 @@ def test_only_public_names_of_the_core_and_the_workbench():
         for name, tree in trees.items()
     }
     assert set(found) == {
-        "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
-        "events_tab.py", "icon.py", "importing.py", "raster.py", "recipe_forms.py", "saving.py",
-        "theme.py", "trace.py", "views.py",
+        "__init__.py", "__main__.py", "analysis.py", "app.py", "columns_dialog.py", "export.py",
+        "forms.py", "events_tab.py", "icon.py", "importing.py", "raster.py", "recipe_forms.py",
+        "saving.py", "theme.py", "trace.py", "views.py",
         "widgets.py", "window.py", "window_panels.py",
     }
     assert {k: v for k, v in found.items() if v} == {}

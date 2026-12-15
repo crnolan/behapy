@@ -223,7 +223,12 @@ def add_columns(frame: pd.DataFrame | pd.Series, columns, *, before: str | None 
             [column.values.get(key, "") for key in keys], dtype=object
         )
         value_codes, value_levels = pd.factorize(value_of[key_codes], sort=True)
-        new_levels.append(pd.Index(value_levels, dtype=object))
+        # strings as those of the levels that decide them: the string
+        # dtype of pandas 3, or objects
+        dtype = levels[positions[0]].dtype
+        new_levels.append(
+            pd.Index(value_levels, dtype=dtype if isinstance(dtype, pd.StringDtype) else object)
+        )
         new_codes.append(value_codes)
     out = frame.copy(deep=False)
     out.index = pd.MultiIndex(

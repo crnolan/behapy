@@ -30,6 +30,7 @@ from intervaltree import Interval, IntervalTree
 
 import behapy
 from behapy import fp
+from behapy.columns import Column, add_columns
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId
 from behapy.events import combine_events, find_events, mean_erts
 from behapy.templates import Group, Shrink
@@ -721,6 +722,9 @@ CUT = EventsRecipe(
     exclude_stretches=[(astuple(REC), 100.0, 150.0, "asleep"), (None, 200.0, 210.0, "")],
     time_range=(10.0, 280.0),
 )
+# columns of the recordings: one by label, and one by subject and label
+REGION = Column("region", "label", {"RDMS": "DMS", "LDMS": "DMS"})
+HEMISPHERE = Column("hemisphere", ("subject", "label"), {("s1", "RDMS"): "right", ("s2", "LDMS"): "left"})
 RECIPES = {
     "events": EVENTS,
     # the latency of a magazine entry from the pellet before it, in bins
@@ -797,6 +801,15 @@ RECIPES = {
         "sig", (-1.0, 2.0), pooling=Shrink(penalty=[30.0, float("inf")], block_s=60.0),
         basis={"REWmag": ("break", 10, {"first": 2.0})}, event_types=["REWmag", "pel"],
         events=EVENTS,
+    ),
+    # a column of the recordings: the groups of a Shrink, and a Group
+    "shrink_region": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Shrink((), penalty=30.0, block_s=60.0, groups=("region",)),
+        event_types=["REWmag", "pel"], events=EVENTS, columns=(REGION,),
+    ),
+    "group_hemisphere": TemplateRecipe(
+        "sig", (-1.0, 2.0), pooling=Group(("region", "hemisphere")), min_events=1, per_event=False,
+        events=EVENTS, columns=(REGION, HEMISPHERE),
     ),
     "events_kept": KEPT,
     "erts_kept": ErtRecipe("sig", (-1.0, 2.0), events=KEPT),
@@ -2216,6 +2229,36 @@ class TemplateFitTests(unittest.TestCase):
         np.testing.assert_allclose(got.to_numpy()[self.covered], values[self.covered] - 0.3,
                                    rtol=0, atol=1e-9)
 
+    def test_the_templates_of_a_column_of_the_recordings(self):
+        from behapy.templates import build_templates
+
+        values = np.full(len(self.trace), 0.3)
+        for onset, name, _ in self.placed[:-1]:
+            at = int(round(onset * FS))
+            values[at:at + 20] += self.shapes[name]
+        trace = self.trace.copy()
+        trace[:] = values
+        region = Column("region", "label", {"RDMS": "DMS"})
+        data = add_columns(pd.concat({self.REC_KEY: trace}, names=list(RecordingId.LEVELS)), region)
+        events = add_columns(self.events, region)
+        # templates per recording with the column as a level, and one
+        # template per value of the column: the column of the recording is
+        # that of its constant
+        for pooling in ("recording", Group(("region",))):
+            fit = build_templates(data, events, (0.0, 2.0), fs=FS, pooling=pooling, min_events=1)
+            self.assertIn("region", fit.templates.index.names)
+            self.assertIn("region", fit.intercepts.index.names)
+            for intercepts in (fit.intercepts, fit.intercepts.to_frame()):
+                got = summaries.template_fit(trace, REC, self.events, fit.templates.to_frame(), fs=FS,
+                                             intercepts=intercepts)
+                np.testing.assert_array_equal(np.isfinite(got.to_numpy()), self.covered)
+                np.testing.assert_allclose(got.to_numpy()[self.covered], values[self.covered],
+                                           rtol=0, atol=1e-9)
+            # without the constants, the value of the column is not known
+            if pooling != "recording":
+                got = summaries.template_fit(trace, REC, self.events, fit.templates, fs=FS)
+                self.assertTrue(got.isna().all())
+
     def test_what_has_no_template(self):
         # templates of another recording, and events of another recording
         other = pd.concat({astuple(REC2): self.templates}, names=list(RecordingId.LEVELS))
@@ -2497,8 +2540,8 @@ class LayerTests(unittest.TestCase):
                     }
                     self.assertLessEqual(
                         modules,
-                        {"pathlib", "numpy", "pandas", "behapy.dataset", "behapy.events",
-                         "behapy.templates"},
+                        {"pathlib", "numpy", "pandas", "behapy.columns", "behapy.dataset",
+                         "behapy.events", "behapy.templates"},
                     )
                     self.assertEqual(_core_names_used(tree, "__main__", set()), [])
 
@@ -2510,6 +2553,7 @@ class LayerTests(unittest.TestCase):
                 "FindEvents", "KeepEvents", "LeaveOutEvents",
                 "ImportSession", "Job", "JobPool", "JobState", "LogEntry", "Marks", "Mode", "ProjectSession",
                 "RecordingEditor", "Relabel", "SelectTypes", "TemplateRecipe",
+                "column_keys", "column_table", "pooling_columns",
                 "preprocess_recordings", "recipe_from_dict", "recipe_to_dict",
             ]),
         )
