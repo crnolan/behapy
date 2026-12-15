@@ -18,16 +18,30 @@ their windows. Under the views, the trace of a recording is drawn with
 its events and the fit of the templates shown, or the windows being
 set. A run takes place in a
 worker process (``JobPool``), with progress and cancel.
-A result is shown in its views, greyed out once the data, the events or
-its run form are not those it ran with; it is saved as an analysis of the project
-(``derivatives/<name>/``, through ``Dataset.save_analysis``) or exported
-to a folder with its recipe and the script that makes it again. The
-saved analyses are listed, each marked when the recordings it read have
-changed since, and one can be opened again.
+
+The tab of the ERTs and the tab of the templates each hold their own
+result (``tab_results``): the last run of their kind, or a saved
+analysis of that kind opened, which goes to the tab of its kind. A
+result is shown in its views, greyed out once the data, the events or
+its run form are not those it ran with. The bar on top of each of the
+two tabs (``saving.ResultBar``) says what the tab holds and whether it
+is saved, saved as which analysis, a saved analysis opened or out of
+date, and holds Save and Export. Save, or Ctrl+S on the tab, opens the
+Save dialog (``saving.SaveDialog``): the name, the folder, what goes in
+it and a warning when the name is taken, which the save replaces. It
+saves the result of that tab, as it ran, as an analysis of the project
+(``derivatives/<name>/``, through ``Dataset.save_analysis``). Export
+writes it into a folder with its recipe and the script that makes it
+again. ``save_analysis`` and ``export`` do the same without a dialog.
+The Script tab shows the script of the tab of results viewed last, and
+the trace of a recording its events. The saved analyses are listed,
+each marked when the recordings it read have changed since, and one can
+be opened again.
 """
 
 from __future__ import annotations
 
+import datetime
 import logging
 import time
 from concurrent import futures
@@ -66,6 +80,7 @@ from behapy.workbench.summaries import event_counts, template_fit
 from . import export as _export
 from .events_tab import EventsTab, RecordingsGrid, keep_summary
 from .recipe_forms import CHECK_TYPES, NO_TYPES, USE_TYPES, ErtForm, TemplateForm, TypeWindows, names_text
+from .saving import ExportDialog, ResultBar, SaveDialog, escape, result_counts, table_notes, when_text
 from .theme import error_style, theme
 from .views import ErtView, RecordingView, TemplateView, type_color
 from .widgets import FrameModel, LogPane, QtLogHandler
@@ -139,6 +154,26 @@ _STALE_WHAT = {"data": "data", "events": "events", "form": "run form"}
 _RUN_NAMES = {"erts": "ERTs", "templates": "templates"}
 # the buttons of the runs
 _RUN_TEXTS = {"erts": "Run the ERTs", "templates": "Run the templates"}
+# the results in the titles of the dialogs
+_LONG_NAMES = {"erts": "event-related transients", "templates": "templates"}
+# what the bar of a tab of results says before it holds a result
+_EMPTY_HINTS = {
+    "erts": "No ERTs yet: check the types and set their windows, then <b>Run the ERTs</b>.",
+    "templates": "No templates yet: check the types to fit and set the form, then "
+                 "<b>Run the templates</b>.",
+}
+# the results of the recipes of saved analyses, by the type of the recipe
+_RECIPE_RESULTS = {"ErtRecipe": "ERTs", "TemplateRecipe": "templates", "EventsRecipe": "events"}
+
+
+def _kind_of(recipe, tables: dict) -> str | None:
+    """The kind of a result, "erts" or "templates", from its recipe, or
+    from its tables without one; None for neither."""
+    if isinstance(recipe, ErtRecipe) or (recipe is None and "erts" in tables):
+        return "erts"
+    if isinstance(recipe, TemplateRecipe) or (recipe is None and "templates" in tables):
+        return "templates"
+    return None
 
 
 def _duration(seconds: float) -> str:
@@ -309,11 +344,29 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.job = None
         # (the count, its start, done at its start) of the pace of a run
         self._pace = None
-        # what the views show: recipe, tables, the result of a run (None
-        # for a saved analysis), the derivative, and the saved name
-        self.shown: dict | None = None
+        # the result of each tab of results, by kind ("erts",
+        # "templates"): the last run of that kind, or a saved analysis of
+        # that kind opened; None while the tab has none. A result is a
+        # dict: its recipe, tables, the result of the run (None for a
+        # saved analysis), the traces cut wide (of the ERTs), the
+        # derivative and the name of its source, the name it is saved as
+        # (None while it is not), when it ran or was saved, its sampling
+        # rate, what the fit holds besides its tables, and its script
+        self.tab_results: dict = dict.fromkeys(_KINDS)
+        # the tab of results viewed last: the Script tab shows its script,
+        # and the trace of a recording its events
+        self._last_kind = "erts"
+        # the name saved or opened last of each kind, which the Save
+        # dialog suggests; the format and the folder of the last export
+        self._saved_names: dict = {}
+        self._export_format = _export.FORMATS[0]
+        self._export_folder = ""
+        # the dialogs open, of a save and of an export
+        self.save_dialog = None
+        self.export_dialog = None
+        # a saved analysis to select in their list once it is listed
+        self._select_pending = None
         self._log_seen: dict = {}
-        self._suggested = None
         # the list of the saved analyses is made in a thread
         self._threads = ThreadPoolExecutor(1, thread_name_prefix="behapy-analyses")
         self._listing = None
@@ -322,11 +375,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # derivative it ran on, by kind ("erts", "templates")
         self._drawn: dict = {}
         # the events after the steps (None when a step fails), and what
-        # the view of a recording read last: (key, trace, fs) and
-        # (derivative, events recipe, events)
+        # the view of a recording read last: (key, trace, fs), and the
+        # events of the last recipes of results, [(derivative, events
+        # recipe, events)], one for each tab of results
         self._events_now = None
         self._view_trace = None
-        self._view_events = None
+        self._view_events: list = []
         # the recipe and the types of the trace of a recording drawn
         self._view_windows = (None, [])
         # whether the trace of a recording shows the windows being set
@@ -397,9 +451,20 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.state.setWordWrap(True)
         self.ert_view = ErtView()
         self.template_view = TemplateView()
+        # the Script tab: the script of the tab of results viewed last
         self.script = QtWidgets.QPlainTextEdit()
         self.script.setReadOnly(True)
         self.script.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.script_label = QtWidgets.QLabel()
+        self.script_label.setWordWrap(True)
+        self.script_tab = QtWidgets.QWidget()
+        script_layout = QtWidgets.QVBoxLayout(self.script_tab)
+        script_layout.setContentsMargins(0, 4, 0, 0)
+        script_layout.addWidget(self.script_label)
+        script_layout.addWidget(self.script, 1)
+        # the bar on top of each tab of results: what it holds, whether it
+        # is saved, and Save and Export
+        self.bars: dict = {}
         # one set of windows of the event types, for the traces and the
         # templates; the panels of the view of the traces set them too
         self.windows = TypeWindows(parent=self)
@@ -427,32 +492,19 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         self.results.addTab(self.events_tab, "Events")
         self.results.addTab(self.ert_tab, "Event-related transients")
         self.results.addTab(self.template_tab, "Templates")
-        self.results.addTab(self.script, "Script")
+        self.results.addTab(self.script_tab, "Script")
+        self.results.currentChanged.connect(self._tab_changed)
         # the forms of the runs fold away, to give the views the width
         self.fold_button = QtWidgets.QToolButton()
         self.fold_button.setCheckable(True)
         self.fold_button.setText("Hide the run forms")
         self.fold_button.toggled.connect(self.fold_forms)
         self.results.setCornerWidget(self.fold_button, QtCore.Qt.Corner.TopRightCorner)
-        self.shown_label = QtWidgets.QLabel("Nothing is shown yet.")
-        self.shown_label.setWordWrap(True)
-        self.name = QtWidgets.QLineEdit()
-        self.name.setPlaceholderText("name of the analysis")
-        self.name.setToolTip("Saved as derivatives/<name>/ of the project")
-        self.overwrite = QtWidgets.QCheckBox("Replace an analysis of that name")
-        self.save_button = QtWidgets.QPushButton("Save as an analysis")
-        self.save_button.clicked.connect(lambda: self.save_analysis())
-        self.format = QtWidgets.QComboBox()
-        self.format.addItems(_export.FORMATS)
-        self.format.setToolTip("The format of the exported tables")
-        self.export_button = QtWidgets.QPushButton("Export…")
-        self.export_button.setToolTip(
-            "Write the tables, the recipe (recipe.json) and the script that makes "
-            "them (script.py) into a folder"
-        )
-        self.export_button.clicked.connect(lambda: self.export())
-        self.save_state = QtWidgets.QLabel("")
-        self.save_state.setWordWrap(True)
+        # Ctrl+S saves the result of the tab of results on screen
+        self.save_action = QtGui.QAction("Save to the project…", self)
+        self.save_action.setShortcut(QtGui.QKeySequence.StandardKey.Save)
+        self.save_action.triggered.connect(lambda: self.save_shortcut())
+        self.addAction(self.save_action)
 
         right = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(right)
@@ -461,7 +513,6 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         row.addWidget(self.cancel_button)
         layout.addLayout(row)
         layout.addWidget(self.state)
-        layout.addWidget(self.shown_label)
         self.recording_view = RecordingView()
         self.recording_view.changed.connect(self._recording_changed)
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
@@ -471,15 +522,6 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         split.setStretchFactor(1, 1)
         split.setSizes([680, 240])
         layout.addWidget(split, 1)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(self.name, 1)
-        row.addWidget(self.overwrite)
-        row.addWidget(self.save_button)
-        row.addSpacing(20)
-        row.addWidget(self.format)
-        row.addWidget(self.export_button)
-        layout.addLayout(row)
-        layout.addWidget(self.save_state)
 
         main = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         main.addWidget(self.panes)
@@ -496,14 +538,21 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # a few lines of the log, so that the panes and the views have the height
         self.resizeDocks([dock], [110], QtCore.Qt.Orientation.Vertical)
         self._update_actions()
+        self._show_script()
 
     def refresh_colors(self) -> None:
-        """Draw the views again in the colours of the mode of the app."""
+        """Draw the views, the bars of the tabs of results and the dialogs
+        open again in the colours of the mode of the app."""
         self.events_tab.refresh_colors()
         self.ert_view.refresh_colors()
         self.template_view.refresh_colors()
         for form in (self.ert_form, self.template_form):
             form.event_types.refresh_colors()
+        for bar in self.bars.values():
+            bar.refresh_colors()
+        for dialog in (self.save_dialog, self.export_dialog):
+            if dialog is not None:
+                dialog.refresh_colors()
         self.update_stale()
         self.update_recording_view()
 
@@ -580,7 +629,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         return tab
 
     def _result_tab(self, view, form, kind: str, text: str) -> QtWidgets.QWidget:
-        """A tab of the results: the view, and the form of its run beside it."""
+        """A tab of the results: its result bar on top, then the view and
+        the form of its run beside it."""
         # long choices are cut in a narrow form rather than widening it
         for box in form.findChildren(QtWidgets.QComboBox):
             box.setSizeAdjustPolicy(
@@ -616,7 +666,21 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         split.addWidget(scroll)
         split.setStretchFactor(0, 1)
         split.setSizes([800, 300])
-        return split
+        # the bar spans the tab, above the view and the form, so that it
+        # stays when the forms fold away
+        bar = ResultBar(_RUN_NAMES[kind])
+        bar.saveClicked.connect(lambda: self.open_save_dialog(kind))
+        bar.exportClicked.connect(lambda: self.open_export_dialog(kind))
+        bar.runClicked.connect(lambda: self.run(kind))
+        bar.showSavedClicked.connect(lambda: self._show_saved(kind))
+        self.bars[kind] = bar
+        tab = QtWidgets.QWidget()
+        tab_layout = QtWidgets.QVBoxLayout(tab)
+        tab_layout.setContentsMargins(0, 4, 0, 0)
+        tab_layout.setSpacing(4)
+        tab_layout.addWidget(bar)
+        tab_layout.addWidget(split, 1)
+        return tab
 
     def _saved_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
@@ -683,7 +747,10 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         # are opt-in again, as they are not when the project is read again
         self._checks_source = None
         self.cancel_edit()
-        self._show(None)
+        self._saved_names = {}
+        self._select_pending = None
+        for kind in _KINDS:
+            self._show(kind, None)
         self.refresh()
         logger.info(f"Opened the project {self.dataset.root} for event extraction.")
         self.projectOpened.emit(str(self.dataset.root))
@@ -741,7 +808,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.derivative_box.setCurrentText(name)
             return
         self.derivative = None
-        self._view_trace = self._view_events = None
+        self._view_trace = None
+        self._view_events = []
         self._trail = None
         self._trail_job = None
         self._rejected = None
@@ -1671,79 +1739,170 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 # what is saved and exported is cut to the windows, as the
                 # recipe and its script cut them
                 wide, result = result, recipe.crop(result)
-            self._show({
+            self._show("erts" if isinstance(recipe, ErtRecipe) else "templates", {
                 "recipe": recipe,
                 "tables": recipe.tables(result),
                 "result": result,
                 "wide": wide,
                 "derivative": derivative,
+                "source": derivative.name,
                 "analysis": None,
+                "ran": datetime.datetime.now(),
                 "fs": recipe.events.kept(derivative).fs(recipe.signal),
                 "info": _fit_info(result.fit) if isinstance(recipe, TemplateRecipe) else None,
             })
         self._update_actions()
 
-    def _show(self, shown: dict | None) -> None:
-        """Show a result in the views, or nothing."""
-        self.shown = shown
-        self.save_state.setText("")
-        if shown is None:
-            self.ert_view.clear()
-            self.template_view.clear()
-            self._drawn = {}
-            self.update_stale()
-            self.script.setPlainText("")
-            self.shown_label.setText("Nothing is shown yet.")
-            self._update_actions()
-            self.update_recording_view()
+    # ------------------------------------------------------------------
+    # The results of the tabs
+
+    def _tab_of(self, kind: str) -> QtWidgets.QWidget:
+        return self.ert_tab if kind == "erts" else self.template_tab
+
+    def result_kind(self) -> str | None:
+        """The kind of the tab of results on screen, ``"erts"`` or
+        ``"templates"``; None on the Events and Script tabs."""
+        widget = self.results.currentWidget()
+        for kind in _KINDS:
+            if widget is self._tab_of(kind):
+                return kind
+        return None
+
+    def _kind_for(self, kind: str | None) -> str | None:
+        """The kind given; None means that of the tab of results on
+        screen, or else that of the only result there is (None when
+        there are two or none)."""
+        if kind is not None:
+            if kind not in _KINDS:
+                raise ValueError(f"A kind of result is one of {list(_KINDS)}, not {kind!r}.")
+            return kind
+        kind = self.result_kind()
+        if kind is not None:
+            return kind
+        held = [k for k, result in self.tab_results.items() if result is not None]
+        return held[0] if len(held) == 1 else None
+
+    def tab_result(self, kind: str | None = None) -> dict | None:
+        """The result held by a tab of results (see ``tab_results``): of
+        ``kind``, or of the tab of results on screen, or else the only
+        result there is; None when there is none."""
+        kind = self._kind_for(kind)
+        return None if kind is None else self.tab_results[kind]
+
+    def _tab_changed(self, _index: int) -> None:
+        """Another tab is on screen: a tab of results viewed now gives
+        the Script tab its script and the trace of a recording its
+        events."""
+        kind = self.result_kind()
+        if kind is None or kind == self._last_kind:
             return
-        recipe = shown["recipe"]
-        tables = shown["tables"]
-        if isinstance(recipe, ErtRecipe) or (recipe is None and "erts" in tables):
-            kind = "erts"
-        elif isinstance(recipe, TemplateRecipe) or "templates" in tables:
-            kind = "templates"
-        else:
-            kind = None
+        before = self.tab_results[self._last_kind]
+        self._last_kind = kind
+        self._show_script()
+        if before is not None or self.tab_results[kind] is not None:
+            self.update_recording_view()
+
+    def _show(self, kind: str, result: dict | None) -> None:
+        """Hold a result in the tab of ``kind`` and show it there, bringing
+        the tab to the front; None clears the tab."""
+        self.tab_results[kind] = result
+        self.bars[kind].message("")
         # a result is judged against the forms when its recipe and its
         # derivative are known
-        if kind is not None:
-            self._drawn.pop(kind, None)
-            if recipe is not None and shown["derivative"] is not None:
-                self._drawn[kind] = (recipe, shown["derivative"].name)
+        self._drawn.pop(kind, None)
+        if result is None:
+            (self.ert_view if kind == "erts" else self.template_view).clear()
+        elif result["recipe"] is not None and result["derivative"] is not None:
+            self._drawn[kind] = (result["recipe"], result["derivative"].name)
         self.update_stale()
-        if kind == "erts":
-            fs = shown.get("fs") or _fs_of(tables["erts"])
-            if fs is not None:
-                self.ert_view.set_erts(tables["erts"], fs, wide=shown.get("wide"))
-            self.results.setCurrentWidget(self.ert_tab)
-        elif kind == "templates":
-            # the colours of the event types are those of the trace below
-            order = None
-            if recipe is not None and self.derivative is not None:
-                events = self._events_of(recipe.events)
-                if events is not None:
-                    order = sorted(set(events.index.get_level_values("event_id")))
-            self.template_view.set_tables(tables, shown.get("info"), order=order)
-            self.results.setCurrentWidget(self.template_tab)
-        script = shown.get("script")
-        if script is None and recipe is not None and shown["derivative"] is not None:
-            script = recipe.to_script(shown["derivative"])
-        self.script.setPlainText(script or "")
-        if shown["analysis"] is None:
-            self.shown_label.setText(
-                f"{recipe.title}, run on {shown['derivative'].name}; not saved."
-            )
-            # a name is suggested, unless one was typed
-            suggestion = f"{'erts' if isinstance(recipe, ErtRecipe) else 'templates'}-{recipe.signal}"
-            if self.name.text() in ("", self._suggested):
-                self.name.setText(suggestion)
-            self._suggested = suggestion
-        else:
-            title = recipe.title if recipe is not None else "Tables"
-            self.shown_label.setText(f"{title}: the saved analysis {shown['analysis']!r}.")
+        if result is not None:
+            recipe, tables = result["recipe"], result["tables"]
+            if kind == "erts":
+                fs = result.get("fs") or _fs_of(tables["erts"])
+                if fs is not None:
+                    self.ert_view.set_erts(tables["erts"], fs, wide=result.get("wide"))
+            else:
+                # the colours of the event types are those of the trace below
+                order = None
+                if recipe is not None and self.derivative is not None:
+                    events = self._events_of(recipe.events)
+                    if events is not None:
+                        order = sorted(set(events.index.get_level_values("event_id")))
+                self.template_view.set_tables(tables, result.get("info"), order=order)
+            # viewed last before the tab is shown, so that the tab shown
+            # draws nothing twice
+            self._last_kind = kind
+            self.results.setCurrentWidget(self._tab_of(kind))
+        self._show_script()
         self._update_actions()
         self.update_recording_view()
+
+    def _show_script(self) -> None:
+        """Show the script of the tab of results viewed last in the Script
+        tab, saying whose it is."""
+        kind = self._last_kind
+        run = _RUN_NAMES[kind]
+        result = self.tab_results[kind]
+        script = None
+        if result is not None:
+            script = result.get("script")
+            if script is None and result["recipe"] is not None and result["derivative"] is not None:
+                script = result["script"] = result["recipe"].to_script(result["derivative"])
+        if result is None:
+            text = (f"No {run} are shown: the script of the {run} is shown here once they run "
+                    f"or a saved analysis of them is opened.")
+        elif script is None:
+            text = f"The {run} shown have no script."
+        else:
+            text = f"The script of the {run} shown"
+        self.script_label.setText(text)
+        self.script.setPlainText(script or "")
+
+    def _result_text(self, kind: str, result: dict) -> str:
+        """What a result is, in the bar of its tab, as rich text: "ERTs of
+        the dff of 'sig' on d · 3379 events of 2 types · ran 12:41"."""
+        recipe = result["recipe"]
+        head = "<b>ERTs</b>" if kind == "erts" else "<b>Templates</b>"
+        if recipe is not None:
+            head += f" of the {escape(recipe.quantity)} of {escape(repr(recipe.signal))}"
+        if result.get("source"):
+            head += f" on <i>{escape(result['source'])}</i>"
+        parts = [head]
+        # counted once: the bar is said again at every change of a form
+        counts = result.get("counts")
+        if counts is None:
+            counts = result["counts"] = result_counts(result["tables"])
+        if counts:
+            parts.append(counts)
+        if result.get("ran") is not None:
+            parts.append(f"ran {when_text(result['ran'])}")
+        elif result.get("saved") is not None:
+            parts.append(f"saved {when_text(result['saved'])}")
+        return " · ".join(parts)
+
+    def _update_bar(self, kind: str, changes: list | None = None) -> None:
+        """Say in the bar of a tab of results what it holds and its state.
+
+        Args:
+            kind: ``"erts"`` or ``"templates"``.
+            changes: What changed since its result ran, as
+                ``stale_changes`` gives it; None finds it.
+        """
+        bar = self.bars.get(kind)
+        if bar is None:
+            return
+        result = self.tab_results[kind]
+        if result is None:
+            bar.show_none(_EMPTY_HINTS[kind])
+            return
+        if changes is None:
+            changes = self.stale_changes(kind)
+        stale = None
+        if changes:
+            stale = "the " + " and the ".join(_STALE_WHAT[c] for c in changes) + " changed"
+        button = getattr(self, f"run_{kind}_button")
+        bar.show_result(self._result_text(kind, result), name=result["analysis"],
+                        opened=result["result"] is None, stale=stale, can_run=button.isEnabled())
 
     def stale_changes(self, kind: str) -> list:
         """What changed since the result drawn in the view of ``kind``
@@ -1777,7 +1936,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
 
     def update_stale(self) -> None:
         """Grey out a view whose result ran with other data, events or
-        run form than those chosen now, and say which changed."""
+        run form than those chosen now, and say which changed, there and
+        in the bar of its tab."""
         for kind, view in (("erts", self.ert_view), ("templates", self.template_view)):
             changes = self.stale_changes(kind)
             text = None
@@ -1789,6 +1949,7 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                     f"Run the {run} again to update them."
                 )
             view.set_stale(text)
+            self._update_bar(kind, changes)
 
     # ------------------------------------------------------------------
     # The windows on the panels of the traces
@@ -1863,8 +2024,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _view_source(self):
         """The signal and quantity of the trace, the recipe whose events
         are drawn (None: the steps of the Events tab) and its tables: those
-        of the result shown, when it was run on the chosen derivative."""
-        shown = self.shown
+        of the result of the tab of results viewed last, when it was run
+        on the chosen derivative."""
+        shown = self.tab_results[self._last_kind]
         if (
             shown is not None and hasattr(shown["recipe"], "signal")
             and shown["derivative"] is not None and self.derivative is not None
@@ -1889,15 +2051,18 @@ class AnalysisWindow(QtWidgets.QMainWindow):
         return trace, pre.fs
 
     def _events_of(self, recipe: EventsRecipe):
-        """The events of the derivative after a recipe; None when it fails."""
-        cached = self._view_events
-        if cached is not None and cached[0] is self.derivative and cached[1] == recipe:
-            return cached[2]
+        """The events of the derivative after a recipe; None when it fails.
+        Those of the last two recipes are kept, so that the trace of a
+        recording draws again at once when the other tab of results is
+        viewed."""
+        for derivative, known, events in self._view_events:
+            if derivative is self.derivative and known == recipe:
+                return events
         try:
             events = recipe.run(self.derivative)
         except Exception:
             events = None
-        self._view_events = (self.derivative, recipe, events)
+        self._view_events = [(self.derivative, recipe, events), *self._view_events[:1]]
         return events
 
     def update_recording_view(self) -> None:
@@ -1963,65 +2128,287 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # Saving, export and the saved analyses
 
-    def _save_message(self, text: str, error: bool = False) -> None:
-        self.save_state.setStyleSheet(error_style() if error else "")
-        self.save_state.setText(text)
+    def _none_to(self, kind: str | None, action: str) -> str:
+        """Why there is no result of ``kind`` to save or export, in words."""
+        if kind is None and all(result is not None for result in self.tab_results.values()):
+            return (f"Both tabs of results hold a result: give the kind to {action}, \"erts\" or "
+                    f"\"templates\", or show its tab.")
+        run = "ERTs or the templates" if kind is None else _RUN_NAMES[kind]
+        return f"Run the {run} first, or open a saved analysis of them."
 
-    def save_analysis(self, name: str | None = None) -> bool:
-        """Save the result of the last run as an analysis of the project."""
-        shown = self.shown
-        if shown is None or shown["result"] is None:
-            self._save_message("Run the ERTs or the templates first.", error=True)
+    def _say(self, kind: str | None, text: str, error: bool = False) -> None:
+        """Say what a save or an export did: in the bar of its tab, or
+        under the progress without one."""
+        if kind is None:
+            self._message(text, error=error)
+        else:
+            self.bars[kind].message(text, error=error)
+
+    def save_analysis(self, name: str, kind: str | None = None, overwrite: bool = False) -> bool:
+        """Save the result of a tab of results, as it ran, as an analysis
+        of the project (``derivatives/<name>/``), without the dialog.
+
+        Args:
+            name: The name of the analysis.
+            kind: ``"erts"`` or ``"templates"``; None for the tab of
+                results on screen, or else the only result there is.
+            overwrite: Whether to replace a saved analysis of that name.
+
+        Returns:
+            Whether it saved; the bar of the tab says why not.
+        """
+        kind = self._kind_for(kind)
+        error = self._save(kind, name, overwrite)
+        if error is not None:
+            self._say(kind, error, error=True)
             return False
-        name = (name if name is not None else self.name.text()).strip()
-        if not name:
-            self._save_message("Name the analysis.", error=True)
-            return False
-        try:
-            folder = shown["recipe"].save_analysis(
-                shown["derivative"], shown["result"], name, overwrite=self.overwrite.isChecked()
-            )
-        except FileExistsError:
-            self._save_message(
-                f"The analysis {name!r} exists: tick 'Replace' to replace it.", error=True
-            )
-            return False
-        except (ValueError, FileNotFoundError) as e:
-            self._save_message(str(e), error=True)
-            return False
-        logger.info(f"Saved the analysis {name} in {folder}.")
-        shown["analysis"] = name
-        self._show(shown)
-        self.refresh_analyses()
-        self._save_message(f"Saved as {folder}.")
         return True
 
-    def export(self, folder=None) -> list:
-        """Write the tables shown, their recipe and a script that writes
-        them into ``folder``; None asks for the folder."""
-        shown = self.shown
-        if shown is None:
-            return []
-        if folder is None:
-            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export into a folder")
-            if not folder:
-                return []
-        recipe = shown["recipe"]
-        script = None
-        if recipe is not None and shown["derivative"] is not None:
-            try:
-                script = recipe.to_script(shown["derivative"], folder)
-            except ValueError as e:
-                self._save_message(f"No script is exported: {e}", error=True)
-        written = _export.export(
-            folder,
-            shown["tables"],
-            recipe=None if recipe is None else recipe_to_dict(recipe),
-            script=script,
-            fmt=self.format.currentText(),
+    def _save(self, kind: str | None, name: str, overwrite: bool) -> str | None:
+        """Save the result of the tab of ``kind`` as ``name``; the error
+        in words, or None when it saved. A save lists the analyses again
+        and selects it there, and the bar says it is saved."""
+        result = None if kind is None else self.tab_results[kind]
+        if result is None:
+            return self._none_to(kind, "save")
+        if result["result"] is None:
+            return (f"These {_RUN_NAMES[kind]} are a saved analysis opened: run them again to "
+                    f"save a new result.")
+        name = (name or "").strip()
+        if not name:
+            return "Name the analysis."
+        try:
+            folder = result["recipe"].save_analysis(
+                result["derivative"], result["result"], name, overwrite=overwrite
+            )
+        except FileExistsError:
+            return f"The analysis {name!r} exists: give another name, or replace it."
+        except (ValueError, OSError) as e:
+            # a name the folder cannot have, too
+            return str(e)
+        logger.info(f"Saved the analysis {name} in {folder}.")
+        name = folder.name
+        # a result of the other tab saved as that name is no longer what
+        # its folder holds
+        for other, held in self.tab_results.items():
+            if other != kind and held is not None and held["result"] is not None \
+                    and held["analysis"] == name:
+                held["analysis"] = None
+                self._update_bar(other)
+        result["analysis"] = name
+        self._saved_names[kind] = name
+        self._update_bar(kind)
+        self.bars[kind].message(f"Saved in {folder}.")
+        self._select_pending = name
+        self.refresh_analyses()
+        return None
+
+    def _existing_analysis(self, name: str) -> str | None:
+        """The warning of the Save dialog when ``name`` is that of a saved
+        analysis, as rich text: what it holds and when it was saved; None
+        for a free name."""
+        if self.dataset is None or name not in self.dataset.analyses():
+            return None
+        try:
+            analysis = self.dataset.load_analysis(name, tables=False)
+        except (FileNotFoundError, ValueError, KeyError) as e:
+            detail = f"it does not read: {escape(str(e))}"
+        else:
+            kind = (analysis.recipe or {}).get("type")
+            detail = _RECIPE_RESULTS.get(kind, "of no recipe of the app")
+            if analysis.saved is not None:
+                detail += f", saved {when_text(analysis.saved)}"
+        return (f"⚠ An analysis named <b>{escape(name)}</b> exists ({detail}). Saving "
+                f"replaces it. Change the name to keep both.")
+
+    def open_save_dialog(self, kind: str | None = None) -> SaveDialog | None:
+        """Open the Save dialog of the result of a tab of results: of
+        ``kind``, or of the tab on screen. It does not wait: the dialog
+        saves when its button is clicked (``SaveDialog.try_save``). None
+        when the tab holds no run to save."""
+        kind = self._kind_for(kind)
+        result = None if kind is None else self.tab_results[kind]
+        if self.dataset is None or result is None or result["result"] is None:
+            return None
+        run, long = _RUN_NAMES[kind], _LONG_NAMES[kind]
+        recipe, source = result["recipe"], result["source"]
+        name = self._saved_names.get(kind) or f"{kind}-{recipe.signal}"
+        files = [(f"{table}.parquet", text) for table, text in table_notes(result["tables"])]
+        form = "ERT form" if kind == "erts" else "form of the templates"
+        written = "erts.parquet" if kind == "erts" else "the tables"
+        files += [
+            ("analysis.json",
+             f"the recipe: the {recipe.quantity} of {recipe.signal!r} from {source}, the "
+             f"recordings and types used, the event steps, the windows and the {form}; and a "
+             f"fingerprint of each recording, so that the analysis is marked stale when one "
+             f"changes"),
+            ("script.py", f"makes {written} again from the project, without the app"),
+            ("dataset_description.json", f"marks the folder as a BIDS derivative of {source}"),
+        ]
+        if kind == "erts":
+            left_out = ("Not saved: the view settings (Show, Mean over, Band), the margin past "
+                        "the windows, and the templates, which are saved from their own tab.")
+        else:
+            left_out = ("Not saved: the view settings, and the ERTs, which are saved from their "
+                        "own tab.")
+        changes = self.stale_changes(kind)
+        stale = None
+        if changes:
+            what = " and the ".join(_STALE_WHAT[c] for c in changes)
+            stale = (f"These {run} are out of date: the {what} changed since they ran. They are "
+                     f"saved as they ran, with the recipe they ran with, not the forms as they "
+                     f"are now.")
+        dialog = SaveDialog(
+            self,
+            title=f"Save the {long}",
+            intro=(f"Saves these {run} as an <b>analysis</b> of the project: a folder that holds "
+                   f"the result, how it was made and a script that makes it again. It is listed "
+                   f"under <b>Saved analyses</b>, and opening it there shows it again and puts "
+                   f"its settings back into the forms."),
+            name=name,
+            folder=QtCore.QDir.toNativeSeparators(str(self.dataset.root / "derivatives") + "/"),
+            files=files,
+            left_out=left_out,
+            stale=stale,
+            existing=self._existing_analysis,
+            save=lambda name, overwrite: self._save(kind, name, overwrite),
         )
-        self._save_message(f"Exported {len(written)} files into {folder}.")
+        self._keep_dialog("save_dialog", dialog)
+        return dialog
+
+    def _keep_dialog(self, attribute: str, dialog: QtWidgets.QDialog) -> None:
+        """Open a dialog without waiting for it, and hold it as
+        ``attribute`` until it closes."""
+        old = getattr(self, attribute)
+        if old is not None:
+            old.reject()
+        setattr(self, attribute, dialog)
+
+        def finished(_):
+            if getattr(self, attribute) is dialog:
+                setattr(self, attribute, None)
+            dialog.deleteLater()
+
+        dialog.finished.connect(finished)
+        dialog.open()
+
+    def save_shortcut(self) -> None:
+        """Ctrl+S: open the Save dialog of the tab of results on screen,
+        when it has a run to save; nothing on the Events and Script tabs."""
+        kind = self.result_kind()
+        if kind is not None and self.bars[kind].save_button.isEnabled():
+            self.open_save_dialog(kind)
+
+    def export(self, folder, kind: str | None = None, fmt: str | None = None) -> list:
+        """Write the tables of the result of a tab of results, their recipe
+        (``recipe.json``) and a script that writes them (``script.py``)
+        into ``folder``, without the dialog.
+
+        Args:
+            folder: The folder; made if it is not there.
+            kind: ``"erts"`` or ``"templates"``; None for the tab of
+                results on screen, or else the only result there is.
+            fmt: A format of ``export.FORMATS``; None for that of the
+                last export, at first parquet.
+
+        Returns:
+            The files written; none when nothing was exported, and the
+            bar of the tab says why.
+        """
+        kind = self._kind_for(kind)
+        written, error = self._export(kind, folder, fmt)
+        if error is not None:
+            self._say(kind, error, error=True)
         return written
+
+    def _export(self, kind: str | None, folder, fmt: str | None) -> tuple:
+        """Export the result of the tab of ``kind``: the files written,
+        and the error in words or None."""
+        result = None if kind is None else self.tab_results[kind]
+        if result is None:
+            return [], self._none_to(kind, "export")
+        if not str(folder).strip():
+            return [], "Choose a folder."
+        fmt = fmt or self._export_format
+        recipe = result["recipe"]
+        script, note = None, ""
+        if recipe is not None and result["derivative"] is not None:
+            try:
+                script = recipe.to_script(result["derivative"], folder)
+            except ValueError as e:
+                note = f"; no script is exported: {e}"
+        try:
+            written = _export.export(
+                folder,
+                result["tables"],
+                recipe=None if recipe is None else recipe_to_dict(recipe),
+                script=script,
+                fmt=fmt,
+            )
+        except (OSError, ValueError) as e:
+            return [], f"The export failed: {e}"
+        self._export_format, self._export_folder = fmt, str(folder)
+        self.bars[kind].message(f"Exported {len(written)} files into {folder}{note}.", error=bool(note))
+        return written, None
+
+    def open_export_dialog(self, kind: str | None = None) -> ExportDialog | None:
+        """Open the Export dialog of the result of a tab of results: of
+        ``kind``, or of the tab on screen. It does not wait: the dialog
+        exports when its button is clicked (``ExportDialog.try_export``).
+        None when the tab holds no result."""
+        kind = self._kind_for(kind)
+        result = None if kind is None else self.tab_results[kind]
+        if result is None:
+            return None
+        run, long = _RUN_NAMES[kind], _LONG_NAMES[kind]
+        extra = []
+        if result["recipe"] is not None:
+            extra.append("recipe.json")
+            if result["derivative"] is not None:
+                extra.append("script.py")
+        dialog = ExportDialog(
+            self,
+            title=f"Export the {long}",
+            intro=(f"Writes the tables of these {run}, their recipe and a script that writes "
+                   f"them there again into a folder, for other programs. The folder is not "
+                   f"part of the project: to keep the {run} with the project, save them."),
+            tables=list(result["tables"]),
+            extra=extra,
+            folder=self._export_folder,
+            fmt=self._export_format,
+            export=lambda folder, fmt: self._export(kind, folder, fmt)[1],
+        )
+        self._keep_dialog("export_dialog", dialog)
+        return dialog
+
+    def _show_saved(self, kind: str) -> None:
+        """Select the analysis that the result of a tab is saved as in the
+        list of the saved analyses."""
+        result = self.tab_results[kind]
+        if result is not None and result["analysis"] is not None:
+            self.select_analysis(result["analysis"])
+
+    def select_analysis(self, name: str) -> bool:
+        """Select a saved analysis in their list; one not listed yet is
+        selected once the list is made again."""
+        if self._select_row(name):
+            self._select_pending = None
+            self.analyses_table.setFocus()
+            return True
+        self._select_pending = name
+        self.refresh_analyses()
+        return False
+
+    def _select_row(self, name: str) -> bool:
+        """Select the row of a saved analysis in their list, if it is
+        there."""
+        frame = self.analyses_model.frame()
+        rows = [] if frame.empty else [i for i, n in enumerate(frame["analysis"]) if n == name]
+        if not rows:
+            return False
+        self.analyses_table.selectRow(rows[0])
+        self.analyses_table.scrollTo(self.analyses_model.index(rows[0], 0))
+        return True
 
     def _analysis_at(self, row: int):
         frame = self.analyses_model.frame()
@@ -2054,7 +2441,15 @@ class AnalysisWindow(QtWidgets.QMainWindow):
     def _show_analyses(self, frame: pd.DataFrame) -> None:
         self.analyses_model.set_frame(frame)
         self.analyses_table.resizeColumnsToContents()
-        self.analyses_message.setText(f"{len(frame)} analyses." if len(frame) else "No analysis is saved.")
+        self.analyses_message.setText(
+            f"{len(frame)} {'analysis' if len(frame) == 1 else 'analyses'}." if len(frame)
+            else "No analysis is saved."
+        )
+        # an analysis just saved, or asked for, is selected once listed;
+        # the wait ends with the last list made
+        pending = self._select_pending
+        if pending is not None and (self._select_row(pending) or not self._list_again):
+            self._select_pending = None
 
     def wait_for_analyses(self, timeout: float = 60.0) -> None:
         """Wait until the list of the saved analyses is shown (for scripts
@@ -2064,7 +2459,8 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             self.poll()
 
     def open_analysis(self, name) -> bool:
-        """Show a saved analysis, and put its recipe into the forms."""
+        """Show a saved analysis in the tab of its kind, and put its recipe
+        into the forms."""
         if self.dataset is None or name is None:
             return False
         try:
@@ -2078,6 +2474,12 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 recipe = recipe_from_dict(analysis.recipe)
             except ValueError as e:
                 self.analyses_message.setText(f"Its recipe does not read: {e}")
+        kind = _kind_of(recipe, analysis.tables)
+        if kind is None:
+            self.analyses_message.setText(
+                f"The analysis {name!r} holds neither ERTs nor templates: the app does not show it."
+            )
+            return False
         derivative = None
         if analysis.source in self.dataset.derivatives():
             self.choose_derivative(analysis.source)
@@ -2095,17 +2497,19 @@ class AnalysisWindow(QtWidgets.QMainWindow):
                 fs = recipe.events.kept(derivative).fs(recipe.signal)
             except (KeyError, ValueError):
                 fs = None
-        self._show({
+        self._show(kind, {
             "recipe": recipe,
             "tables": analysis.tables,
             "result": None,
             "derivative": derivative,
+            "source": analysis.source,
             "analysis": name,
+            "saved": analysis.saved,
             "fs": fs,
             "info": {"saved with behapy": analysis.behapy_version, "source": analysis.source},
             "script": analysis.script,
         })
-        self.name.setText(name)
+        self._saved_names[kind] = name
         return True
 
     # ------------------------------------------------------------------
@@ -2143,9 +2547,9 @@ class AnalysisWindow(QtWidgets.QMainWindow):
             button.setToolTip(tip)
             button.setEnabled(ready and not running and text == _RUN_TEXTS[kind])
         self.cancel_button.setEnabled(running)
-        shown = getattr(self, "shown", None)
-        self.save_button.setEnabled(shown is not None and shown["result"] is not None)
-        self.export_button.setEnabled(shown is not None)
+        # the bars: "Run again" follows the run buttons
+        for kind in _KINDS:
+            self._update_bar(kind)
 
     def poll(self) -> list:
         """Read what the worker sent: progress, log records and results;

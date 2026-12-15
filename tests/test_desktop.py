@@ -12,6 +12,7 @@ PySide6, pyqtgraph and pytest-qt, and are skipped without them.
 
 import ast
 import dataclasses
+import datetime
 import importlib.util
 from dataclasses import astuple
 import json
@@ -66,6 +67,7 @@ from behapy.desktop.recipe_forms import (  # noqa: E402
     describe_step,
     type_colors,
 )
+from behapy.desktop.saving import result_counts, table_notes, when_text  # noqa: E402
 from behapy.desktop import window_panels  # noqa: E402
 from behapy.desktop.window_panels import (  # noqa: E402
     OVERLAP_NOTE,
@@ -1361,7 +1363,7 @@ def test_the_recordings_left_out(analysis, tmp_path):
     _cut_every_type(w)
     job = _run(w, "erts")
     assert job.state is JobState.DONE
-    erts = w.shown["tables"]["erts"]
+    erts = w.tab_results["erts"]["tables"]["erts"]
     assert set(erts.index.get_level_values("subject")) == {"s1"}
     pd.testing.assert_frame_equal(erts, w.recipe("erts").run(pre), check_exact=True)
     # the header again keeps it; a cell leaves out its recording alone
@@ -1443,7 +1445,7 @@ def test_the_means_over_units_and_by_groups(analysis, tmp_path):
     _cut_every_type(w)
     assert _run(w, "erts").state is JobState.DONE
     view = w.ert_view
-    erts = w.shown["tables"]["erts"]
+    erts = w.tab_results["erts"]["tables"]["erts"]
     # the levels with more than one value: the subject and the label
     units = [view.unit.itemText(i) for i in range(view.unit.count())]
     assert units == ["events", "recordings", "subjects", "labels"]
@@ -1514,7 +1516,7 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     job = _run(w, "erts")
     assert job.state is JobState.DONE
     expected = recipe.run(pre)
-    pd.testing.assert_frame_equal(w.shown["tables"]["erts"], expected, check_exact=True)
+    pd.testing.assert_frame_equal(w.tab_results["erts"]["tables"]["erts"], expected, check_exact=True)
     assert w.progress.value() == 1
     assert w.script.toPlainText() == recipe.to_script(pre)
     view = w.ert_view
@@ -1522,8 +1524,11 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     view.event_type.setCurrentText("pel")
     assert view.image.image.shape == ert_matrix(expected, "pel", 10.0).shape
     assert len(view.recording_curves) == 2
-    # saved: the tables, the recipe and the script, read back
-    assert w.name.text() == "erts-sig"
+    # saved: the tables, the recipe and the script, read back; the Save
+    # dialog suggests the name
+    dialog = w.open_save_dialog()
+    assert dialog.name.text() == "erts-sig"
+    dialog.reject()
     assert w.save_analysis("ana")
     w.wait_for_analyses()
     analysis_ = dataset.load_analysis("ana")
@@ -1534,9 +1539,8 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     assert list(frame["analysis"]) == ["ana"]
     assert list(frame["state"]) == ["up to date"]
     assert not w.save_analysis("ana")
-    assert "exists" in w.save_state.text()
-    w.overwrite.setChecked(True)
-    assert w.save_analysis("ana")
+    assert "exists" in w.bars["erts"].note.text()
+    assert w.save_analysis("ana", overwrite=True)
     # the events of a run change: the analysis is stale, and says which
     _events = dataset.events_path(REC)
     _events.write_text(_events.read_text().replace("pel", "mag", 1))
@@ -1551,11 +1555,11 @@ def test_the_traces_are_run_saved_and_opened_again(analysis, tmp_path):
     assert other.excluded_types == {"rlp"}
     boxes = other.events_tab.types_card.boxes
     assert not boxes["rlp"].isChecked() and boxes["llp"].isChecked()
-    pd.testing.assert_frame_equal(other.shown["tables"]["erts"], expected, check_exact=True)
-    assert "the saved analysis 'ana'" in other.shown_label.text()
+    pd.testing.assert_frame_equal(other.tab_results["erts"]["tables"]["erts"], expected, check_exact=True)
+    assert other.bars["erts"].pills() == ["Saved analysis ana"]
     assert sorted(other.ert_view.mean_curves) == ["REWmag", "pel"]
-    assert not other.save_button.isEnabled()
-    assert other.export_button.isEnabled()
+    assert not other.bars["erts"].save_button.isEnabled()
+    assert other.bars["erts"].export_button.isEnabled()
 
 
 def test_the_event_types_of_the_erts_are_opt_in(analysis, tmp_path):
@@ -1597,7 +1601,7 @@ def test_the_event_types_of_the_erts_are_opt_in(analysis, tmp_path):
     recipe = w.recipe("erts")
     assert recipe.event_types == ("REWmag", "pel") and recipe.window == (-1.0, 2.0)
     assert _run(w, "erts").state is JobState.DONE
-    erts = w.shown["tables"]["erts"]
+    erts = w.tab_results["erts"]["tables"]["erts"]
     pd.testing.assert_frame_equal(erts, recipe.run(pre), check_exact=True)
     assert set(erts.index.get_level_values("event_id")) == {"REWmag", "pel"}
     assert w.script.toPlainText() == recipe.to_script(pre)
@@ -1688,9 +1692,9 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     job = _run(w, "templates")
     assert job.state is JobState.DONE
     expected = recipe.tables(recipe.run(pre))
-    assert sorted(w.shown["tables"]) == sorted(expected)
+    assert sorted(w.tab_results["templates"]["tables"]) == sorted(expected)
     for name, frame in expected.items():
-        pd.testing.assert_frame_equal(w.shown["tables"][name], frame, check_exact=True)
+        pd.testing.assert_frame_equal(w.tab_results["templates"]["tables"][name], frame, check_exact=True)
     view = w.template_view
     assert [view.types.item(i).text() for i in range(view.types.count())] == ["REWmag", "pel"]
     assert view.selected_type() == "REWmag"
@@ -1744,9 +1748,8 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     assert not any(form.isHidden() for form in w.run_forms)
     # the export: the tables, the recipe and a script that writes them there
     before = _files(tmp_path)
-    w.format.setCurrentText("csv")
     out = tmp_path.parent / f"{tmp_path.name}-export"
-    written = w.export(out)
+    written = w.export(out, fmt="csv")
     assert _files(tmp_path) == before
     assert sorted(fn.name for fn in written) == sorted(
         [f"{name}.csv" for name in expected] + ["recipe.json", "script.py"]
@@ -1755,8 +1758,7 @@ def test_the_templates_and_the_export(analysis, tmp_path):
     assert (out / "script.py").read_text() == recipe.to_script(pre, str(out))
     got = pd.read_csv(out / "intercepts.csv", index_col=list(range(5)))
     np.testing.assert_array_equal(got["intercept"].to_numpy(), expected["intercepts"]["intercept"].to_numpy())
-    w.format.setCurrentText("parquet")
-    w.export(out)
+    w.export(out, fmt="parquet")
     pd.testing.assert_frame_equal(
         pd.read_parquet(out / "scales.parquet"), expected["scales"], check_exact=True
     )
@@ -1794,7 +1796,7 @@ def test_templates_with_a_window_per_type(analysis, tmp_path):
     assert job.state is JobState.DONE
     expected = recipe.tables(recipe.run(pre))
     for name, frame in expected.items():
-        pd.testing.assert_frame_equal(w.shown["tables"][name], frame, check_exact=True)
+        pd.testing.assert_frame_equal(w.tab_results["templates"]["tables"][name], frame, check_exact=True)
     view = w.template_view
     assert [view.types.item(i).text() for i in range(view.types.count())] == ["NOREWmag", "REWmag", "pel"]
     # each template on top spans the window of its type
@@ -2261,7 +2263,7 @@ def test_the_bases_of_the_templates_in_the_app(analysis, tmp_path):
     assert job.state is JobState.DONE and w.stale_changes("templates") == []
     expected = w.recipe("templates")
     for name, table in expected.tables(expected.run(pre)).items():
-        pd.testing.assert_frame_equal(w.shown["tables"][name], table, check_exact=True)
+        pd.testing.assert_frame_equal(w.tab_results["templates"]["tables"][name], table, check_exact=True)
     # a type that the templates do not fit has no basis in the recipe
     _check(form.event_types, "REWmag", False)
     assert w.recipe("templates").basis is None and panels.bases == {}
@@ -2641,9 +2643,9 @@ def test_the_windows_on_the_traces_in_the_app(analysis, qtbot, tmp_path):
     recipe = w.recipe("erts")
     assert _run(w, "erts").state is JobState.DONE
     expected = recipe.run(pre)
-    wide = w.shown["wide"]
+    wide = w.tab_results["erts"]["wide"]
     pd.testing.assert_frame_equal(wide, recipe.wide((0.5, 1.0)).run(pre), check_exact=True)
-    pd.testing.assert_frame_equal(w.shown["tables"]["erts"], expected, check_exact=True)
+    pd.testing.assert_frame_equal(w.tab_results["erts"]["tables"]["erts"], expected, check_exact=True)
     # pel's window, -1 to 2 s, with a margin of half of it each side
     offsets = wide.xs("pel", level="event_id").index.get_level_values("offset")
     assert (offsets.min(), offsets.max()) == (-25, 35)
@@ -2722,7 +2724,7 @@ def test_the_windows_on_the_traces_in_the_app(analysis, qtbot, tmp_path):
     assert w.recipe("templates").window == recipe.window
     assert panels.panels["pel"].region.getRegion() == tuple(recipe.window["pel"])
     # a saved analysis has no traces past its windows
-    assert w.shown.get("wide") is None and view.wide is None
+    assert w.tab_results["erts"].get("wide") is None and view.wide is None
     assert panels.curves["pel"][0].seconds[0] == -1.0
 
 
@@ -3026,7 +3028,7 @@ def test_the_trace_of_a_recording_with_its_events_and_the_fit(analysis, tmp_path
     form.event_types.set_names(["REWmag", "pel"])
     assert w.recipe("templates") == recipe
     assert _run(w, "templates").state is JobState.DONE
-    tables = w.shown["tables"]
+    tables = w.tab_results["templates"]["tables"]
     assert view.show_fit.isEnabled() and view.scaled.isEnabled()
     trace = pre.load(REC2)["sig"]["dff"]
     expected = template_fit(trace, REC2, events, tables["templates"], fs=pre.fs("sig"),
@@ -3062,7 +3064,7 @@ def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
     job = _run(w, "templates")
     assert job.state is JobState.FAILED
     assert "failed: NotImplementedError" in w.state.text()
-    assert w.shown is None
+    assert w.tab_results == {"erts": None, "templates": None}
     # no type checked to cut: the run of the ERTs says so, and nothing
     # runs
     assert w.run_erts_button.text() == CHECK_TYPES and not w.run_erts_button.isEnabled()
@@ -3082,6 +3084,391 @@ def test_a_run_that_fails_and_one_that_is_cancelled(analysis, tmp_path):
     assert w.run_erts_button.isEnabled()
     job = _run(w, "erts")
     assert job.state is JobState.DONE
+
+
+def _events_and_types(erts) -> tuple:
+    """The number of events and of types of ERTs."""
+    return (erts.droplevel(["time", "offset"]).index.unique().size,
+            len(set(erts.index.get_level_values("event_id"))))
+
+
+def _selected_analysis(w: AnalysisWindow):
+    """The saved analysis selected in their list, or None."""
+    rows = w.analyses_table.selectionModel().selectedRows()
+    return w.analyses_model.frame()["analysis"].iloc[rows[0].row()] if rows else None
+
+
+def _fit_two_types(w: AnalysisWindow) -> None:
+    """A quick fit of the templates: two types, one event at least."""
+    form = w.template_form
+    form.event_types.set_names(["REWmag", "pel"])
+    form.min_events.setValue(1)
+
+
+def test_each_tab_of_results_holds_and_saves_its_own_result(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    dataset = pre.dataset
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    for step in STEPS:
+        w.add_step(step)
+    bars = w.bars
+    # nothing yet: a hint of how to make one, Save and Export off
+    for kind, run in (("erts", "Run the ERTs"), ("templates", "Run the templates")):
+        bar = bars[kind]
+        assert bar.state == "none" and bar.pills() == [] and bar.link.isHidden()
+        assert f"<b>{run}</b>" in bar.text.text()
+        assert not bar.save_button.isEnabled() and not bar.export_button.isEnabled()
+        assert bar.run_button.isHidden()
+    assert w.script.toPlainText() == "" and w.script_label.text().startswith("No ERTs are shown")
+    assert not w.save_analysis("none") and "Run the ERTs or the templates first" in w.state.text()
+    # the ERTs run: not saved; the bar says what they are
+    _cut_every_type(w)
+    ert_recipe = w.recipe("erts")
+    assert _run(w, "erts").state is JobState.DONE
+    bar = bars["erts"]
+    assert w.results.currentWidget() is w.ert_tab
+    assert bar.state == "not saved" and bar.pills() == ["Not saved"] and bar.link.isHidden()
+    n, k = _events_and_types(w.tab_results["erts"]["tables"]["erts"])
+    assert bar.text.text().startswith(
+        f"<b>ERTs</b> of the dff of 'sig' on <i>d</i> · {n} events of {k} types · ran "
+    )
+    assert bar.save_button.text() == "Save to the project…" and bar.save_button.isEnabled()
+    assert "Ctrl+S" in bar.save_button.toolTip() and bar.save_button.isDefault()
+    assert bar.export_button.isEnabled() and bar.run_button.isHidden()
+    assert bars["templates"].state == "none"
+    # then the templates: each tab keeps its own
+    _fit_two_types(w)
+    template_recipe = w.recipe("templates")
+    assert _run(w, "templates").state is JobState.DONE
+    assert w.results.currentWidget() is w.template_tab
+    assert (bars["erts"].state, bars["templates"].state) == ("not saved", "not saved")
+    assert bars["templates"].text.text().startswith("<b>Templates</b> of the dff of 'sig' on <i>d</i> · ")
+    assert w.script_label.text() == "The script of the templates shown"
+    assert w.script.toPlainText() == template_recipe.to_script(pre)
+    # back on the ERTs: the Script tab shows theirs, and a save saves them
+    w.results.setCurrentWidget(w.ert_tab)
+    assert w.tab_result() is w.tab_results["erts"]
+    w.results.setCurrentWidget(w.script_tab)
+    assert w.script_label.text() == "The script of the ERTs shown"
+    assert w.script.toPlainText() == ert_recipe.to_script(pre)
+    w.results.setCurrentWidget(w.ert_tab)
+    assert w.save_analysis("first")
+    saved = dataset.load_analysis("first")
+    assert saved.table_names == ["erts"] and saved.recipe["type"] == "ErtRecipe"
+    assert recipe_from_dict(saved.recipe) == ert_recipe
+    assert bar.state == "saved" and bar.pills() == ["Saved as first"] and not bar.link.isHidden()
+    assert bar.save_button.text() == "Save as…" and bar.export_button.isEnabled()
+    assert bar.note.text().startswith("Saved in ")
+    # on the tab of the templates, a save saves the templates
+    w.results.setCurrentWidget(w.template_tab)
+    assert w.save_analysis("second")
+    saved = dataset.load_analysis("second")
+    assert "templates" in saved.table_names and saved.recipe["type"] == "TemplateRecipe"
+    assert recipe_from_dict(saved.recipe) == template_recipe
+    assert bars["templates"].pills() == ["Saved as second"] and bars["erts"].pills() == ["Saved as first"]
+    # each is selected in the list once listed; the link selects it again
+    w.wait_for_analyses()
+    assert list(w.analyses_model.frame()["analysis"]) == ["first", "second"]
+    assert _selected_analysis(w) == "second"
+    bars["erts"].link.linkActivated.emit("saved")
+    assert _selected_analysis(w) == "first"
+    # without a kind on the Events tab, with two results: it says so
+    w.results.setCurrentWidget(w.events_tab)
+    assert not w.save_analysis("third") and "Both tabs of results hold a result" in w.state.text()
+    # out of date once the events change: Run again, Save as they ran…
+    w.set_excluded_types(["rlp"])
+    for kind in ("erts", "templates"):
+        bar = bars[kind]
+        assert bar.state == "out of date"
+        assert bar.pills()[-1].startswith("Out of date: the events")
+        assert not bar.run_button.isHidden() and bar.run_button.isEnabled()
+        assert bar.save_button.text() == "Save as they ran…" and bar.save_button.isEnabled()
+    # saved, they keep the result and the recipe they ran with
+    assert w.save_analysis("third", kind="erts")
+    assert recipe_from_dict(dataset.load_analysis("third").recipe) == ert_recipe
+    assert bars["erts"].pills() == ["Saved as third", bars["erts"].pills()[-1]]
+    # Run again runs them with the events of now
+    bars["erts"].run_button.click()
+    w.wait_for(w.job[0], 240)
+    assert bars["erts"].state == "not saved" and bars["templates"].state == "out of date"
+    assert w.tab_results["erts"]["recipe"].events == w.events_recipe()
+    # a saved analysis opened goes to the tab of its kind: Save is off,
+    # Export on, and Ctrl+S does nothing
+    other = analysis(tmp_path)
+    assert other.open_analysis("second")
+    assert other.results.currentWidget() is other.template_tab
+    bar = other.bars["templates"]
+    assert bar.state == "opened" and bar.pills() == ["Saved analysis second"]
+    assert " · saved " in bar.text.text() and not bar.link.isHidden()
+    assert not bar.save_button.isEnabled() and bar.export_button.isEnabled()
+    assert other.bars["erts"].state == "none"
+    assert other.script.toPlainText() == dataset.load_analysis("second").script
+    other.save_shortcut()
+    assert other.save_dialog is None and other.open_save_dialog() is None
+    assert not other.save_analysis("fourth") and "saved analysis opened" in bar.note.text()
+
+
+def test_the_save_dialog(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    dataset = pre.dataset
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    for step in STEPS:
+        w.add_step(step)
+    # nothing to save: no dialog
+    assert w.open_save_dialog("erts") is None
+    _cut_every_type(w)
+    assert _run(w, "erts").state is JobState.DONE
+    dialog = w.open_save_dialog()
+    assert w.save_dialog is dialog and dialog.isVisible()
+    assert dialog.windowTitle() == "Save the event-related transients"
+    assert dialog.intro.text().startswith("Saves these ERTs as an <b>analysis</b> of the project")
+    assert dialog.name.text() == "erts-sig" and dialog.ok_button.text() == "Save"
+    assert dialog.folder.text().endswith("<b>erts-sig</b>")
+    assert dialog.folder.toolTip() == str(tmp_path / "derivatives" / "erts-sig")
+    # what goes in it, from the tables
+    notes = {file: label.text() for file, label in dialog.files}
+    assert list(notes) == ["erts.parquet", "analysis.json", "script.py", "dataset_description.json"]
+    n, k = _events_and_types(w.tab_results["erts"]["tables"]["erts"])
+    assert notes["erts.parquet"].startswith(f"the traces of {n} events of {k} types (")
+    assert notes["erts.parquet"].endswith("), each cut to its window")
+    assert notes["analysis.json"].startswith("the recipe: the dff of 'sig' from d, ")
+    assert notes["script.py"] == "makes erts.parquet again from the project, without the app"
+    assert notes["dataset_description.json"] == "marks the folder as a BIDS derivative of d"
+    assert "the margin past the windows" in dialog.left_out.text()
+    assert dialog.warning.isHidden() and dialog.stale.isHidden() and dialog.error.isHidden()
+    # the folder follows the name; no name, no save
+    dialog.name.setText("mine")
+    assert dialog.folder.text().endswith("<b>mine</b>")
+    dialog.name.setText(" ")
+    assert not dialog.ok_button.isEnabled()
+    # a name refused: the error, and the dialog stays open
+    for name, error in (("d", "cannot be saved into its source 'd'"),
+                        ("a/b", "must be the name of a folder of derivatives/")):
+        dialog.name.setText(name)
+        dialog.ok_button.click()
+        assert dialog.isVisible() and not dialog.error.isHidden() and error in dialog.error.text()
+    assert not dialog.try_save()
+    dialog.name.setText("x")
+    assert dialog.error.isHidden()
+    # Cancel saves nothing
+    dialog.reject()
+    assert w.save_dialog is None and dataset.analyses() == []
+    assert w.bars["erts"].state == "not saved"
+    # saved under a name: the dialog closes, the bar says so
+    dialog = w.open_save_dialog()
+    dialog.name.setText("ana")
+    dialog.ok_button.click()
+    assert not dialog.isVisible() and w.save_dialog is None
+    assert dataset.analyses() == ["ana"] and w.bars["erts"].pills() == ["Saved as ana"]
+    w.wait_for_analyses()
+    assert _selected_analysis(w) == "ana"
+    # opened again: the name saved last; it is taken, so it says so and
+    # the button reads Replace
+    dialog = w.open_save_dialog()
+    assert dialog.name.text() == "ana"
+    assert not dialog.warning.isHidden() and dialog.ok_button.text() == "Replace"
+    saved = dataset.load_analysis("ana", tables=False).saved
+    assert (f"An analysis named <b>ana</b> exists (ERTs, saved {when_text(saved)}). Saving replaces it."
+            in dialog.warning.text())
+    dialog.name.setText("ana2")
+    assert dialog.warning.isHidden() and dialog.ok_button.text() == "Save"
+    dialog.name.setText("ana")
+    dialog.ok_button.click()
+    assert not dialog.isVisible() and dataset.analyses() == ["ana"]
+    # the templates, out of date: their tables, and saved as they ran
+    _fit_two_types(w)
+    assert _run(w, "templates").state is JobState.DONE
+    tables = w.tab_results["templates"]["tables"]
+    w.template_form.min_events.setValue(2)
+    assert w.bars["templates"].state == "out of date"
+    w.bars["templates"].save_button.click()
+    dialog = w.save_dialog
+    assert dialog.windowTitle() == "Save the templates" and dialog.name.text() == "templates-sig"
+    assert [file for file, _ in dialog.files] == [f"{name}.parquet" for name in tables] + [
+        "analysis.json", "script.py", "dataset_description.json"
+    ]
+    notes = {file: label.text() for file, label in dialog.files}
+    assert notes["templates.parquet"].startswith("the templates of 2 event types (REWmag, pel), one ")
+    assert notes["script.py"] == "makes the tables again from the project, without the app"
+    assert "the ERTs, which are saved from their own tab" in dialog.left_out.text()
+    assert not dialog.stale.isHidden() and "saved as they ran" in dialog.stale.text()
+    # the name of an analysis of the ERTs: it names them
+    dialog.name.setText("ana")
+    assert "(ERTs, saved " in dialog.warning.text()
+    dialog.name.setText("tpl")
+    assert dialog.try_save()
+    assert recipe_from_dict(dataset.load_analysis("tpl").recipe).min_events == 1
+
+
+def test_the_export_dialog(analysis, tmp_path):
+    pre = _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    for step in STEPS:
+        w.add_step(step)
+    assert w.open_export_dialog("templates") is None
+    _fit_two_types(w)
+    recipe = w.recipe("templates")
+    assert _run(w, "templates").state is JobState.DONE
+    tables = w.tab_results["templates"]["tables"]
+    w.bars["templates"].export_button.click()
+    dialog = w.export_dialog
+    assert dialog.windowTitle() == "Export the templates" and dialog.isVisible()
+    assert dialog.format.currentText() == "parquet" and dialog.folder.text() == ""
+    assert not dialog.ok_button.isEnabled()
+    assert dialog.writes.text().startswith("Writes templates.parquet, intercepts.parquet, ")
+    assert dialog.writes.text().endswith(" recipe.json and script.py into the folder; files of the "
+                                         "same names there are replaced.")
+    dialog.format.setCurrentText("csv")
+    assert "templates.csv" in dialog.writes.text()
+    # a folder that cannot be made: the error, and the dialog stays open
+    blocker = tmp_path.parent / f"{tmp_path.name}-file"
+    blocker.write_text("")
+    dialog.folder.setText(str(blocker / "out"))
+    dialog.ok_button.click()
+    assert dialog.isVisible() and dialog.error.text().startswith("The export failed: ")
+    out = tmp_path.parent / f"{tmp_path.name}-export"
+    dialog.folder.setText(str(out))
+    assert dialog.error.isHidden()
+    dialog.ok_button.click()
+    assert not dialog.isVisible() and w.export_dialog is None
+    assert sorted(fn.name for fn in out.iterdir()) == sorted(
+        [f"{name}.csv" for name in tables] + ["recipe.json", "script.py"]
+    )
+    assert (out / "script.py").read_text() == recipe.to_script(pre, str(out))
+    assert w.bars["templates"].note.text() == f"Exported {len(tables) + 2} files into {out}."
+    # the next export starts with the folder and the format of the last
+    dialog = w.open_export_dialog()
+    assert (dialog.folder.text(), dialog.format.currentText()) == (str(out), "csv")
+    dialog.reject()
+
+
+def test_ctrl_s_saves_the_tab_of_results_on_screen(analysis, qtbot, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    _cut_every_type(w)
+    assert w.save_action.shortcut() == QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Save)
+    assert _run(w, "erts").state is JobState.DONE
+    w.activateWindow()
+    qtbot.waitActive(w)
+
+    def ctrl_s():
+        QTest.keyClick(w.results, QtCore.Qt.Key.Key_S, QtCore.Qt.KeyboardModifier.ControlModifier)
+        # Ctrl let go: else the app takes it as held, and the selections of
+        # the windows of the tests after this one add to themselves
+        QTest.keyRelease(w.results, QtCore.Qt.Key.Key_Control)
+
+    # nothing on the Events tab and on the Script tab
+    for tab in (w.events_tab, w.script_tab):
+        w.results.setCurrentWidget(tab)
+        ctrl_s()
+        assert w.save_dialog is None
+    # on the tab of the ERTs, their dialog; none on the templates, which
+    # have no result
+    w.results.setCurrentWidget(w.template_tab)
+    ctrl_s()
+    assert w.save_dialog is None
+    w.results.setCurrentWidget(w.ert_tab)
+    ctrl_s()
+    assert w.save_dialog is not None and w.save_dialog.windowTitle() == "Save the event-related transients"
+    w.save_dialog.reject()
+
+
+def test_the_bars_and_the_dialogs_follow_the_mode_of_the_app(analysis, qtbot, tmp_path):
+    _preprocessed(tmp_path)
+    w = analysis(tmp_path)
+    _use_every_type(w)
+    _cut_every_type(w)
+    assert _run(w, "erts").state is JobState.DONE
+    assert w.save_analysis("ana")
+    _fit_two_types(w)
+    assert _run(w, "templates").state is JobState.DONE
+    dialog = w.open_save_dialog()
+    dialog.name.setText("ana")
+    assert not dialog.warning.isHidden()
+    light = themes.LIGHT
+    bars = w.bars
+    assert light.good.background in bars["erts"].styleSheet()
+    assert light.notice.background in bars["templates"].styleSheet()
+    assert light.notice.background in dialog.warning.styleSheet()
+    app = QtWidgets.QApplication.instance()
+    theme = themes.theme()
+    original = QtGui.QPalette(app.palette())
+    try:
+        app.setPalette(QtGui.QPalette(QtGui.QColor("#202020")))
+        qtbot.waitUntil(lambda: theme.dark, timeout=5000)
+        dark = themes.colors()
+        assert dark.good.background in bars["erts"].styleSheet()
+        assert dark.notice.background in bars["templates"].styleSheet()
+        assert dark.good.pill in bars["erts"].saved_pill.styleSheet()
+        assert dark.link in bars["erts"].link.text()
+        assert dark.notice.background in dialog.warning.styleSheet()
+        assert dark.muted in dialog.left_out.styleSheet()
+        w.refresh_colors()
+        # out of date, in the dark
+        w.template_form.min_events.setValue(2)
+        assert dark.stale.background in bars["templates"].styleSheet()
+    finally:
+        app.setPalette(original)
+        qtbot.waitUntil(lambda: not theme.dark, timeout=5000)
+    assert light.stale.background in bars["templates"].styleSheet()
+    assert light.notice.background in dialog.warning.styleSheet()
+    dialog.reject()
+
+
+def test_what_the_tables_of_a_result_hold_in_words():
+    index = pd.MultiIndex.from_tuples(
+        [(*astuple(rec), name, onset, t, o) for rec in (REC, REC2) for name, onset in (("a", 1), ("b", 2))
+         for t, o in ((0, 0), (1, 1))],
+        names=[*RecordingId.LEVELS, "event_id", "onset", "time", "offset"],
+    )
+    erts = pd.DataFrame({"dff": np.arange(len(index), dtype=float)}, index=index)
+    assert result_counts({"erts": erts}) == "4 events of 2 types"
+    assert table_notes({"erts": erts}) == [
+        ("erts", "the traces of 4 events of 2 types (a, b), each cut to its window")
+    ]
+    recordings = pd.MultiIndex.from_tuples([astuple(REC), astuple(REC2)], names=list(RecordingId.LEVELS))
+    templates = pd.DataFrame({"template": [1.0, 2.0]}, index=pd.MultiIndex.from_tuples(
+        [("s1", "x", 0.0), ("s2", "x", 0.0)], names=["subject", "event_id", "offset"]))
+    root = pd.DataFrame({"template": [1.0]}, index=pd.MultiIndex.from_tuples(
+        [("x", 0.0)], names=["event_id", "offset"]))
+    n_events = pd.DataFrame({"x": [3, 4]}, index=recordings)
+    tables = {
+        "templates": templates,
+        "intercepts": pd.DataFrame({"intercept": [0.0, 0.0]}, index=recordings),
+        "n_events": n_events,
+        "n_unmatched": pd.DataFrame({"n_unmatched": [1, 0]}, index=recordings),
+        "scales": pd.DataFrame({"status": ["ok", "ok", "skipped"]}),
+        "group_templates_0": templates,
+        "group_templates_1": root,
+        "other": root,
+    }
+    assert result_counts(tables) == "7 events of 1 type"
+    assert table_notes(tables) == [
+        ("templates", "the templates of 1 event type (x), one per subject"),
+        ("intercepts", "the constant of each of the 2 recordings"),
+        ("n_events", "the number of events of each type placed in each recording (7 in all)"),
+        ("n_unmatched", "the number of events of each recording skipped, with no sample at their "
+                        "onset (1 in all)"),
+        ("scales", "the scale of each of the 3 events (2 fitted)"),
+        ("group_templates_0", "the templates of the groups per subject, which those below are "
+                              "pulled towards"),
+        ("group_templates_1", "the template of all recordings, which the groups are pulled towards"),
+        ("other", "a table of 1 row"),
+    ]
+    assert table_notes({"templates": root})[0][1].endswith("one of all recordings")
+    many = pd.DataFrame({"template": 0.0}, index=pd.MultiIndex.from_tuples(
+        [(name, 0.0) for name in "abcdefgh"], names=["event_id", "offset"]))
+    assert table_notes({"templates": many})[0][1] == (
+        "the templates of 8 event types (a, b, c, d, e, f and 2 more), one of all recordings"
+    )
+    now = datetime.datetime(2026, 12, 15, 9, 0)
+    assert when_text(datetime.datetime(2026, 12, 15, 8, 5), now) == "08:05"
+    assert when_text(datetime.datetime(2026, 12, 4, 16, 2), now) == "4 Dec 16:02"
+    assert when_text(datetime.datetime(2025, 12, 14, 16, 2), now) == "14 Dec 2025 16:02"
 
 
 def test_the_main_window_keeps_the_tabs_on_one_project(qtbot, pools, analysis_pool, tmp_path):
@@ -3156,8 +3543,8 @@ def test_only_public_names_of_the_core_and_the_workbench():
     }
     assert set(found) == {
         "__init__.py", "__main__.py", "analysis.py", "app.py", "export.py", "forms.py",
-        "events_tab.py", "icon.py", "importing.py", "raster.py", "recipe_forms.py", "theme.py",
-        "trace.py", "views.py",
+        "events_tab.py", "icon.py", "importing.py", "raster.py", "recipe_forms.py", "saving.py",
+        "theme.py", "trace.py", "views.py",
         "widgets.py", "window.py", "window_panels.py",
     }
     assert {k: v for k, v in found.items() if v} == {}

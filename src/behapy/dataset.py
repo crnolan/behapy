@@ -2200,6 +2200,7 @@ class Dataset:
             },
             configs={rec: r["config"] for rec, r in zip(recordings, record["recordings"])},
             behapy_version=record["behapy_version"],
+            saved=datetime.datetime.fromtimestamp((folder / _ANALYSIS_FILE).stat().st_mtime),
         )
 
     def analysis_is_stale(self, name: str) -> list[RecordingId]:

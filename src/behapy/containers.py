@@ -17,6 +17,7 @@ types and references of the channels and the fit records are fields.
 """
 from __future__ import annotations
 
+import datetime
 import math
 import numbers
 from dataclasses import astuple, dataclass, replace
@@ -483,6 +484,8 @@ class Analysis:
         configs: The config each of those recordings was preprocessed
             with (``Preprocessed.config``), by recording.
         behapy_version: The version of behapy that saved it.
+        saved: When it was saved, in local time: when its
+            ``analysis.json`` was last written. None when not known.
     """
 
     name: str
@@ -495,6 +498,7 @@ class Analysis:
     fingerprints: dict
     configs: dict
     behapy_version: str
+    saved: datetime.datetime | None = None
 
     def __repr__(self):
         return (
