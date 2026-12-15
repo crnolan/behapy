@@ -101,7 +101,8 @@ preprocess again under a new derivative name.
   `analysis.json`, which holds the recipe and, for each recording of the
   source, the config it was preprocessed with and a SHA-256 of its files
   and its events file. `load_analysis(name)` returns an `Analysis`
-  (`tables=False` reads all but the tables),
+  (`tables=False` reads all but the tables; `Analysis.saved` is when
+  its `analysis.json` was written),
   `analyses()` lists them, and `analysis_is_stale(name)` gives the
   recordings whose data changed since, or that were added or taken out.
   `derivatives()` does not list an analysis, and `preprocess` refuses
@@ -538,12 +539,28 @@ preprocess again under a new derivative name.
 - The traces are cut wider than their windows, by a margin set in the form of the ERTs ("Margin: 25% each side, at least 2 s"), so that the panels show them past the windows; what is shown in the other modes, saved and exported is cut back to the windows, and is the result of the recipe's script to the last bit.
 - In the form of the templates, each type has a basis in its row (Basis): free (one value per sample of its window), B-spline, raised cosine or break, with the number of functions and, under "…", the breaks (in seconds from the onset), the spacing of the knots at a break, their growth, how often the knot at a break is repeated and the degree. A type takes the basis that the guidance gives its window, shown grey italic, until one of its own is chosen, shown bold: free for a window of up to 128 samples, else break with 32 functions and a break at the onset and at the end of events of a fixed duration; ↺ gives it the default again. Values gives the number of values of each template and of the samples of its window. A basis that its window refuses (more functions than samples, too few for its breaks) is said in the row and stops the run. The recipe has one basis when every type fitted has the same, else a dict of the types with a basis; a recipe opened again gives each type the basis it has there.
 - Under the views, the trace of one recording (chosen in a list, or by a click in the table of the recordings) is drawn with its events, as a raster above the trace (a row per type) or as spans on it (the windows on the panels of the ERTs while they are shown with "Show on the recording", else the window of the ERTs or templates shown, or the duration of each event), and with the fit of the templates shown, each template scaled by its event's fit or not. The events are those of the result shown, or those after the steps when none is shown.
-- A result is saved as an analysis of the project (`derivatives/<name>/`)
-  or exported into a folder as parquet or CSV with `recipe.json` and a
-  script that writes the tables there again. The saved analyses are
-  listed, each marked stale with the recordings that changed since, and
-  one can be opened again: its tables in the views and its recipe in the
-  forms.
+- The tab of the ERTs and the tab of the templates each hold their own
+  result: the last run of their kind, or a saved analysis of that kind
+  opened, which goes to the tab of its kind. A bar on top of each tab,
+  above the view and the form, says what it holds (the quantity, the
+  signal and the derivative, its events and types, and when it ran or
+  was saved) and its state as a pill: not saved; saved as an analysis,
+  with a link that selects it under Saved analyses; a saved analysis
+  opened; or out of date, with what changed and "Run again". "Save to
+  the project…" in the bar, or Ctrl+S on the tab, opens a dialog with
+  the name (the name saved last, or `erts-<signal>` and
+  `templates-<signal>`), the folder it goes to, what goes in it, file by
+  file and from the tables of the result, and what is not saved; a name
+  that is that of a saved analysis says what that holds and when it was
+  saved, and the button reads Replace. The result is saved as it ran, as
+  an analysis of the project (`derivatives/<name>/`), or exported
+  ("Export…", with the format and the folder) into a folder as parquet
+  or CSV with `recipe.json` and a script that writes the tables there
+  again. The Script tab shows the script of the tab of results viewed
+  last, and the trace of a recording under the views its events. The
+  saved analyses are listed, each marked stale with the recordings that
+  changed since, and one can be opened again: its tables in the views
+  and its recipe in the forms.
 - ERT stands for event-related transients: the app (the Event-related transients tab, "Run the ERTs", "Set them on the ERTs…", the ERTs column of the Events tab and `in the ERTs` of `accounting`), the docstrings, the README and this changelog spell it so, where they said event-related traces.
 
 ### Simulation

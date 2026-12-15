@@ -1609,6 +1609,11 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(list(analysis.fingerprints), [REC])
         self.assertRegex(analysis.fingerprints[REC], "^[0-9a-f]{64}$")
         self.assertEqual(analysis.behapy_version, behapy.__version__)
+        # when it was saved: when its analysis.json was written
+        written = (Path(self.root) / "derivatives" / "ana" / "analysis.json").stat().st_mtime
+        # to the microsecond of a datetime; the file keeps finer times
+        self.assertAlmostEqual(analysis.saved.timestamp(), written, delta=1e-5)
+        self.assertEqual(bare_record.saved, analysis.saved)
         self.assertIn("'ana' of 'dff'", repr(analysis))
         # without a recipe and a script, and with the default derivative
         self.dataset.save_config(self.dataset.load_config().with_overrides(

@@ -18,9 +18,21 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 __all__ = [
-    "PALETTE", "STALE_OPACITY", "Colors", "Theme", "colors", "error_style", "is_dark", "restyle",
-    "theme", "type_color", "type_colors",
+    "PALETTE", "STALE_OPACITY", "Colors", "Theme", "Tone", "colors", "error_style", "is_dark",
+    "restyle", "theme", "type_color", "type_colors",
 ]
+
+
+@dataclass(frozen=True)
+class Tone:
+    """The colours of a bar or a box in one state: its background and its
+    border, and the background and the text of its pill (a short label
+    with rounded ends)."""
+
+    background: str
+    border: str
+    pill: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -37,6 +49,12 @@ class Colors:
         trace: The grey of the trace of a recording.
         error: The text of an error.
         warning: The text of a warning.
+        muted: Text that says less, such as what a dialog leaves out.
+        link: The text of a link.
+        quiet: The result bar of a tab with no result yet.
+        notice: The result bar of a result not saved, and a warning box.
+        good: The result bar of a result saved.
+        stale: The result bar of a result out of date.
     """
 
     dark: bool
@@ -47,15 +65,31 @@ class Colors:
     trace: str
     error: str
     warning: str
+    muted: str
+    link: str
+    quiet: Tone
+    notice: Tone
+    good: Tone
+    stale: Tone
 
 
 LIGHT = Colors(
     dark=False, background="#ffffff", foreground=(150, 150, 150), ink="#000000",
     legend=(255, 255, 255, 190), trace="#707070", error="#c00000", warning="#b35c00",
+    muted="#666666", link="#0b57d0",
+    quiet=Tone("#f5f5f5", "#d6d6d6", "#e4e4e4", "#555555"),
+    notice=Tone("#fff4e0", "#e9b96e", "#f6d9a4", "#6b4300"),
+    good=Tone("#e9f5ea", "#9dcfa3", "#c6e6ca", "#1f5a2a"),
+    stale=Tone("#efefef", "#c4c4c4", "#dcdcdc", "#4a4a4a"),
 )
 DARK = Colors(
     dark=True, background="#1e1e1e", foreground=(190, 190, 190), ink="#f2f2f2",
     legend=(40, 40, 40, 200), trace="#a0a0a0", error="#ff6b6b", warning="#f0a030",
+    muted="#a8a8a8", link="#8ab4f8",
+    quiet=Tone("#2a2a2a", "#454545", "#3a3a3a", "#c8c8c8"),
+    notice=Tone("#382b16", "#7a5a22", "#5a4219", "#f3c97a"),
+    good=Tone("#1b3220", "#3d6b45", "#2b4d31", "#a9dfb1"),
+    stale=Tone("#2c2c2c", "#555555", "#454545", "#c4c4c4"),
 )
 
 

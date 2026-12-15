@@ -270,10 +270,13 @@ The plots follow the light or dark mode of the system, and change when
 it does.
 
 Previews, batches and runs take place in worker processes, with progress
-and cancel, so the window never waits for a fit. A result is saved as an
-analysis of the project, or exported into a folder as parquet or CSV
-with `recipe.json` and `script.py`, a script that makes the same tables
-with behapy alone, to the last bit.
+and cancel, so the window never waits for a fit. The tab of the ERTs and
+the tab of the templates each keep their own result, with a bar on top
+that says what it is and whether it is saved. "Save to the project…"
+there (Ctrl+S) saves it as an analysis of the project, in a dialog that
+lists what goes in its folder; "Export…" writes it into a folder as
+parquet or CSV with `recipe.json` and `script.py`, a script that makes
+the same tables with behapy alone, to the last bit.
 
 An analysis is a folder of its own beside the derivative it read,
 BIDS style:
@@ -454,7 +457,7 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
   rate, and `der.fs(signal)` and `der.events` are the sampling rate and
   the events. A derivative that an earlier version wrote raises
   `OldFormatError`. `Analysis` is a saved analysis: its tables, recipe,
-  script and the derivative and recordings it read.
+  script, the derivative and recordings it read, and when it was saved.
 - **`behapy.fp`**: `normalise(raw, config)`; `downsample`,
   `find_disconnects`, `intervals_to_mask` and `reject`, which take a
   `Raw` or a frame of channels; `METHODS`, the registry of the methods
