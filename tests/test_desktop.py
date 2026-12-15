@@ -1790,6 +1790,12 @@ def test_the_groups_of_a_shrink(analysis, tmp_path):
     # one table of group templates: the groups, at the top of the tree
     assert [name for name in expected if name.startswith("group_")] == ["group_templates_0"]
     assert list(expected["group_templates_0"].index.names) == [*groups, "event_id", "offset"]
+    # on top, the mean of the groups, which are pulled towards nothing
+    view = w.template_view
+    n = expected["group_templates_0"].index.droplevel(["event_id", "offset"]).nunique()
+    assert f"mean ± SEM of the templates of the {n} groups" in view.info.text()
+    assert "pulled towards" not in view.info.text()
+    assert [p.title for p in view.panels][0] == "subject × label × task"
     form.groups.setText("")
     assert w.recipe("templates").pooling.groups == ()
     form.pooling.setCurrentIndex(form.pooling.findData("group"))

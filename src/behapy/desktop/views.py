@@ -1017,10 +1017,13 @@ class TemplateView(QtWidgets.QWidget):
         self._type_changed()
 
     def _top_text(self) -> str:
-        if group_template_tables(self.tables):
+        groups = group_template_tables(self.tables)
+        # the root of a shrunk fit, unless it has groups: then the last
+        # table is that of its groups
+        if groups and not [n for n in groups[-1].index.names if n not in ("event_id", "offset")]:
             return ("on top, the template of all recordings that the groups are pulled "
                     "towards.")
-        templates = self.tables["templates"]
+        templates = groups[-1] if groups else self.tables["templates"]
         names = [n for n in templates.index.names if n not in ("event_id", "offset")]
         if not names:
             return "on top, the template of all recordings."
