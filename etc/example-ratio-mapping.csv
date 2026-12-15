@@ -1,0 +1,13 @@
+block,subject,session,task,run,type,tdt_id,channel,reference,label
+synapse/test1/046139_40,046139,Test1,Test,01,ratiometric,A405,ExRaiAKAR.N,,DMS
+synapse/test1/046139_40,046139,Test1,Test,01,signal,A465,ExRaiAKAR,ExRaiAKAR.N,DMS
+synapse/test1/046139_40,046139,Test1,Test,01,control,A560,mCherry,,DMS
+synapse/test1/046139_40,046140,Test1,Test,01,ratiometric,B405,ExRaiAKAR.N,,DMS
+synapse/test1/046139_40,046140,Test1,Test,01,signal,B465,ExRaiAKAR,ExRaiAKAR.N,DMS
+synapse/test1/046139_40,046140,Test1,Test,01,control,B560,mCherry,,DMS
+synapse/test1/046141_045871,046141,Test1,Test,01,ratiometric,A405,ExRaiAKAR.N,,DMS
+synapse/test1/046141_045871,046141,Test1,Test,01,signal,A465,ExRaiAKAR,ExRaiAKAR.N,DMS
+synapse/test1/046141_045871,046141,Test1,Test,01,control,A560,mCherry,,DMS
+synapse/test1/046141_045871,045871,Test1,Test,01,ratiometric,B405,ExRaiAKAR.N,,DMS
+synapse/test1/046141_045871,045871,Test1,Test,01,signal,B465,ExRaiAKAR,ExRaiAKAR.N,DMS
+synapse/test1/046141_045871,045871,Test1,Test,01,control,B560,mCherry,,DMS

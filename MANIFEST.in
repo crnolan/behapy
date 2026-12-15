@@ -1,0 +1,4 @@
+# The source archive holds the package, its metadata and the changelog;
+# the tests need the fixtures of the repository, which it does not hold.
+include CHANGELOG.md
+prune tests
