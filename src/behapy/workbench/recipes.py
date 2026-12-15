@@ -1441,8 +1441,9 @@ class TemplateRecipe(_Script):
         }
         if fit.scales is not None:
             tables["scales"] = fit.scales
-        # with Shrink, the templates of the groups of each level and of
-        # all recordings, from the recording upwards
+        # with Shrink, the templates of the nodes of each pooling level
+        # and of the groups, or of all recordings, from the recording
+        # upwards
         for k, group in enumerate(fit.fit.group_templates or ()):
             tables[f"group_templates_{k}"] = group.to_frame()
         return tables
@@ -1525,7 +1526,7 @@ class TemplateRecipe(_Script):
         if not isinstance(self.pooling, Shrink):
             return []
         return [
-            "# the templates of the groups of each level and of all recordings",
+            "# the templates of each pooling level and of the groups (or of all recordings)",
             "for k, group in enumerate(fit.fit.group_templates):",
             '    group.to_frame().to_parquet(OUTPUT / f"group_templates_{k}.parquet")',
         ]

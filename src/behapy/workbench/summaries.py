@@ -226,9 +226,9 @@ def group_template_tables(tables: dict) -> list:
 
     Returns:
         The tables ``group_templates_<k>`` in the order of k: the
-        grouping levels from the recording upwards and then the root,
-        as ``TemplateFit.group_templates``; empty for a fit that was not
-        shrunk.
+        pooling levels from the recording upwards and then the groups,
+        or the root without groups, as ``TemplateFit.group_templates``;
+        empty for a fit that was not shrunk.
     """
     found = []
     for name in tables:
@@ -251,9 +251,10 @@ def template_top(tables: dict) -> pd.DataFrame:
     """What the templates of a fit are on top of the tree, per event type.
 
     With pooling ``"all"`` it is the template of all recordings, and
-    with ``Shrink`` the root, the template towards which those of the
-    groups are pulled: one template, without an error. Otherwise the
-    templates are those of the recordings or of the groups, and it is
+    with ``Shrink`` without groups the root, the template towards which
+    those of the groups are pulled: one template, without an error.
+    Otherwise the templates are those of the recordings or of the
+    groups (of a ``Group``, or of a ``Shrink`` with groups), and it is
     their mean, with its standard error across them.
 
     Args:
@@ -314,11 +315,12 @@ def _key(value) -> tuple:
 def template_panels(tables: dict, event_type: str) -> list:
     """The templates of one event type at each level of a fit.
 
-    The levels go from the top down: with ``Shrink``, the groups of the
-    top grouping level, then those of the level below, and so on, and
-    then the recordings; with ``"recording"`` or ``Group``, the
-    recordings or the groups alone; with ``"all"``, none, as the
-    template is that of ``template_top``.
+    The levels go from the top down: with ``Shrink``, its groups when
+    it has any (the root of a ``Shrink`` without groups is that of
+    ``template_top``), then the nodes of its top pooling level, then
+    those of the level below, and so on, and then the recordings; with
+    ``"recording"`` or ``Group``, the recordings or the groups alone;
+    with ``"all"``, none, as the template is that of ``template_top``.
 
     Args:
         tables: The tables of a ``TemplateRecipe``, or of a saved
@@ -332,7 +334,12 @@ def template_panels(tables: dict, event_type: str) -> list:
         KeyError: If the templates have no event type of that name.
     """
     templates = tables["templates"]
-    levels = [*reversed(group_template_tables(tables)[:-1]), templates]
+    groups = group_template_tables(tables)
+    # the last of them is the root, without levels, unless the fit has
+    # groups
+    if groups and not _group_names(groups[-1]):
+        groups = groups[:-1]
+    levels = [*reversed(groups), templates]
     if not _group_names(templates):
         template_curves(templates, event_type)
         return []
