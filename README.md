@@ -302,6 +302,7 @@ still runs after the project is moved.
 ```
 <root>/
   etc/preprocess.json                  the preprocess config
+  etc/columns.json                     the columns of the recordings
   etc/import/<name>.json               an import profile, and the plans
   etc/import/<name>-<time>.csv         of its imports
   rawdata/sub-<s>/ses-<s>/
@@ -474,7 +475,8 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
 - **`behapy.templates`**: `build_templates(data, events, window, fs=, pooling=)` fits a response template per event type by regression and returns a `TemplateFit`; `window` is one `(start, end)` or a dict with one per event type, as in `extract_erts`, and the template of each type spans its own window; `pooling` is `"recording"`, `"all"`,
   `Group(levels)` or `Shrink(...)` (partial pooling, with a penalty
   chosen by cross-validation, which also returns the templates of the
-  groups it shrinks towards; the search for the penalties fits the model
+  groups it shrinks towards, and takes `groups` that are never pooled
+  with each other, such as brain regions; the search for the penalties fits the model
   up to a few hundred times, and its time grows with about the fourth
   power of the number of event types, so leave out the types that you do
   not model). `fit_event_scales` fits one scale per
@@ -482,6 +484,7 @@ The settings of one recording, `<stem>_preprocess.json`, are a partial config of
   `non_negative=False`, and `two_level_fit` does both and returns a
   `TwoLevelFit`.
 - **`behapy.workbench`**: what the desktop app does, without a window, on the names above only. `ProjectSession(root)` has the table of the recordings and what each has for preprocessing, and opens a recording as a `RecordingEditor`: its rejected intervals and their marks, and its reference window, edited as the dashboard edits them and saved at once, with undo, and a preview of what `preprocess` would store. `JobPool` runs long calls in worker processes, with progress, logs and cancel. `EventsRecipe`, `ErtRecipe` and `TemplateRecipe` hold the arguments of an analysis (`ErtRecipe.event_types` names the types whose events the ERTs are cut around, None for every type; `TemplateRecipe.basis` takes a basis per event type, such as `{"CS": ("break", 32, {"breaks": (0.0, 120.0)})}`, with the breaks in seconds, and `default_basis` gives the basis that the guidance of `break_basis` gives a window): `run(derivative)` makes the calls, and `to_script(derivative, output)` writes a script that makes the same calls with behapy alone and gives the same tables to the last bit. `save_analysis(derivative, result, name)` saves the tables as an analysis with the recipe (`recipe_to_dict`, read back with `recipe_from_dict`) and its script. `behapy.workbench.summaries` makes what the app draws of the ERTs and templates, as frames, `template_fit` the fit of the templates on the trace of a recording, and `relative_onsets` and `window_overlaps` where the events fall around each other and how often the window of a type holds an event of another. `ImportSession(root)` is the Import tab without a window: an import profile edited with undo, the scan, the plan with its status, and the import, as calls for a `JobPool`.
+- **`behapy.columns`**: `Column(name, by, values)` gives the recordings a value that some of their levels decide, such as the region of a label; `add_columns` adds columns to data or events as recording levels, so that `Group` and `Shrink` can name them. A project keeps its columns in `etc/columns.json` (`Dataset.load_columns`, `Dataset.save_columns`).
 - **`behapy.importers`**: the import of instrument data (see Importing). `Profile` is an import profile, `scan_sources` reads the headers of the sources, `plan_project` makes and checks the plan with the status of each row, `run_import` writes it and `record_import` saves its record; `import_project(dataset, profile)` does all of it. An importer of another format subclasses `Importer` (`find`, `scan`, `read`) and is registered with `register`.
 - **`behapy.simulate`**: simulated recordings with a known truth, for
   testing a pipeline or an analysis. `simulate_events` draws the events
