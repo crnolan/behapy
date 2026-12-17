@@ -26,6 +26,7 @@ from behapy.dataset import Dataset, RecordingId
 try:
     from behapy import importers
     from behapy.importers import tdt as tdt_importer
+    from tdt import StructType
 except ImportError as e:  # needs the tdt package
     raise unittest.SkipTest(f"behapy.importers not importable: {e}")
 from behapy.importers import (
@@ -132,12 +133,14 @@ class FakeBlocks:
             for name in block.epocs:
                 stores[name] = SimpleNamespace(name=name, type_str="epocs")
             t0 = block.start.timestamp()
-            return SimpleNamespace(stores=stores, start_time=np.array([t0]),
+            # tdt gives its structures as StructType, a dict that keeps its
+            # entries as attributes: `key in` it is always false
+            return SimpleNamespace(stores=StructType(stores), start_time=np.array([t0]),
                                    stop_time=np.array([t0 + N / FS]))
         self.reads.append((Path(path).name, tuple(store)))
         return SimpleNamespace(
-            streams={k: v for k, v in block.streams.items() if k in store},
-            epocs={k: v for k, v in block.epocs.items() if k in store},
+            streams=StructType({k: v for k, v in block.streams.items() if k in store}),
+            epocs=StructType({k: v for k, v in block.epocs.items() if k in store}),
         )
 
     def patch(self):
