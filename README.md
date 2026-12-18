@@ -10,7 +10,7 @@ raw recordings in a BIDS-like project folder, rejected intervals and
 settings set in a dashboard or the desktop app, normalisation to dF/F,
 and event-related transients (ERTs) and response templates of behavioural events.
 
-Version 0.9.0.
+Version 0.9.1.
 [CHANGELOG.md](https://github.com/crnolan/behapy/blob/dev/CHANGELOG.md)
 lists what changed since earlier versions, and how a script written for
 them is rewritten.
