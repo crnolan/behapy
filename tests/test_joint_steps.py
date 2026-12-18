@@ -297,8 +297,8 @@ def test_a_short_rejection_marked_instrument_gets_a_step():
 
 def test_marks_of_merged_rejections():
     # two rejections with 10 s of data between them are one gap: marked "instrument" if one of
-    # them is, else "keep" if one is; its step is in the rejection whose mark gave the kind, not in
-    # the data between them
+    # them is, else "keep" if one is and no unmarked one counts as "instrument"; its step is in the
+    # rejection that gave the kind, not in the data between them
     t, Fa, Fb = recording()
     Fa, Fb = rejected(t, Fa, Fb, (580.0, 590.0), (600.0, 610.0))
     both = [(580.0, 590.0, "keep"), (600.0, 610.0, "instrument")]
@@ -306,8 +306,11 @@ def test_marks_of_merged_rejections():
     assert res.instrument_steps == [pytest.approx(605.0, abs=0.1)] and res.gap_steps == []
     (inst,) = record_steps(res)["instrument_steps"]
     assert (inst["start"], inst["end"]) == (pytest.approx(600.0, abs=0.1), pytest.approx(610.0, abs=0.1))
-    res = fit(t, Fa, Fb, interval_steps=[(600.0, 610.0, "keep")])
+    res = fit(t, Fa, Fb, gap_step_kind="keep", interval_steps=[(600.0, 610.0, "keep")])
     assert res.gap_steps == [pytest.approx(605.0, abs=0.1)] and res.instrument_steps == []
+    # the unmarked 10 s rejection counts as the default kind, "instrument"
+    res = fit(t, Fa, Fb, interval_steps=[(600.0, 610.0, "keep")])
+    assert res.instrument_steps == [pytest.approx(585.0, abs=0.1)] and res.gap_steps == []
     # not marked: in the longest rejection
     t, Fa, Fb = recording()
     Fa, Fb = rejected(t, Fa, Fb, (570.0, 590.0), (600.0, 610.0))
@@ -315,6 +318,26 @@ def test_marks_of_merged_rejections():
     # a mark of no length in the data between them puts the step there
     res = fit(t, Fa, Fb, interval_steps=[(595.0, 595.0, "instrument")])
     assert res.instrument_steps == [pytest.approx(595.0)]
+
+
+def test_an_unmarked_part_of_merged_rejections_takes_the_kind_of_the_config():
+    # beside a rejection marked "keep", an unmarked one that would have a step of its own (at least
+    # gap_step_s) counts as gap_step_kind: an instrument step in it by default, a kept step in the
+    # marked one with "keep"; a shorter one leaves the kept step
+    t, Fa, Fb = recording()
+    keep = [(580.0, 590.0, "keep")]
+    Fa1, Fb1 = rejected(t, Fa, Fb, (580.0, 590.0), (600.0, 612.0))
+    res = fit(t, Fa1, Fb1, interval_steps=keep)
+    assert res.instrument_steps == [pytest.approx(606.0, abs=0.1)] and res.gap_steps == []
+    (inst,) = record_steps(res)["instrument_steps"]
+    assert (inst["start"], inst["end"]) == (pytest.approx(600.0, abs=0.1), pytest.approx(612.0, abs=0.1))
+    assert inst["marked"] is False
+    res = fit(t, Fa1, Fb1, gap_step_kind="keep", interval_steps=keep)
+    assert res.gap_steps == [pytest.approx(585.0, abs=0.1)] and res.instrument_steps == []
+    assert record_steps(res)["gap_steps"][0]["marked"] is True
+    Fa2, Fb2 = rejected(t, Fa, Fb, (580.0, 590.0), (600.0, 605.0))
+    res = fit(t, Fa2, Fb2, interval_steps=keep)
+    assert res.gap_steps == [pytest.approx(585.0, abs=0.1)] and res.instrument_steps == []
 
 
 def test_the_data_between_merged_rejections_keeps_its_baseline():

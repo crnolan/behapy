@@ -382,13 +382,17 @@ app with the keys I, K and D on a selected interval. An interval marked `instrum
 its length, so a known change of the instrument, such as a change of LED
 power, is a short rejected interval around it, marked `instrument`. A
 mark applies to the gap it touches (within 1 s). Rejected intervals with
-less than 20 s of data between them are one gap, which is `instrument`
-if any of its marks is. Its one step goes inside the rejected interval
-whose mark gave the kind (with no mark, the longest of them), never in
-the data between them: a `keep` interval next to an `instrument` one
-leaves the step in the `instrument` one. A step needs 20 s of data on
-each side, and a marked interval that cannot have one is named in a
-warning.
+less than 20 s of data between them are one gap, with one step. An
+unmarked interval in it that would have a step of its own (at least
+`gap_step_s`) counts as the kind of the config, and `instrument` wins:
+the gap is `instrument` if any of its intervals is, by its mark or, with
+the default `gap_step_kind`, unmarked. The step goes inside the rejected
+interval that gave the kind (the longest such; with no mark, the longest
+interval), never in the data between them: a `keep` interval next to an
+`instrument` one, or (by default) next to an unmarked one of at least
+`gap_step_s`, leaves the step in the other one. A step needs 20 s of
+data on each side, and a marked interval that cannot have one is named
+in a warning.
 
 **Designs that reject the handling around an injection should mark
 those intervals `keep`**, or set `gap_step_kind` to `"keep"` for the

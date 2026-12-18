@@ -57,8 +57,11 @@ Rejected samples (NaN in either channel) and gaps:
   leave the two steps unidentified), and a gap with less than 20 s of
   valid data on either side gets no step. A merged gap has one step,
   at the midpoint of one of its rejected parts, never in the data
-  between them: the part that a mark of the gap's kind touches, else
-  the longest part. What a gap's step is comes from its kind:
+  between them. An unmarked part of a merged gap that would have a
+  step of its own counts as ``gap_step_kind``, so beside a part marked
+  ``"keep"`` it makes the gap ``"instrument"`` by default; the step is
+  in the part that gave the gap its kind (the longest such), or in the
+  longest part. What a gap's step is comes from its kind:
 
   - ``"instrument"``: a change of the instrument (the light path, the
     power of an LED). Both of its steps go into the baselines, so that
@@ -737,26 +740,28 @@ def _touches(start, end, a, b):
     return start <= b + MARK_TOLERANCE_S and end >= a - MARK_TOLERANCE_S
 
 
-def _step_place(parts, marks, marked):
+def _step_place(parts, marks, kind, by_mark, unmarked):
     """Where the step of a merged gap goes: ``(time, start, end)`` in seconds.
 
     The step lies at the midpoint of one rejected part of the gap, never
     in the data between the parts, which would then take the baseline
-    of the wrong side: the longest part that a mark of kind ``marked``
-    touches, or the longest part when the gap is not marked. A gap
-    marked only by an interval of no length in the data between its
-    parts has its step at that mark (``start == end``), as an interval
-    marked ``"instrument"`` that touches no gap does.
+    of the wrong side: when a mark gave the gap its kind (``by_mark``),
+    the longest part that a mark of that kind touches; otherwise the
+    longest of ``unmarked``, the parts that count as the kind of the
+    config, or the longest part when there are none. A gap marked only
+    by an interval of no length in the data between its parts has its
+    step at that mark (``start == end``), as an interval marked
+    ``"instrument"`` that touches no gap does.
     """
-    if marked is None:
-        hit = parts
+    if by_mark:
+        hit = [p for p in parts if any(k == kind and _touches(s, e, *p) for s, e, k in marks)]
     else:
-        hit = [p for p in parts if any(k == marked and _touches(s, e, *p) for s, e, k in marks)]
+        hit = unmarked or parts
     if hit:
         start, end = max(hit, key=lambda p: p[1] - p[0])
         return 0.5 * (start + end), start, end
     a, b = parts[0][0], parts[-1][1]
-    s, e, _ = max((m for m in marks if m[2] == marked and _touches(m[0], m[1], a, b)), key=lambda m: m[1] - m[0])
+    s, e, _ = max((m for m in marks if m[2] == kind and _touches(m[0], m[1], a, b)), key=lambda m: m[1] - m[0])
     m = min(max(0.5 * (s + e), a), b)
     return m, m, m
 
@@ -802,10 +807,15 @@ def interval_steps_for(t, Fa, Fb, gap_step_s=GAP_STEP_S, gap_step_kind=GAP_STEP_
     and last valid sample, those with less than ``min_side_s`` of data
     between them merged) are taken in turn. A gap that a marked interval
     touches (within MARK_TOLERANCE_S) takes the mark; with both kinds
-    among its marks it is ``"instrument"``. Then:
+    among its marks it is ``"instrument"``. A rejected part of a merged
+    gap that no mark touches and that is at least ``gap_step_s`` long,
+    so that it would have a step of its own, counts as
+    ``gap_step_kind``: with ``"instrument"``, it makes the gap
+    ``"instrument"`` beside a part marked ``"keep"``. Then:
 
-    - marked ``"instrument"``: an instrument step, whatever the length
-      of the gap;
+    - marked ``"instrument"``, or holding such a part when
+      ``gap_step_kind`` is ``"instrument"``: an instrument step,
+      whatever the length of the gap;
     - marked ``"keep"``, or not marked: a step if the gap is at least
       ``gap_step_s`` long, of the marked kind or else ``gap_step_kind``;
       none for a shorter gap;
@@ -815,9 +825,13 @@ def interval_steps_for(t, Fa, Fb, gap_step_s=GAP_STEP_S, gap_step_kind=GAP_STEP_
 
     The step of a gap of several rejected parts lies at the midpoint of
     one of them, not in the data between them (``_step_place``): the
-    longest part that a mark of the gap's kind touches, else the longest
-    part. Marked ``"keep"`` and ``"instrument"``, it is in the part
-    marked ``"instrument"``.
+    longest part that a mark of the gap's kind touches when a mark gave
+    the kind, else the longest unmarked part that counts as
+    ``gap_step_kind``, else the longest part. Marked ``"keep"`` and
+    ``"instrument"``, it is in the part marked ``"instrument"``; marked
+    ``"keep"`` beside an unmarked part of ``gap_step_s`` or more, with
+    the default ``gap_step_kind``, it is an instrument step in the
+    unmarked part.
 
     An interval marked ``"instrument"`` that touches no gap is an
     instrument step at its midpoint, when that lies between the first
@@ -841,7 +855,7 @@ def interval_steps_for(t, Fa, Fb, gap_step_s=GAP_STEP_S, gap_step_kind=GAP_STEP_
         rejected part that holds it, s), ``start`` and ``end`` (the last
         valid sample before that part and the first after it, s; both
         ``time`` for a step where nothing was rejected), ``kind`` and
-        ``marked`` (whether a mark gave the kind).
+        ``marked`` (whether a mark gave the kind, not the config).
     """
     t = np.asarray(t, float)
     valid = np.isfinite(Fa) & np.isfinite(Fb)
@@ -857,12 +871,16 @@ def interval_steps_for(t, Fa, Fb, gap_step_s=GAP_STEP_S, gap_step_kind=GAP_STEP_
                 used[i] = True
                 kinds.add(k)
         marked = next((k for k in GAP_STEP_KINDS if k in kinds), None)
-        if marked == "instrument":
-            kind = marked
+        # an unmarked part long enough for a step of its own counts as gap_step_kind
+        unmarked = [p for p in parts if gap_step_s and p[1] - p[0] >= gap_step_s
+                    and not any(_touches(s, e, *p) for s, e, _ in marks)]
+        if marked == "instrument" or (unmarked and gap_step_kind == "instrument"):
+            kind = "instrument"
         elif gap_step_s and b - a >= gap_step_s:
             kind = marked or gap_step_kind
         else:
             continue
+        by_mark = marked == kind
         before, after = valid[t <= a].sum() * dt, valid[t >= b].sum() * dt
         if before < min_side_s or after < min_side_s:
             if marked is not None:
@@ -871,8 +889,8 @@ def interval_steps_for(t, Fa, Fb, gap_step_s=GAP_STEP_S, gap_step_kind=GAP_STEP_
                     f"{min_side_s:.0f} s of data on one side, and gets no step."
                 )
             continue
-        time, start, end = _step_place(parts, marks, marked)
-        out.append({"time": time, "start": start, "end": end, "kind": kind, "marked": marked is not None})
+        time, start, end = _step_place(parts, marks, kind, by_mark, unmarked)
+        out.append({"time": time, "start": start, "end": end, "kind": kind, "marked": by_mark})
     tv = t[valid]
     for (s, e, k), hit in zip(marks, used):
         if hit or k != "instrument":
