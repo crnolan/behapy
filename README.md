@@ -383,8 +383,12 @@ its length, so a known change of the instrument, such as a change of LED
 power, is a short rejected interval around it, marked `instrument`. A
 mark applies to the gap it touches (within 1 s). Rejected intervals with
 less than 20 s of data between them are one gap, which is `instrument`
-if any of its marks is; a step needs 20 s of data on each side, and a
-marked interval that cannot have one is named in a warning.
+if any of its marks is. Its one step goes inside the rejected interval
+whose mark gave the kind (with no mark, the longest of them), never in
+the data between them: a `keep` interval next to an `instrument` one
+leaves the step in the `instrument` one. A step needs 20 s of data on
+each side, and a marked interval that cannot have one is named in a
+warning.
 
 **Designs that reject the handling around an injection should mark
 those intervals `keep`**, or set `gap_step_kind` to `"keep"` for the

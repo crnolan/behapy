@@ -202,8 +202,12 @@ preprocess again under a new derivative name.
   rejected interval marked `instrument`, and one that holds no rejected
   sample is a step at its midpoint), and marked `keep` its step stays in
   dF/F. A mark applies to the gap it touches, within 1 s; where gaps
-  merge (less than 20 s of data between them), `instrument` wins, and a
-  marked interval that cannot have a step is named in a warning.
+  merge (less than 20 s of data between them), `instrument` wins, the
+  one step goes inside the rejected interval whose mark gave the kind
+  (with no mark, the longest), not at the midpoint of the merged gap,
+  which could lie in the data between them and give that data the
+  baseline of the other side, and a marked interval that cannot have a
+  step is named in a warning.
   `fp.normalise` and `joint_fit_arrays` take the marks as
   `interval_steps`, and `Dataset` passes those of the rejections file.
   The steps in the fit record say whether a mark gave their kind
