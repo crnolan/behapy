@@ -64,7 +64,8 @@ class ChangelogTests(unittest.TestCase):
 
     def test_the_release_and_the_issues(self):
         text = CHANGELOG.read_text(encoding="utf-8")
-        self.assertTrue(text.startswith("# Changelog\n\n## 0.9.0\n"))
+        self.assertTrue(text.startswith("# Changelog\n\n## 0.9.1\n"))
+        self.assertEqual(text.count("\n## 0.9.0\n"), 1)
         for name in ("ppd", "ppv", "torch", "behapy[dashboard]", "Known defects that stay"):
             self.assertIn(name, text)
 

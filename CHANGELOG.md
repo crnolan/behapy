@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.9.1
+
+Two fixes to 0.9.0, and one message less. Config files, rejections
+files and stored results of 0.9.0 are read as they are.
+
+- TDT blocks were not imported: every row of `behapy import`, of
+  `behapy tdt2bids` and of the Import tab of the desktop app failed with
+  "the block has no store ...", and the Import tab showed no channels.
+  `tdt` gives the stores of a block as `StructType`, a `dict` that keeps
+  its entries as attributes, so `in` found none of them.
+- Rejected intervals with less than 20 s of data between them are one
+  gap, with one step. Its step went at the midpoint of the merged gap,
+  which can lie in the data between the intervals, so that data took the
+  baseline of the other side. It now goes inside the rejected interval
+  that gave the gap its kind (the longest such; with no mark, the
+  longest interval). An unmarked interval that would have a step of its
+  own (at least `gap_step_s`) counts as the kind of the config, and
+  `instrument` still wins: with the default `gap_step_kind`, an interval
+  marked `keep` next to such an unmarked one gives an instrument step,
+  in the unmarked one, where 0.9.0 gave the whole gap a kept step.
+  `marked` of a step in the fit record says whether a mark, not the
+  config, gave its kind. Recordings with such gaps change when they are
+  preprocessed again. Their stored results are not marked stale, so
+  preprocess them with `--overwrite` or under a new derivative name.
+- A project without `etc/preprocess.json` logged "No preprocess config
+  found ..." each time the config of a recording was worked out, once
+  for each recording at every refresh; it is logged once now.
+  `Dataset.create` (*New project…* in the Import tab) writes the file
+  with the default config, so that a new project keeps its settings when
+  the defaults of behapy change; a project is never written to by
+  reading it. `Dataset.has_config` says whether a project has the file.
+  The *Project config* tab says when a project has no file, and *Write
+  the defaults* writes it.
+
 ## 0.9.0
 
 The first release since 0.0.3. It is a rewrite of the preprocessing and
@@ -202,14 +236,8 @@ preprocess again under a new derivative name.
   rejected interval marked `instrument`, and one that holds no rejected
   sample is a step at its midpoint), and marked `keep` its step stays in
   dF/F. A mark applies to the gap it touches, within 1 s; where gaps
-  merge (less than 20 s of data between them), `instrument` wins, an
-  unmarked interval that would have a step of its own counts as the kind
-  of the config (so next to one marked `keep` it gives an instrument
-  step by default), the one step goes inside the rejected interval that
-  gave the kind (with no mark, the longest), not at the midpoint of the
-  merged gap, which could lie in the data between them and give that
-  data the baseline of the other side, and a marked interval that cannot
-  have a step is named in a warning.
+  merge (less than 20 s of data between them), `instrument` wins, and a
+  marked interval that cannot have a step is named in a warning.
   `fp.normalise` and `joint_fit_arrays` take the marks as
   `interval_steps`, and `Dataset` passes those of the rejections file.
   The steps in the fit record say whether a mark gave their kind
