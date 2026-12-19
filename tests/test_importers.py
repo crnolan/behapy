@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from behapy import console
+from behapy.config import PreprocessConfig
 from behapy.dataset import Dataset, RecordingId
 
 try:
@@ -513,6 +514,10 @@ class StorageTests(unittest.TestCase):
             self.assertTrue((Path(root) / "p/rawdata").is_dir())
             description = json.loads((Path(root) / "p/dataset_description.json").read_text())
             self.assertEqual(description["Name"], "p")
+            # the default config is written, so the project keeps it
+            self.assertTrue(dataset.has_config())
+            self.assertEqual(json.loads(dataset.config_path().read_text()),
+                             PreprocessConfig().to_dict())
             self.assertEqual(dataset.import_profiles(), [])
             with self.assertRaises(FileNotFoundError):
                 dataset.load_import_profile("fp")
@@ -529,8 +534,15 @@ class StorageTests(unittest.TestCase):
                              ("fp-2-20261211-093000.csv", "fp-2-20261211-093000-2.csv"))
             self.assertEqual(dataset.import_profiles(), ["fp-2"])
             # a project is kept as it is
+            dataset.save_config(PreprocessConfig.from_dict({"downsample_factor": 2}))
+            config = dataset.config_path().read_bytes()
             Dataset.create(Path(root) / "p")
             self.assertEqual(dataset.import_profiles(), ["fp-2"])
+            self.assertEqual(dataset.config_path().read_bytes(), config)
+            # also one without a config: it keeps the defaults of behapy
+            dataset.config_path().unlink()
+            Dataset.create(Path(root) / "p")
+            self.assertFalse(dataset.has_config())
 
 
 class SessionMapTests(_Project):

@@ -98,7 +98,8 @@ class ConfigForm(QtWidgets.QWidget):
     refuses is not saved, the field goes back to the config's value and
     the form says why. A config that does not load is shown as an error,
     and the form cannot be edited until a project whose config loads is
-    shown.
+    shown. For a project without ``etc/preprocess.json`` the form says
+    that the defaults are shown, and *Write the defaults* writes them.
 
     Signals:
         saved(): The config was saved.
@@ -115,8 +116,27 @@ class ConfigForm(QtWidgets.QWidget):
         self.error.setWordWrap(True)
         self.error.setStyleSheet(error_style())
         self.error.hide()
+        self.defaults = QtWidgets.QLabel(
+            "The project has no etc/preprocess.json, so it gets the defaults of "
+            "behapy, shown here. Changing a field writes the file, with the "
+            "defaults for the others."
+        )
+        self.defaults.setWordWrap(True)
+        self.write_defaults = QtWidgets.QPushButton("Write the defaults")
+        self.write_defaults.setToolTip(
+            "Write etc/preprocess.json with these values, so that the project "
+            "keeps them when the defaults of behapy change."
+        )
+        self.write_defaults.clicked.connect(self._write_defaults)
+        self.defaults_row = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.defaults_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.defaults, 1)
+        row.addWidget(self.write_defaults, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        self.defaults_row.hide()
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(self.error)
+        layout.addWidget(self.defaults_row)
         self.fields: dict = {}
         for section, title in SECTIONS:
             box = QtWidgets.QGroupBox(title)
@@ -161,6 +181,7 @@ class ConfigForm(QtWidgets.QWidget):
         """
         self._dataset = None
         self.config = PreprocessConfig()
+        self.defaults_row.hide()
         if dataset is None:
             self._show_error("")
             self._set_widgets()
@@ -175,9 +196,18 @@ class ConfigForm(QtWidgets.QWidget):
             return False
         self._dataset = dataset
         self._show_error("")
+        self.defaults_row.setVisible(not dataset.has_config())
         self._set_widgets()
         self.setEnabled(True)
         return True
+
+    def _write_defaults(self) -> None:
+        if self._dataset is None:
+            return
+        self._dataset.save_config(self.config)
+        logger.info(f"The config of the project written to {self._dataset.config_path()}.")
+        self.defaults_row.hide()
+        self.saved.emit()
 
     def _set_widgets(self) -> None:
         stored = self.config.to_dict()
@@ -233,6 +263,7 @@ class ConfigForm(QtWidgets.QWidget):
         logger.info(f"The config of the project: {name} set to {value!r}.")
         self.config = config
         self._show_error("")
+        self.defaults_row.hide()
         self._set_widgets()
         self.saved.emit()
 

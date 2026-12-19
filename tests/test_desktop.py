@@ -37,6 +37,7 @@ from intervaltree import Interval, IntervalTree  # noqa: E402
 
 import behapy  # noqa: E402
 from behapy import fp  # noqa: E402
+from behapy.config import PreprocessConfig  # noqa: E402
 from behapy.dataset import Dataset, PreprocessStatus, RecordingId  # noqa: E402
 from behapy.desktop import main  # noqa: E402
 from behapy.desktop import analysis as analysis_module  # noqa: E402
@@ -554,6 +555,31 @@ def test_the_config_of_the_project(window, tmp_path):
     form.field("normalisation", "isosbestic").setCurrentText("joint")
     assert dataset.load_config().normalisation["isosbestic"] == "joint"
     assert form.error.isHidden()
+
+
+def test_a_project_without_a_config_file(window, tmp_path):
+    dataset = _project(tmp_path, (REC,))
+    dataset.config_path().unlink()
+    w = window(tmp_path)
+    _open(w)
+    form = w.config_form
+    assert form.isEnabled() and not form.defaults_row.isHidden()
+    assert "no etc/preprocess.json" in form.defaults.text()
+    assert form.field(None, "downsample_factor").text() == str(PreprocessConfig().downsample_factor)
+    form.write_defaults.click()
+    assert form.defaults_row.isHidden()
+    assert dataset.has_config() and dataset.load_config() == PreprocessConfig()
+    assert json.loads(dataset.config_path().read_text()) == PreprocessConfig().to_dict()
+    # changing a field writes the file too
+    dataset.config_path().unlink()
+    form.show_project(dataset)
+    assert not form.defaults_row.isHidden()
+    _type(form.field(None, "downsample_factor"), "2")
+    assert form.defaults_row.isHidden()
+    assert dataset.load_config().downsample_factor == 2
+    # a project with the file says nothing of it
+    form.show_project(dataset)
+    assert form.defaults_row.isHidden()
 
 
 def test_a_config_that_does_not_load(window, tmp_path):

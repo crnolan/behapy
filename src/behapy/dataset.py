@@ -100,6 +100,9 @@ _DESCRIPTION_FILE = "dataset_description.json"
 _ANALYSIS_FILE = "analysis.json"
 _SCRIPT_FILE = "script.py"
 _BIDS_VERSION = "1.10.0"
+# The preprocess configs that load_config found missing and said so:
+# once for each file in a process, not at every recording
+_MISSING_CONFIGS: set[Path] = set()
 # The format of analysis.json
 _ANALYSIS_FORMAT = 1
 # The name of a table of an analysis, the stem of its parquet file
@@ -529,13 +532,22 @@ class Dataset:
     # ------------------------------------------------------------------
     # Config
 
+    def has_config(self) -> bool:
+        """Whether the project has its preprocess config,
+        ``etc/preprocess.json``; without it ``load_config`` gives the
+        default config."""
+        return self.config_path().is_file()
+
     def load_config(self) -> _config.PreprocessConfig:
         """The preprocess config of the project.
 
         Returns:
             The config that ``etc/preprocess.json`` holds, with the
             default for every key that the file does not have; the
-            default config for a project without the file.
+            default config for a project without the file, which is
+            logged once for each file in a process. The file is not
+            written: ``Dataset.create`` writes it for a new project, and
+            ``save_config`` writes it.
 
         Raises:
             ValueError: If the file is not a preprocess config: it holds
@@ -552,7 +564,9 @@ class Dataset:
             with open(fn, "r") as file:
                 stored = json.load(file)
         except FileNotFoundError:
-            logger.info(f"No preprocess config found at {fn}, using default config.")
+            if fn.absolute() not in _MISSING_CONFIGS:
+                _MISSING_CONFIGS.add(fn.absolute())
+                logger.info(f"No preprocess config found at {fn}, using default config.")
             return _config.PreprocessConfig()
         except json.JSONDecodeError as e:
             raise ValueError(f"{fn} is not a preprocess config: not JSON ({e}).") from None
@@ -593,6 +607,7 @@ class Dataset:
         fn.parent.mkdir(parents=True, exist_ok=True)
         with open(fn, "w", newline="\n") as file:
             json.dump(stored, file, indent=4)
+        _MISSING_CONFIGS.discard(fn.absolute())
         logger.debug(f"Saved preprocess config to {fn}")
 
     # ------------------------------------------------------------------
@@ -2287,8 +2302,10 @@ class Dataset:
     @classmethod
     def create(cls, root) -> "Dataset":
         """Make the folders of a new project, ``rawdata/`` and ``etc/``,
-        and its ``dataset_description.json``; a folder that is a project
-        already is kept as it is.
+        its ``dataset_description.json`` and its preprocess config
+        ``etc/preprocess.json``, the default config, so that the project
+        keeps its settings when the defaults of behapy change; a folder
+        that is a project already is kept as it is.
 
         Raises:
             FileExistsError: ``root`` is a file.
@@ -2299,11 +2316,14 @@ class Dataset:
         for folder in ("rawdata", "etc"):
             (root / folder).mkdir(parents=True, exist_ok=True)
         description = root / _DESCRIPTION_FILE
+        dataset = cls(root)
         if not description.exists():
             data = {"Name": root.resolve().name, "BIDSVersion": _BIDS_VERSION,
                     "DatasetType": "raw"}
             _write_atomic(description, lambda file: file.write(_json_bytes(data)))
-        return cls(root)
+            if not dataset.has_config():
+                dataset.save_config(_config.PreprocessConfig())
+        return dataset
 
     def import_profile_path(self, name: str) -> Path:
         """Path of an import profile, ``etc/import/<name>.json``.

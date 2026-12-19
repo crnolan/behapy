@@ -406,7 +406,12 @@ check each one.
 ## The config and the settings of a recording
 
 `etc/preprocess.json` holds a `behapy.config.PreprocessConfig` in its
-dict form; a key that is absent has its default. For example:
+dict form; a key that is absent has its default. A project without the
+file gets the default config, which is logged once, and the *Project
+config* tab of the desktop app says so and can write the file. A project
+made with `Dataset.create` (*New project…* in the app) gets the file,
+with the defaults, so that it keeps them when the defaults of behapy
+change. For example:
 
 ```json
 {
