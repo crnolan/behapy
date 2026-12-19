@@ -59,6 +59,13 @@ def _read_block(*args, **kwargs):
     return read_block(*args, **kwargs)
 
 
+def _has(struct, key) -> bool:
+    """Whether a structure of a block has an entry: ``tdt`` gives
+    ``StructType``, a ``dict`` that keeps its entries as attributes, so
+    ``key in struct`` is always false and only its ``keys()`` tell."""
+    return key in struct.keys()
+
+
 def _headers(path: Path):
     """The headers of a block (``read_block(headers=1)``), which read only
     its ``.tsq`` file."""
@@ -129,7 +136,7 @@ class TdtImporter(Importer):
         header = _headers(path)
         data = SourceData()
         wanted = {store for store, _ in streams} | {role.store for role in events}
-        missing = {store for store in wanted if store not in header.stores}
+        missing = {store for store in wanted if not _has(header.stores, store)}
         for store, channel in streams:
             if store in missing:
                 data.problems[(store, channel)] = f"the block has no store {store}"
@@ -152,7 +159,7 @@ class TdtImporter(Importer):
                 continue
             key = (role.store, role.events)
             try:
-                if role.store not in block.epocs:
+                if not _has(block.epocs, role.store):
                     raise KeyError(f"the store {role.store} has no events")
                 data.events[key] = _decode(block.epocs[role.store], role)
             except (KeyError, ValueError) as e:
@@ -161,7 +168,7 @@ class TdtImporter(Importer):
 
     @staticmethod
     def _stream(block, store, channel) -> StreamData:
-        if store not in block.streams:
+        if not _has(block.streams, store):
             raise KeyError(f"the store {store} has no samples")
         stream = block.streams[store]
         samples = np.asarray(stream.data)

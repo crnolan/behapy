@@ -632,8 +632,29 @@ class ImportTests(unittest.TestCase):
 class ConfigFileTests(unittest.TestCase):
     def test_a_project_without_the_file_has_the_defaults(self):
         with tempfile.TemporaryDirectory() as root:
+            self.assertFalse(Dataset(root).has_config())
             self.assertEqual(Dataset(root).load_config(), PreprocessConfig())
             self.assertEqual(_files(root), {})
+
+    def test_a_missing_file_is_logged_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            dataset = Dataset(root)
+            with self.assertLogs("behapy.dataset", level="INFO") as logs:
+                dataset.load_config()
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("No preprocess config found", logs.output[0])
+            # not again for the file, from this Dataset or another one
+            with self.assertNoLogs("behapy.dataset", level="INFO"):
+                dataset.load_config()
+                Dataset(root).load_config()
+                Dataset(root).effective_config(REC)
+            # once it is written and gone again, it is logged again
+            dataset.save_config(PreprocessConfig())
+            self.assertTrue(dataset.has_config())
+            dataset.config_path().unlink()
+            with self.assertLogs("behapy.dataset", level="INFO") as logs:
+                dataset.load_config()
+            self.assertEqual(len(logs.records), 1)
 
     def test_save_and_load(self):
         with tempfile.TemporaryDirectory() as root:
