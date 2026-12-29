@@ -425,6 +425,111 @@ class TestFindEvents(unittest.TestCase):
         self.assertEqual(list(one.index.names), ["onset"])
         self.assertEqual(one["duration"].dtype, self.one["duration"].dtype)
 
+    def test_iterable_source_and_reject(self):
+        # issue #25: tuples, sets, and generators work in any combination
+        events = _events([1.0, 2.0, 5.0, 6.0], ["pel", "mag", "lp", "mag"])
+        expected = self._find(events, reference="mag", source=["pel"], reject=["lp"], concatenate_as="REW")
+        pd.testing.assert_frame_equal(
+            self._find(events, reference="mag", source=("pel",), reject=("lp",), concatenate_as="REW"), expected
+        )
+        pd.testing.assert_frame_equal(
+            self._find(events, reference="mag", source=["pel"], reject=("lp",), concatenate_as="REW"), expected
+        )
+        pd.testing.assert_frame_equal(
+            self._find(events, reference="mag", source="pel", reject=("lp",), concatenate_as="REW"), expected
+        )
+        pd.testing.assert_frame_equal(
+            self._find(events, reference="mag", source={"pel"}, reject=(x for x in ("lp",)), concatenate_as="REW"), expected
+        )
+        no_reject = self._find(events, reference="mag", source=["pel"], concatenate_as="REW")
+        pd.testing.assert_frame_equal(
+            self._find(events, reference="mag", source=("pel",), concatenate_as="REW"), no_reject
+        )
+
+    def test_tied_source_events_emit_one_row(self):
+        # issue #24.1: two source types at the same onset give one new event
+        one = _events([1.0, 1.0, 2.0], ["pel", "suc", "mag"])
+        found = self._find(one, reference="mag", source=["pel", "suc"], concatenate_as="REW")
+        self.assertEqual(
+            self._rows(found),
+            [(1.0, "pel"), (1.0, "suc"), (2.0, "REW"), (2.0, "mag")],
+        )
+        self.assertTrue(found.index.is_unique)
+        # multi-recording path matches row for row
+        both = pd.concat({("s1", "1"): one, ("s2", "1"): one}, names=["subject", "session"])
+        found_both = self._find(both, reference="mag", source=["pel", "suc"], concatenate_as="REW")
+        self.assertTrue(found_both.index.is_unique)
+        pd.testing.assert_frame_equal(found_both.loc[("s1", "1")], found)
+
+    def test_bins_default_labels_int_and_out_of_bin(self):
+        # issue #24.2: default labels, integer bins, dropping out-of-bin latencies
+        events = _events([1.0, 2.0, 10.0, 15.0, 20.0, 60.0], ["lp", "mag", "lp", "mag", "lp", "mag"])
+        default_edges = self._find(events, reference="mag", source="lp", bins=[0, 2, 10])
+        self.assertEqual(
+            [row for row in self._rows(default_edges) if row[1] not in ("lp", "mag")],
+            [(2.0, "0"), (15.0, "1")],
+        )
+        self.assertFalse(default_edges.index.get_level_values("event_id").isna().any())
+
+        explicit = self._find(
+            events, reference="mag", source="lp", bins=[0, 2, 10], labels=["fast", "slow"], add_inverse_as="other"
+        )
+        self.assertEqual(
+            [row for row in self._rows(explicit) if row[1] in ("fast", "slow", "other")],
+            [(2.0, "fast"), (15.0, "slow"), (60.0, "other")],
+        )
+        self.assertFalse(explicit.index.get_level_values("event_id").isna().any())
+
+        int_bins = self._find(events, reference="mag", source="lp", bins=2)
+        added = [row for row in self._rows(int_bins) if row[1] not in ("lp", "mag")]
+        self.assertEqual(len(added), 3)
+        self.assertEqual(sorted({eid for _, eid in added}), ["0", "1"])
+
+        # empty match with integer bins does not crash
+        empty = self._find(events, reference="mag", source="missing", bins=2)
+        pd.testing.assert_frame_equal(empty, events.sort_index())
+
+        # numeric event_id gets integer default labels so sorting does not mix int/str
+        numeric = _events([1.0, 2.0, 10.0, 15.0], [10.0, 20.0, 10.0, 20.0])
+        num_binned = self._find(numeric, reference=20.0, source=10.0, bins=2)
+        num_added = [eid for _, eid in self._rows(num_binned) if eid not in (10.0, 20.0)]
+        self.assertEqual(sorted(set(num_added)), [0, 1])
+
+    def test_list_and_numeric_reference(self):
+        # issue #24.3: list reference with add_inverse_as, and bare non-str event ids
+        events = _events([1.0, 2.0, 5.0, 9.0], ["pel", "mag", "mag2", "mag"])
+        single_list = self._find(events, reference=["mag"], source="pel", concatenate_as="REW", add_inverse_as="NOREW")
+        bare = self._find(events, reference="mag", source="pel", concatenate_as="REW", add_inverse_as="NOREW")
+        pd.testing.assert_frame_equal(single_list, bare)
+
+        multi_ref = self._find(events, reference=["mag", "mag2"], source="pel", concatenate_as="REW", add_inverse_as="NOREW")
+        self.assertEqual(
+            [row for row in self._rows(multi_ref) if row[1] in ("REW", "NOREW")],
+            [(2.0, "REW"), (5.0, "NOREW"), (9.0, "NOREW")],
+        )
+
+        # duplicate onset across two reference types yields one inverse row
+        dup_ref = _events([2.0, 2.0], ["mag", "mag2"])
+        dup_inv = self._find(dup_ref, reference=["mag", "mag2"], source="pel", concatenate_as="REW", add_inverse_as="NOREW")
+        self.assertEqual(
+            [row for row in self._rows(dup_inv) if row[1] == "NOREW"],
+            [(2.0, "NOREW")],
+        )
+
+        numeric = _events([1.0, 2.0, 10.0, 15.0, 20.0], [1.0, 2.0, 1.0, 2.0, 1.0])
+        num_out = self._find(numeric, reference=2.0, source=1.0, concatenate_as=3.0, add_inverse_as=4.0)
+        self.assertEqual(
+            [row for row in self._rows(num_out) if row[1] in (3.0, 4.0)],
+            [(2.0, 3.0), (15.0, 3.0)],
+        )
+        num_list = self._find(numeric, reference=[2.0], source=[1.0], concatenate_as=3.0, add_inverse_as=4.0)
+        pd.testing.assert_frame_equal(num_out, num_list)
+
+        # multi-recording with bare numeric reference/source
+        both = pd.concat({("s1", "1"): numeric, ("s2", "1"): numeric}, names=["subject", "session"])
+        both_out = self._find(both, reference=2.0, source=1.0, concatenate_as=3.0, add_inverse_as=4.0)
+        pd.testing.assert_frame_equal(both_out.loc[("s1", "1")], num_out)
+
 
 class TestFixedWindowErts(unittest.TestCase):
     def _data(self):
