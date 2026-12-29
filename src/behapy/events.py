@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, Iterable, Literal, Mapping, Tuple
+from collections.abc import Iterable
+from typing import Dict, Literal, Mapping, Tuple
 
 import numpy as np
 import pandas as pd
@@ -69,6 +70,14 @@ def _nothing_found(events: pd.DataFrame, include_latency: bool) -> pd.DataFrame:
     return found
 
 
+def _as_event_list(value) -> list:
+    """Wrap a bare event type (str, bytes, or non-iterable) in a list,
+    or convert any iterable of event types to a list."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        return [value]
+    return list(value)
+
+
 def _find_events(
     events: pd.DataFrame,
     reference: str | Iterable[str],
@@ -79,9 +88,9 @@ def _find_events(
     tolerance: pd.Timedelta = None,
     include_latency: bool = False,
 ) -> pd.DataFrame:
-    reference = [reference] if isinstance(reference, str) else reference
-    source = [source] if isinstance(source, str) else source
-    reject = reject + source
+    reference = _as_event_list(reference)
+    source = _as_event_list(source)
+    reject = _as_event_list(reject) + source
     if len(events.index.names) > 1:
         index_cols = [
             n for n in events.index.names if n in (set(events.index.names) - {"onset"})
@@ -90,13 +99,12 @@ def _find_events(
     else:
         _events = events
     rdf = (
-        _events.query(f"event_id.isin({reference})")
+        _events.loc[_events["event_id"].isin(reference)]
         .reset_index()
         .set_index("onset", drop=False)
     )
     tdf = (
-        _events.query(f"event_id.isin({reject})")
-        .loc[:, ["event_id"]]
+        _events.loc[_events["event_id"].isin(reject), ["event_id"]]
         .rename(columns={"event_id": "source_event_id"})
     )
     tdf.index = tdf.index.set_names("source_onset")
@@ -133,12 +141,15 @@ def _find_events(
     # of the reference events and, among those of one, of the events
     nearest = df["latency"] == df.groupby("onset")["latency"].transform("min")
     df2 = df.loc[nearest].set_index("onset").sort_index(kind="stable")
-    # Add the group keys back
+    # Filter to source events, then keep one match per reference onset
+    # so tied source events emit a single new event.
+    df2 = df2.loc[df2.source_event_id.isin(source)]
+    df2 = df2.loc[~df2.index.duplicated(keep="first")]
     if df2.empty:
         return _nothing_found(_events, include_latency)
     if include_latency:
-        return df2.loc[df2.source_event_id.isin(source), ["duration", "latency"]]
-    return df2.loc[df2.source_event_id.isin(source), ["duration"]]
+        return df2.loc[:, ["duration", "latency"]]
+    return df2.loc[:, ["duration"]]
 
 
 def _find_events_by_recording(
@@ -158,9 +169,9 @@ def _find_events_by_recording(
     gives, row for row, without a call per recording: the recordings
     are told apart by a number, which ``merge_asof`` matches by.
     """
-    reference = [reference] if isinstance(reference, str) else list(reference)
-    source = [source] if isinstance(source, str) else list(source)
-    reject = list(reject) + source
+    reference = _as_event_list(reference)
+    source = _as_event_list(source)
+    reject = _as_event_list(reject) + source
     latency_columns = ["duration", "latency"] if include_latency else ["duration"]
     columns = list(events.columns)
     flat = events.reset_index()
@@ -197,6 +208,7 @@ def _find_events_by_recording(
         nearest = df["latency"] == df.groupby(["_rec", "onset"])["latency"].transform("min")
         df = df.loc[nearest].sort_values(["_rec", "onset"], kind="stable")
         df = df.loc[df["source_event_id"].isin(source).to_numpy()]
+        df = df.drop_duplicates(subset=["_rec", "onset"], keep="first")
     if not len(df):
         levels = [flat[name].iloc[:0] for name in index_cols] + [flat["onset"].iloc[:0]]
         index = pd.MultiIndex.from_arrays(levels, names=[*index_cols, "onset"])
@@ -1029,6 +1041,9 @@ def _find_events_columns(
     Returns the result with ``event_id`` as a column, sorted by the
     recording levels and ``onset``.
     """
+    reference = _as_event_list(reference)
+    source = _as_event_list(source)
+    reject = _as_event_list(reject)
     if len(events.index.names) > 1:
         index_cols = [
             n for n in events.index.names if n in (set(events.index.names) - {"onset"})
@@ -1065,22 +1080,42 @@ def _find_events_columns(
 
     if bins is not None:
         # Ignore concatenate_as if bins is set
+        if isinstance(bins, (int, np.integer)):
+            n_bins = int(bins)
+        elif isinstance(bins, pd.IntervalIndex):
+            n_bins = len(bins)
+        else:
+            bins = list(bins)
+            n_bins = len(bins) - 1
         if labels is None:
-            labels = list(str(range(len(bins) - 1)))
-        new_events["event_id"] = pd.cut(
-            new_events.latency / pd.to_timedelta("1s"),
-            bins=bins,
-            labels=labels,
-        )
-        all_events = pd.concat(
-            [events, new_events[["duration", "event_id"]]]
-        ).sort_index()
+            if pd.api.types.is_numeric_dtype(events["event_id"]):
+                labels = list(range(n_bins))
+            else:
+                labels = [str(i) for i in range(n_bins)]
+        elif not isinstance(labels, bool):
+            labels = list(labels)
+        if new_events.empty:
+            new_events = new_events.copy()
+            new_events["event_id"] = pd.Series(dtype=events["event_id"].dtype, index=new_events.index)
+        else:
+            new_events["event_id"] = pd.cut(
+                new_events.latency / pd.to_timedelta("1s"),
+                bins=bins,
+                labels=labels,
+            )
+            new_events = new_events.dropna(subset=["event_id"])
+        if new_events.empty:
+            all_events = events.copy()
+        else:
+            all_events = pd.concat(
+                [events, new_events[["duration", "event_id"]]]
+            ).sort_index()
     else:
         new_events["event_id"] = concatenate_as
         all_events = pd.concat([events, new_events]).sort_index()
     if add_inverse_as is not None:
         non_events = (
-            events.loc[events["event_id"] == reference, ["duration"]]
+            events.loc[events["event_id"].isin(reference), ["duration"]]
             .merge(
                 new_events.loc[:, []],
                 how="left",
@@ -1091,6 +1126,7 @@ def _find_events_columns(
             .query('_merge == "left_only"')
             .loc[:, ["duration"]]
         )
+        non_events = non_events.loc[~non_events.index.duplicated(keep="first")]
         non_events["event_id"] = add_inverse_as
         all_events = pd.concat([all_events, non_events])
     # Index is unsortable for some reason, so reset and sort
